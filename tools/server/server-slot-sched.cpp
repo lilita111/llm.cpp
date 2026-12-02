@@ -322,18 +322,11 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     server_cache_disk_lock guard(lock);
     refresh();
 
-    for (auto it = entries.begin(); it != entries.end();) {
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
         if (it->name == name) {
             SRV_TRC(" - prompt is already on disk, '%s'\n", name.c_str());
             touch(it);
             return true;
-        }
-
-        if (0 < it->n_tokens && it->n_tokens < tokens.size() && tokens.get_hash(it->n_tokens) == it->hash) {
-            SRV_TRC(" - removing obsolete prompt with length %zu from disk, '%s'\n", it->n_tokens, it->name.c_str());
-            it = remove(it);
-        } else {
-            ++it;
         }
     }
 

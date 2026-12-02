@@ -68,6 +68,8 @@ def create_server():
 
 
 def test_cache_disk_restart():
+    server.n_ctx = 1024
+    suffix = [7, 8, 9] + PROMPT_B * 4
     server.start()
     process_prompt(PROMPT_A)
     assert len(cache_files()) == 0
@@ -77,10 +79,10 @@ def test_cache_disk_restart():
     assert len(cache_files()) == 1
 
     server.start()
-    timings = process_prompt(PROMPT_A + [7, 8, 9])
+    timings = process_prompt(PROMPT_A + suffix)
     assert TAG_DISK_LOAD in read_log()
     assert timings["cache_n"] == len(PROMPT_A)
-    assert timings["prompt_n"] == 3
+    assert timings["prompt_n"] == len(suffix)
 
     file_size = os.path.getsize(cache_files()[0])
     assert get_metric("loads_total") == 1
@@ -89,9 +91,14 @@ def test_cache_disk_restart():
     assert get_metric("files") == 1
     assert get_metric("bytes") == file_size
 
-    # the longer prompt replaces its prefix on disk
+    # The shorter snapshot can serve another branch when the longer one is ineligible.
     server.stop()
-    assert len(cache_files()) == 1
+    assert len(cache_files()) == 2
+
+    server.start()
+    timings = process_prompt(PROMPT_A + [9, 8, 7])
+    assert timings["cache_n"] == len(PROMPT_A)
+    assert timings["prompt_n"] == 3
 
 
 def test_cache_disk_partial_match():
