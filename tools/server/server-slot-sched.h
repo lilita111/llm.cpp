@@ -110,7 +110,7 @@ struct server_prompt_cache_disk {
 
     server_prompt_cache_disk_stats get_stats() const;
 
-    // removes the saved prompts that are a prefix of this one, then the oldest files if over the limit
+    // keeps the saved prompts that are a prefix of this one, removes the oldest files if over the limit
     bool save(const server_prompt_cache_state & state);
 
     // loads the saved prompt that shares the longest prefix with the tokens

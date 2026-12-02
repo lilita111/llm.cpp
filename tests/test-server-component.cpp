@@ -330,11 +330,11 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("save other", disk.save(make_cache_state(n_tok, 2, 1000)));
         t.assert_equal("two files", (size_t) 2, disk.get_entries().size());
 
-        // a longer prompt replaces the prompts that are its prefix
+        // a longer prompt is kept together with the prompts that are its prefix
         auto longer = make_cache_state(n_tok, 1, 1000);
         longer.prompt.tokens.push_back(3);
         t.assert_true("save longer", disk.save(longer));
-        t.assert_equal("prefix removed", (size_t) 2, disk.get_entries().size());
+        t.assert_equal("prefix kept", (size_t) 3, disk.get_entries().size());
         t.assert_equal("longer is the newest", n_tok + 1, disk.get_entries().back().n_tokens);
     }
 
@@ -345,7 +345,7 @@ static void test_server_prompt_cache_disk(testing & t) {
 
         // another model sees the files but cannot use them
         server_prompt_cache_disk disk(dir.string(), "fedcba9876543210", 0, false);
-        t.assert_equal("other compat, files", (size_t) 2, disk.get_entries().size());
+        t.assert_equal("other compat, files", (size_t) 3, disk.get_entries().size());
         t.assert_equal("other compat, n_tokens", (size_t) 0, disk.get_entries().front().n_tokens);
         t.assert_true("other compat, size", disk.size() > 2000);
         t.assert_true("file name", string_starts_with(disk.get_entries().front().name, "0123456789abcdef-") && string_ends_with(disk.get_entries().front().name, ".cache"));
