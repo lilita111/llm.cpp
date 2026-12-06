@@ -10,6 +10,7 @@
 #include "speculative.h"
 #include "server-common.h"
 
+#include <cmath>
 #include <sstream>
 
 //
@@ -1578,6 +1579,17 @@ json server_task_result_metrics::to_json() {
     return json{};
 }
 
+// whole numbers are printed in full, the default stream precision rounds them to 6 digits
+static std::string metric_value_str(double value) {
+    if (value == std::floor(value) && std::fabs(value) < 9007199254740992.0) { // 2^53
+        return std::to_string((int64_t) value);
+    }
+
+    std::ostringstream ss;
+    ss << value;
+    return ss.str();
+}
+
 // metrics definition: https://prometheus.io/docs/practices/naming/#metric-names
 std::string server_task_result_metrics::to_metrics() {
     const std::vector<metric_item> counters = {
@@ -1650,16 +1662,67 @@ std::string server_task_result_metrics::to_metrics() {
 
     std::stringstream prometheus;
 
-    auto add_items = [&prometheus](const char * type, const std::vector<metric_item> & items) {
+    auto add_items = [&prometheus](const char * type, const std::vector<metric_item> & items, bool exact = false) {
         for (const auto & item : items) {
             prometheus << "# HELP llamacpp:" << item.name << " " << item.description << "\n"
                        << "# TYPE llamacpp:" << item.name << " " << type             << "\n"
-                       << "llamacpp:"        << item.name << " " << item.value       << "\n";
+                       << "llamacpp:"        << item.name << " ";
+            if (exact) {
+                prometheus << metric_value_str(item.value);
+            } else {
+                prometheus << item.value;
+            }
+            prometheus << '\n';
         }
     };
 
     add_items("counter", counters);
     add_items("gauge",   gauges);
+
+    if (cache_disk) {
+        add_items("counter", {
+            {
+                "prompt_cache_disk_saves_total",
+                "Disk prompt cache: Number of prompts saved",
+                (double) cache_disk->n_saves
+            }, {
+                "prompt_cache_disk_save_bytes_total",
+                "Disk prompt cache: Number of bytes written",
+                (double) cache_disk->size_saved
+            }, {
+                "prompt_cache_disk_save_seconds_total",
+                "Disk prompt cache: Total time spent saving prompts",
+                cache_disk->t_save / 1.e6
+            }, {
+                "prompt_cache_disk_loads_total",
+                "Disk prompt cache: Number of prompts loaded",
+                (double) cache_disk->n_loads
+            }, {
+                "prompt_cache_disk_load_bytes_total",
+                "Disk prompt cache: Number of bytes read",
+                (double) cache_disk->size_loaded
+            }, {
+                "prompt_cache_disk_load_seconds_total",
+                "Disk prompt cache: Total time spent loading prompts",
+                cache_disk->t_load / 1.e6
+            }, {
+                "prompt_cache_disk_evictions_total",
+                "Disk prompt cache: Number of files removed to stay under the size limit",
+                (double) cache_disk->n_evictions
+            },
+        }, true);
+        add_items("gauge", {
+            {
+                "prompt_cache_disk_files",
+                "Disk prompt cache: Number of files in the directory",
+                (double) cache_disk->n_files
+            }, {
+                "prompt_cache_disk_bytes",
+                "Disk prompt cache: Size of the directory in bytes",
+                (double) cache_disk->size
+            },
+        }, true);
+    }
 
     // labeled counter: one time series per draft position
     if (!metrics.n_accepted_per_pos.empty()) {

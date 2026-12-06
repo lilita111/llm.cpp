@@ -3,6 +3,7 @@
 #include "common.h"
 #include "llama.h"
 
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <list>
@@ -622,6 +623,8 @@ struct server_task_result_metrics : server_task_result {
     int n_tasks_deferred = 0;
 
     server_metrics metrics;
+
+    std::optional<server_prompt_cache_disk_stats> cache_disk;
 
     virtual json to_json() override;
 

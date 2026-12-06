@@ -1713,6 +1713,40 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--index-prefixes", "--save-prefixes"},
+        "save and reuse token prefixes on disk (default: disabled, requires --cache-disk PATH and the RAM prompt cache)",
+        [](common_params & params) {
+            params.save_prefixes = true;
+        }
+    ).set_env("LLAMA_ARG_SAVE_PREFIXES").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"-cdisk", "--cache-disk"}, "PATH",
+        "existing directory for the disk prompt cache (used with --index-prefixes)",
+        [](common_params & params, const std::string & value) {
+            if (!fs_is_directory(value)) {
+                throw std::invalid_argument("not a directory: " + value);
+            }
+            params.cache_disk_path = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-max-size"}, "N",
+        string_format("set the maximum size of the disk prompt cache directory in MiB, the oldest files are removed first (default: %d, -1 - no limit)", params.cache_disk_max_size_mib),
+        [](common_params & params, int value) {
+            if (value == 0 || value < -1) {
+                throw std::invalid_argument("cache-disk-max-size must be positive or -1 (no limit)");
+            }
+            params.cache_disk_max_size_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_MAX_SIZE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--per-model"},
+        "limit disk prompt-cache lookup to the active model ID's folder (default: search all compatible folders)",
+        [](common_params & params) {
+            params.cache_disk_per_model = true;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_PER_MODEL").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",
