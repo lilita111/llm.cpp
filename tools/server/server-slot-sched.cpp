@@ -325,7 +325,7 @@ void server_prompt_cache_disk::refresh() {
             return;
         }
 
-        if ((!per_model || code == model_code) && string_starts_with(name, compat + "-")) {
+        if ((!per_model || code.empty() || code == model_code) && string_starts_with(name, compat + "-")) {
             const auto it = known_files.find(fs::path(code) / name);
             if (it != known_files.end() && it->second->size == entry.size && it->second->t_used == entry.t_used) {
                 entry.n_tokens = it->second->n_tokens;
@@ -554,7 +554,9 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
     auto   it_best       = entries.end();
     size_t n_prefix_best = n_prefix_min;
 
+    SRV_INF("LCP DEBUG: entires=%zu, incoming=%zu, min=%zu, max=%zu\n", entries.size(), tokens.size(), n_prefix_min, n_tokens_max);
     for (auto it = entries.begin(); it != entries.end(); ++it) {
+    SRV_INF("LCP candidate: stored=%zu, hashes=%zu\n", it->n_tokens, it->hashes.size());
         if (it->n_tokens == 0 || it->n_tokens > n_tokens_max) {
             continue;
         }
