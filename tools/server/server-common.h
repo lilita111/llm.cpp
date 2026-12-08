@@ -40,6 +40,36 @@ using json = common_json;
 #define SRV_ERR(fmt, ...) LOG_ERR("srv  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define SRV_CNT(fmt, ...) LOG_CNT(""              fmt,               __VA_ARGS__)
 
+// big colored stage banners with per-stage timing, only with -v (LOG_LEVEL_DEBUG)
+struct srv_stages_t {
+    std::chrono::steady_clock::time_point t_prev = std::chrono::steady_clock::now();
+    std::string cur;
+
+    void banner(const char * color, const std::string & text) {
+        if (common_log_get_verbosity_thold() < LOG_LEVEL_DEBUG) {
+            return;
+        }
+        const auto t_now = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t_now - t_prev).count();
+        common_log_add(common_log_main(), GGML_LOG_LEVEL_INFO, "\033[1;%sm[[[ %s ]]]\033[0m (%.1f ms)\n", color, text.c_str(), ms);
+        t_prev = t_now;
+    }
+
+    // print only when the phase changes, so the loop banners do not spam
+    void phase(const char * color, const std::string & text) {
+        if (cur == text) {
+            return;
+        }
+        cur = text;
+        banner(color, text);
+    }
+};
+
+inline srv_stages_t & srv_stages() {
+    static srv_stages_t res;
+    return res;
+}
+
 using raw_buffer = std::vector<uint8_t>;
 
 template <typename T>

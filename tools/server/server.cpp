@@ -831,6 +831,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
     }
 
     server_connect connect_proc;
+    srv_stages().banner("32", "STAGE 9/9 : HTTP LISTEN");
     if (!server_on_listening(ctx_http, params, connect_proc)) {
         ctx_http.stop();
         ctx_http.join();
@@ -929,6 +930,8 @@ int llama_server(int argc, char ** argv) {
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
     }
+
+    srv_stages().banner("32", "STAGE 1/9 : ARGS PARSED");
 
     SRV_INF("%s", "initializing ...\n");
 

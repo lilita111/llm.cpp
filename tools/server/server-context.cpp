@@ -1174,6 +1174,8 @@ private:
             return;
         }
 
+        srv_stages().banner("31", "MAIN LOOP : SHUTDOWN - CACHE FLUSH TO DISK");
+
         for (auto & slot : slots) {
             if (!slot.is_processing()) {
                 slot.prompt_save(*prompt_cache);
@@ -1259,6 +1261,8 @@ private:
     // load the model and initialize llama_context
     // this may also be called to resume from sleeping state
     bool load_model(common_params & params) {
+        srv_stages().banner("32", "STAGE 2/9 : MODEL RESOLVE");
+
         load_progress_data load_progress_text  (this, "text_model");
         load_progress_data load_progress_mmproj(this, "mmproj_model");
         load_progress_data load_progress_spec  (this, "spec_model");
@@ -1376,6 +1380,8 @@ private:
             return false;
         }
 
+        srv_stages().banner("32", "STAGE 3/9 : MODEL LOADED");
+
         vocab = llama_model_get_vocab(model_tgt);
 
         try {
@@ -1423,6 +1429,8 @@ private:
         }
 
         if (has_mmproj) {
+            srv_stages().banner("32", "STAGE 4/9 : MULTIMODAL INIT");
+
             if (!is_resume) {
                 mtmd_helper_log_set(common_log_default_callback, nullptr);
             }
@@ -1530,6 +1538,7 @@ private:
         slots.clear();
 
         ctx_tgt_seq_rm_type = common_context_can_seq_rm(ctx_tgt);
+        srv_stages().banner("32", "STAGE 5/9 : CAPABILITY PROBE");
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             SRV_WRN("%s", "speculative decoding not supported by this context\n");
         }
@@ -1543,6 +1552,7 @@ private:
                 params_base.n_parallel, n_ctx_slot(), params_base.kv_unified ? "true" : "false");
 
         // initialize slots
+        srv_stages().banner("32", "STAGE 6/9 : SLOTS");
         for (int i = 0; i < params_base.n_parallel; i++) {
             slots.emplace_back();
         }
@@ -1608,6 +1618,7 @@ private:
                         slot.prompt.tokens.size() >= server_tokens::hash_block_size &&
                         slot.prompt_save(*prompt_cache)) {
                     prompt_cache->update();
+                    srv_stages().banner("33", "MAIN LOOP : PARTIAL PREFIX SAVED (INTERRUPTED PREFILL)");
                 }
             };
 
@@ -1671,6 +1682,8 @@ private:
         }
 
         if (params_base.cache_ram_mib != 0) {
+            srv_stages().banner("32", "STAGE 7/9 : PROMPT CACHE (RAM + DISK)");
+
             if (params_base.cache_ram_mib < 0) {
                 SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
             } else {
@@ -1724,6 +1737,8 @@ private:
 
     // unlike load_model(), this is only called once during initialization
     bool init() {
+        srv_stages().banner("32", "STAGE 8/9 : SERVER INIT");
+
         GGML_ASSERT(ctx_tgt   != nullptr);
         GGML_ASSERT(model_tgt != nullptr);
 
@@ -3608,6 +3623,17 @@ private:
         }
 #endif
 
+        // stage banner for the current loop phase, prints only on change
+        {
+            bool any_prefill = false;
+            bool any_gen     = false;
+            for (const auto & slot : slots) {
+                any_prefill = any_prefill || slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_WAIT_OTHER || slot.state == SLOT_STATE_PROCESSING_PROMPT;
+                any_gen     = any_gen     || slot.state == SLOT_STATE_DONE_PROMPT || slot.state == SLOT_STATE_GENERATING;
+            }
+            srv_stages().phase("36", any_prefill ? "MAIN LOOP : PREFILL" : any_gen ? "MAIN LOOP : GENERATION" : "MAIN LOOP : IDLE");
+        }
+
         // check if all slots are idle
         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
         {
@@ -4897,6 +4923,7 @@ private:
                         slot.prompt.tokens.size() >= server_tokens::hash_block_size &&
                         slot.prompt_save(*prompt_cache)) {
                     prompt_cache->update();
+                    srv_stages().banner("33", "MAIN LOOP : PROMPT COMPLETE - PREFIX SAVED");
                 }
 
                 if (slot.can_speculate()) {

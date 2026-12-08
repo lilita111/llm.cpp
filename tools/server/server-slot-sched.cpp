@@ -594,6 +594,7 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
     }
 
     SRV_TRC(" - found better prompt on disk with length %zu\n", it->n_tokens);
+    srv_stages().banner("32", "MAIN LOOP : CACHE RESTORED FROM DISK");
 
     if (!read(it, state)) {
         return false;
@@ -866,6 +867,7 @@ void server_prompt_cache::flush_to_disk() {
 }
 
 void server_prompt_cache::pop_oldest() {
+    srv_stages().banner("33", "MAIN LOOP : RAM EVICTION - SAVE TO DISK");
     save_to_disk(states.front());
     states.pop_front();
 }
