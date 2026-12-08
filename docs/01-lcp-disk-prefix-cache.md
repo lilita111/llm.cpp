@@ -53,6 +53,15 @@ acceptance spec).
   `__TEST_TAG_PROMPT_CACHE_DISK_LOAD__` (DEBUG), `selected disk prefix` (INFO)
 - Metrics: `llamacpp:prompt_cache_disk_{loads_total,load_bytes_total,saves_total,save_bytes_total,files,bytes}`
 
+## Stage banners
+
+With -v the server prints colored stage banners with per-stage timings:
+startup STAGE 1/9..9/9 (green: args, resolve, load, mmproj, probe, slots,
+prompt cache, init, listen) and MAIN LOOP phases (cyan: IDLE/PREFILL/
+GENERATION, printed only on change) plus yellow save events (PROMPT COMPLETE,
+PARTIAL PREFIX, RAM EVICTION), green CACHE RESTORED FROM DISK, red SHUTDOWN
+FLUSH. Hidden without -v.
+
 ## Key invariants
 
 - Slot `prompt.tokens` grows progressively during prefill; at any release
