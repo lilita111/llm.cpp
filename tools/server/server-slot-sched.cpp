@@ -792,11 +792,11 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
 
-    // skip over-limit entries to avoid disturbing the cache
-    if (limit_size > 0 && state_size_new > limit_size) {
-        SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
+    // over-limit entries are still allocated, the caller persists them on disk and drops them
+    const bool oversize = limit_size > 0 && state_size_new > limit_size;
+    if (oversize) {
+        SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, will save to disk\n",
                 state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
-        return nullptr;
     }
 
     // remove any cached prompts that are fully contained in the current prompt
@@ -812,7 +812,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
     }
 
-    if (limit_size > 0) {
+    if (limit_size > 0 && !oversize) {
         // make room before allocating the new vectors to avoid breaching the limit
         while (!states.empty() && size() + state_size_new > limit_size) {
             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",

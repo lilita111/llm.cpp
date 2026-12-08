@@ -266,3 +266,20 @@ def test_cache_disk_partial_prefix():
     partial = timings["cache_n"]
     assert 64 <= partial < len(long_prompt)
     assert timings["prompt_n"] == len(long_prompt) - partial
+
+
+def test_cache_disk_oversize_state():
+    # a prefix state larger than --cache-ram must be saved to disk, not dropped
+    server.n_ctx = 2048
+    server.cache_ram = 1
+    server.save_partial_prefixes = True
+    server.start()
+    process_prompt(PROMPT_A * 9)  # 1800 tokens, state is several MiB > 1 MiB
+    assert len(cache_files()) == 1
+
+    server.stop()
+    server.start()
+    timings = process_prompt(PROMPT_A * 9)
+    assert TAG_DISK_LOAD in read_log()
+    assert timings["cache_n"] >= 1700
+    assert timings["prompt_n"] == 1800 - timings["cache_n"]

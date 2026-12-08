@@ -380,6 +380,13 @@ struct server_slot {
             return false;
         }
 
+        // too large for the RAM cache - persist it on disk, do not keep it in RAM
+        if (prompt_cache.limit_size > 0 && cur_size > prompt_cache.limit_size) {
+            prompt_cache.spill_to_disk(*cur);
+            prompt_cache.states.pop_back();
+            srv_stages().banner("33", "MAIN LOOP : PREFIX EXCEEDS RAM CACHE - SAVED TO DISK");
+        }
+
         SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
 
         return true;

@@ -205,6 +205,15 @@ struct server_prompt_cache {
     // saves all the states to disk, they stay in the RAM
     void flush_to_disk();
 
+    // persist a transient state on disk without keeping it in the RAM cache
+    bool spill_to_disk(const server_prompt_cache_state & state) {
+        if (!disk) {
+            return false;
+        }
+        save_to_disk(state);
+        return true;
+    }
+
 private:
     void save_to_disk(const server_prompt_cache_state & state);
 
