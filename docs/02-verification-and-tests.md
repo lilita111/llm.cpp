@@ -21,10 +21,12 @@
 - 2026-12-07, commit 360a9c228 (build 13026): 8/8 pass, no code edits needed.
 - Reasoning fix 93402d127: `test_compat_oai_responses.py` 4/4,
   `test_chat_completion.py` 57/57.
-- Partial-prefix feature (commit pending): non-slow suite 8/8 green;
-  slow test test_cache_disk_partial_prefix passes (108 s, Qwen2.5-0.5B).
-  Verified end-to-end manually: interrupt 7000-token prefill at 2048,
-  restart -> cache_n = 2048, prompt_n = 4952, `selected disk prefix`.
+- Partial-prefix feature: non-slow suite 8/8 green; slow test passes.
+- 2026-12-08 VPS acceptance as user `agent` (build fa17e0a0f,
+  Qwen2.5-0.5B q4_0, -t 4, scripts/vps-acceptance-test.sh): PASS.
+  cold cache_n=0 -> 2nd turn RAM restore 19400/50 -> clean stop wrote
+  model-<hash>/<compat>-<hash>.cache -> restart restored 19399 tokens
+  from disk (1-token prefill), `selected disk prefix` 0.223 GiB.
 
 ## How to run (dev box)
 

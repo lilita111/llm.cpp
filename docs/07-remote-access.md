@@ -4,10 +4,12 @@
 
 - `origin` = git@github.com:lilita111/llm.cpp.git - WORKS (this machine's
   ed25519 key, izzy@sirius, is authorized on the GitHub account)
-- `vps` = alice@17u1r4o.cserverhost.cloud:/home/alice/builds/benchmark -
-  does NOT work yet: the VPS rejects this machine's public key, and the
-  password cannot be entered non-interactively. The Windows workspace's key
-  was authorized before; this Linux box's key is not.
+- SSH to the VPS WORKS as user `agent` with ~/.ssh/agent_ed25519
+  (~/.ssh/config maps the host: User agent, IdentityFile agent_ed25519).
+  Note: `agent` cannot read /home/alice (mode 700, no sudo) - the Qwen4
+  model needs `sudo chmod -R a+rX /home/alice/.cache/huggingface`, and the
+  old alice-owned server on port 9931 must be stopped by alice before the
+  agent serve can bind 9931.
 - `upstream` = ggml-org/llama.cpp
 
 ## To authorize this machine on the VPS
