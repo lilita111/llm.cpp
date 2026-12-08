@@ -380,6 +380,9 @@ struct server_slot {
             return false;
         }
 
+        // seal the state with the RAM stage key
+        prompt_cache.protect(cur->data);
+
         SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
 
         return true;
@@ -1174,7 +1177,9 @@ private:
             return;
         }
 
-        srv_stages().banner("31", "MAIN LOOP : SHUTDOWN - CACHE FLUSH TO DISK");
+        srv_stages().banner("31", prompt_cache->crypto.enabled ?
+                "MAIN LOOP : SHUTDOWN - CACHE FLUSH TO DISK tok=ram:" + prompt_cache->crypto.tok_ram + "->disk:" + prompt_cache->disk->crypto.tok_disk :
+                "MAIN LOOP : SHUTDOWN - CACHE FLUSH TO DISK");
 
         for (auto & slot : slots) {
             if (!slot.is_processing()) {
@@ -1618,7 +1623,9 @@ private:
                         slot.prompt.tokens.size() >= server_tokens::hash_block_size &&
                         slot.prompt_save(*prompt_cache)) {
                     prompt_cache->update();
-                    srv_stages().banner("33", "MAIN LOOP : PARTIAL PREFIX SAVED (INTERRUPTED PREFILL)");
+                    srv_stages().banner("33", prompt_cache->crypto.enabled ?
+                            "MAIN LOOP : PARTIAL PREFIX SAVED (INTERRUPTED PREFILL) tok=ram:" + prompt_cache->crypto.tok_ram :
+                            "MAIN LOOP : PARTIAL PREFIX SAVED (INTERRUPTED PREFILL)");
                 }
             };
 
@@ -1684,6 +1691,11 @@ private:
         if (params_base.cache_ram_mib != 0) {
             srv_stages().banner("32", "STAGE 7/9 : PROMPT CACHE (RAM + DISK)");
 
+            if (!params_base.cache_disk_key.empty() && !server_cache_crypto::available()) {
+                SRV_ERR("%s", "--cache-disk-key requires a build with SSL support\n");
+                return false;
+            }
+
             if (params_base.cache_ram_mib < 0) {
                 SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
             } else {
@@ -1691,7 +1703,7 @@ private:
             }
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
-            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx, params_base.cache_disk_key);
 
             if (cache_disk_enabled) {
                 const size_t limit_size = 1024ull*1024ull*(params_base.cache_disk_max_size_mib < 0 ? 0 : params_base.cache_disk_max_size_mib);
@@ -1700,7 +1712,15 @@ private:
 
                 prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
                         params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base), limit_size,
-                        mctx != nullptr, model_name, params_base.cache_disk_per_model, !is_resume);
+                        mctx != nullptr, model_name, params_base.cache_disk_per_model, params_base.cache_disk_key, !is_resume);
+            }
+
+            if (prompt_cache->crypto.enabled) {
+                std::string tok = "PROMPT CACHE ENCRYPTION tok=ram:" + prompt_cache->crypto.tok_ram;
+                if (prompt_cache->disk) {
+                    tok += " disk:" + prompt_cache->disk->crypto.tok_disk;
+                }
+                srv_stages().banner("33", tok);
             }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
@@ -4923,7 +4943,9 @@ private:
                         slot.prompt.tokens.size() >= server_tokens::hash_block_size &&
                         slot.prompt_save(*prompt_cache)) {
                     prompt_cache->update();
-                    srv_stages().banner("33", "MAIN LOOP : PROMPT COMPLETE - PREFIX SAVED");
+                    srv_stages().banner("33", prompt_cache->crypto.enabled ?
+                            "MAIN LOOP : PROMPT COMPLETE - PREFIX SAVED tok=ram:" + prompt_cache->crypto.tok_ram :
+                            "MAIN LOOP : PROMPT COMPLETE - PREFIX SAVED");
                 }
 
                 if (slot.can_speculate()) {

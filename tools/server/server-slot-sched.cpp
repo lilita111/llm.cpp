@@ -219,17 +219,55 @@ static void write_bytes(std::ofstream & out, const void * data, size_t size) {
     out.write((const char *) data, size);
 }
 
-// reads the header and the hash chain, the stream is left at the start of the tokens
-static server_cache_disk_header read_header(std::ifstream & in, const std::string & compat, server_prompt_cache_disk_entry & entry) {
+// encrypted file: "LCPE" | ver u8 | lenA u32 | sealed(header+hashes) | sealed(payload)
+static constexpr uint32_t CACHE_DISK_MAGIC_ENC = 0x4550434C; // "LCPE"
+static constexpr uint8_t  CACHE_DISK_VER_ENC   = 1;
+static constexpr size_t   CACHE_DISK_ENC_OVERHEAD = 4 + 1 + 4 + 2*server_cache_crypto::SEAL_OVERHEAD;
+
+// reads the header and the hash chain, the stream is left at the start of the payload
+static server_cache_disk_header read_header(std::ifstream & in, const std::string & compat, server_prompt_cache_disk_entry & entry,
+                                            const server_cache_crypto & crypto, bool & encrypted) {
     server_cache_disk_header header;
-    read_bytes(in, &header, sizeof(header));
+    std::vector<uint8_t> plain_a;
+
+    uint32_t magic = 0;
+    read_bytes(in, &magic, sizeof(magic));
+    encrypted = magic == CACHE_DISK_MAGIC_ENC;
+
+    if (encrypted) {
+        if (!crypto.enabled) {
+            throw std::runtime_error("encrypted file, but no --cache-disk-key");
+        }
+        uint8_t ver = 0;
+        uint32_t len_a = 0;
+        read_bytes(in, &ver, sizeof(ver));
+        read_bytes(in, &len_a, sizeof(len_a));
+        if (ver != CACHE_DISK_VER_ENC || len_a < server_cache_crypto::SEAL_OVERHEAD ||
+                len_a > sizeof(header) + 65536*server_tokens::hash_block_size) {
+            throw std::runtime_error("invalid encrypted header");
+        }
+
+        std::vector<uint8_t> sealed_a(len_a);
+        read_bytes(in, sealed_a.data(), sealed_a.size());
+        plain_a.resize(len_a - server_cache_crypto::SEAL_OVERHEAD);
+        crypto.open_raw(crypto.k_disk, sealed_a.data(), sealed_a.size(), plain_a.data());
+
+        if (plain_a.size() < sizeof(header)) {
+            throw std::runtime_error("invalid encrypted header");
+        }
+        memcpy(&header, plain_a.data(), sizeof(header));
+    } else {
+        in.seekg(0);
+        read_bytes(in, &header, sizeof(header));
+    }
 
     if (header.magic != server_cache_disk_header().magic || header.version != server_cache_disk_header().version) {
         throw std::runtime_error("unsupported file version");
     }
 
     const uint64_t size_hashes = header.n_hashes * sizeof(server_tokens::prefix_hash);
-    const uint64_t size_file   = sizeof(header) + size_hashes + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints;
+    const uint64_t size_file   = sizeof(header) + size_hashes + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints +
+                                 (encrypted ? CACHE_DISK_ENC_OVERHEAD : 0);
 
     if (header.n_hashes != header.n_tokens / server_tokens::hash_block_size ||
             header.size_tokens % sizeof(llama_token) != 0 ||
@@ -242,16 +280,24 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
     entry.hash     = header.hash;
     entry.hashes.resize(header.n_hashes);
     if (size_hashes > 0) {
-        read_bytes(in, entry.hashes.data(), size_hashes);
+        if (encrypted) {
+            if (plain_a.size() != sizeof(header) + size_hashes) {
+                throw std::runtime_error("invalid encrypted header size");
+            }
+            memcpy(entry.hashes.data(), plain_a.data() + sizeof(header), size_hashes);
+        } else {
+            read_bytes(in, entry.hashes.data(), size_hashes);
+        }
     }
 
     return header;
 }
 
 server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, const std::string & compat, size_t limit_size, bool has_mtmd,
-                                                   const std::string & model_id, bool per_model, bool log_startup)
+                                                   const std::string & model_id, bool per_model, const std::string & key, bool log_startup)
         : dir(dir), model_code("model-" + hash_sha256_hex(model_id.data(), model_id.size()).substr(0, 32)),
           compat(compat), limit_size(limit_size), has_mtmd(has_mtmd), per_model(per_model), lock((this->dir / ".lock").string()) {
+    crypto.init(key);
     server_cache_disk_lock guard(lock);
     if (guard.acquired) {
         refresh();
@@ -334,7 +380,8 @@ void server_prompt_cache_disk::refresh() {
             } else {
                 try {
                     std::ifstream in(file.path(), std::ios::binary);
-                    read_header(in, compat, entry);
+                    bool encrypted = false;
+                    read_header(in, compat, entry, crypto, encrypted);
                 } catch (const std::exception & e) {
                     SRV_WRN("removing '%s': %s\n", name.c_str(), e.what());
                     fs::remove(file.path(), ec);
@@ -436,7 +483,8 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     }
 
     const size_t size_hashes = hashes.size() * sizeof(server_tokens::prefix_hash);
-    const size_t size_file   = sizeof(header) + size_hashes + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints;
+    const size_t size_file   = sizeof(header) + size_hashes + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints +
+                               (crypto.enabled ? CACHE_DISK_ENC_OVERHEAD : 0);
 
     if (limit_size > 0 && size_file > limit_size) {
         SRV_WRN(" - prompt size %.3f MiB exceeds disk cache size limit %.3f MiB, skipping\n",
@@ -493,25 +541,65 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     {
         std::ofstream out(path_tmp, std::ios::binary | std::ios::trunc);
 
-        write_bytes(out, &header, sizeof(header));
-        write_bytes(out, hashes.data(), size_hashes);
-        write_bytes(out, tokens_data.data(), tokens_data.size());
-        write_bytes(out, state.data.main.data(), state.data.main.size());
-        write_bytes(out, state.data.drft.data(), state.data.drft.size());
+        if (crypto.enabled) {
+            // stage 1: header + hash chain, sealed as one blob
+            std::vector<uint8_t> plain_a(sizeof(header) + size_hashes);
+            memcpy(plain_a.data(), &header, sizeof(header));
+            memcpy(plain_a.data() + sizeof(header), hashes.data(), size_hashes);
 
-        for (const auto & ckpt : state.prompt.checkpoints) {
-            server_cache_disk_checkpoint ckpt_header;
-            ckpt_header.n_tokens  = ckpt->n_tokens;
-            ckpt_header.pos_min   = ckpt->pos_min;
-            ckpt_header.pos_max   = ckpt->pos_max;
-            ckpt_header.size_tgt  = ckpt->data_tgt.size();
-            ckpt_header.size_dft  = ckpt->data_dft.size();
-            ckpt_header.size_spec = ckpt->data_spec.size();
+            std::vector<uint8_t> sealed_a(plain_a.size() + server_cache_crypto::SEAL_OVERHEAD);
+            crypto.seal_raw(crypto.k_disk, plain_a.data(), plain_a.size(), sealed_a.data());
 
-            write_bytes(out, &ckpt_header, sizeof(ckpt_header));
-            write_bytes(out, ckpt->data_tgt.data(), ckpt->data_tgt.size());
-            write_bytes(out, ckpt->data_dft.data(), ckpt->data_dft.size());
-            write_bytes(out, ckpt->data_spec.data(), ckpt->data_spec.size());
+            const uint32_t magic = CACHE_DISK_MAGIC_ENC;
+            const uint8_t  ver   = CACHE_DISK_VER_ENC;
+            const uint32_t len_a = sealed_a.size();
+            write_bytes(out, &magic, sizeof(magic));
+            write_bytes(out, &ver, sizeof(ver));
+            write_bytes(out, &len_a, sizeof(len_a));
+            write_bytes(out, sealed_a.data(), sealed_a.size());
+
+            // stage 2: the payload, sealed as a stream
+            server_cache_gcm_writer w(out, crypto.k_disk);
+            w.write(tokens_data.data(), tokens_data.size());
+            w.write(state.data.main.data(), state.data.main.size());
+            w.write(state.data.drft.data(), state.data.drft.size());
+
+            for (const auto & ckpt : state.prompt.checkpoints) {
+                server_cache_disk_checkpoint ckpt_header;
+                ckpt_header.n_tokens  = ckpt->n_tokens;
+                ckpt_header.pos_min   = ckpt->pos_min;
+                ckpt_header.pos_max   = ckpt->pos_max;
+                ckpt_header.size_tgt  = ckpt->data_tgt.size();
+                ckpt_header.size_dft  = ckpt->data_dft.size();
+                ckpt_header.size_spec = ckpt->data_spec.size();
+
+                w.write(&ckpt_header, sizeof(ckpt_header));
+                w.write(ckpt->data_tgt.data(), ckpt->data_tgt.size());
+                w.write(ckpt->data_dft.data(), ckpt->data_dft.size());
+                w.write(ckpt->data_spec.data(), ckpt->data_spec.size());
+            }
+            w.finish();
+        } else {
+            write_bytes(out, &header, sizeof(header));
+            write_bytes(out, hashes.data(), size_hashes);
+            write_bytes(out, tokens_data.data(), tokens_data.size());
+            write_bytes(out, state.data.main.data(), state.data.main.size());
+            write_bytes(out, state.data.drft.data(), state.data.drft.size());
+
+            for (const auto & ckpt : state.prompt.checkpoints) {
+                server_cache_disk_checkpoint ckpt_header;
+                ckpt_header.n_tokens  = ckpt->n_tokens;
+                ckpt_header.pos_min   = ckpt->pos_min;
+                ckpt_header.pos_max   = ckpt->pos_max;
+                ckpt_header.size_tgt  = ckpt->data_tgt.size();
+                ckpt_header.size_dft  = ckpt->data_dft.size();
+                ckpt_header.size_spec = ckpt->data_spec.size();
+
+                write_bytes(out, &ckpt_header, sizeof(ckpt_header));
+                write_bytes(out, ckpt->data_tgt.data(), ckpt->data_tgt.size());
+                write_bytes(out, ckpt->data_dft.data(), ckpt->data_dft.size());
+                write_bytes(out, ckpt->data_spec.data(), ckpt->data_spec.size());
+            }
         }
 
         out.flush();
@@ -594,7 +682,7 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
     }
 
     SRV_TRC(" - found better prompt on disk with length %zu\n", it->n_tokens);
-    srv_stages().banner("32", "MAIN LOOP : CACHE RESTORED FROM DISK");
+    srv_stages().banner("32", crypto.enabled ? "MAIN LOOP : CACHE RESTORED FROM DISK tok=disk:" + crypto.tok_disk : "MAIN LOOP : CACHE RESTORED FROM DISK");
 
     if (!read(it, state)) {
         return false;
@@ -618,10 +706,28 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
         server_prompt_cache_disk_entry cur;
         cur.name = it->name;
         cur.size = it->size;
-        const auto header = read_header(in, compat, cur);
+        bool encrypted = false;
+        const auto header = read_header(in, compat, cur, crypto, encrypted);
+
+        // stage 2 of an encrypted file is read through the stream decryptor
+        server_cache_gcm_reader * rd = nullptr;
+#ifdef SERVER_CACHE_CRYPTO
+        std::unique_ptr<server_cache_gcm_reader> rd_enc;
+        if (encrypted) {
+            rd_enc = std::make_unique<server_cache_gcm_reader>(in, crypto.k_disk);
+            rd = rd_enc.get();
+        }
+#endif
+        auto read_payload = [&](void * data, size_t size) {
+            if (rd) {
+                rd->read(data, size);
+            } else {
+                read_bytes(in, data, size);
+            }
+        };
 
         llama_tokens tokens_data(header.size_tokens / sizeof(llama_token));
-        read_bytes(in, tokens_data.data(), header.size_tokens);
+        read_payload(tokens_data.data(), header.size_tokens);
 
         res.prompt.tokens = server_tokens::deserialize(tokens_data, has_mtmd);
 
@@ -631,13 +737,13 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
 
         res.data.main.resize(header.size_main);
         res.data.drft.resize(header.size_drft);
-        read_bytes(in, res.data.main.data(), header.size_main);
-        read_bytes(in, res.data.drft.data(), header.size_drft);
+        read_payload(res.data.main.data(), header.size_main);
+        read_payload(res.data.drft.data(), header.size_drft);
 
         uint64_t size_checkpoints = 0;
         for (uint64_t i = 0; i < header.n_checkpoints; i++) {
             server_cache_disk_checkpoint ckpt_header;
-            read_bytes(in, &ckpt_header, sizeof(ckpt_header));
+            read_payload(&ckpt_header, sizeof(ckpt_header));
 
             size_checkpoints += sizeof(ckpt_header) + ckpt_header.size_tgt + ckpt_header.size_dft + ckpt_header.size_spec;
             if (size_checkpoints > header.size_checkpoints) {
@@ -651,11 +757,15 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
             ckpt->data_tgt.resize(ckpt_header.size_tgt);
             ckpt->data_dft.resize(ckpt_header.size_dft);
             ckpt->data_spec.resize(ckpt_header.size_spec);
-            read_bytes(in, ckpt->data_tgt.data(), ckpt_header.size_tgt);
-            read_bytes(in, ckpt->data_dft.data(), ckpt_header.size_dft);
-            read_bytes(in, ckpt->data_spec.data(), ckpt_header.size_spec);
+            read_payload(ckpt->data_tgt.data(), ckpt_header.size_tgt);
+            read_payload(ckpt->data_dft.data(), ckpt_header.size_dft);
+            read_payload(ckpt->data_spec.data(), ckpt_header.size_spec);
 
             res.prompt.checkpoints.push_back(std::move(ckpt));
+        }
+
+        if (rd) {
+            rd->finish();
         }
     } catch (const std::bad_alloc & e) {
         SRV_ERR("failed to allocate memory for '%s': %s\n", it->name.c_str(), e.what());
@@ -744,6 +854,11 @@ std::string server_prompt_cache_disk_compat(const common_params & params) {
         }
         compat_add(buf, (int32_t) spec.draft.cache_type_k);
         compat_add(buf, (int32_t) spec.draft.cache_type_v);
+    }
+
+    // files sealed with another key are invisible, not deleted
+    if (!params.cache_disk_key.empty()) {
+        compat_add(buf, std::string("enc:") + hash_sha256_hex(params.cache_disk_key.data(), params.cache_disk_key.size()).substr(0, 16));
     }
 
     return hash_sha256_hex(buf.data(), buf.size()).substr(0, 16);
@@ -857,7 +972,17 @@ void server_prompt_cache::save_to_disk(const server_prompt_cache_state & state) 
         return;
     }
 
-    disk->save(state);
+    if (!crypto.enabled) {
+        disk->save(state);
+        return;
+    }
+
+    // RAM states are sealed with the RAM key, the disk stage re-seals with the disk key
+    server_prompt_cache_state plain;
+    plain.prompt = state.prompt.clone();
+    crypto.open_ram(state.data.main, plain.data.main);
+    crypto.open_ram(state.data.drft, plain.data.drft);
+    disk->save(plain);
 }
 
 void server_prompt_cache::flush_to_disk() {
@@ -867,7 +992,7 @@ void server_prompt_cache::flush_to_disk() {
 }
 
 void server_prompt_cache::pop_oldest() {
-    srv_stages().banner("33", "MAIN LOOP : RAM EVICTION - SAVE TO DISK");
+    srv_stages().banner("33", crypto.enabled ? "MAIN LOOP : RAM EVICTION - SAVE TO DISK tok=ram:" + crypto.tok_ram + "->disk:" + (disk ? disk->crypto.tok_disk : "?") : "MAIN LOOP : RAM EVICTION - SAVE TO DISK");
     save_to_disk(states.front());
     states.pop_front();
 }
@@ -937,6 +1062,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, &disk_size)) {
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
             state.prompt.lora = disk_lora;
+            // re-encrypt with the RAM stage key before the state joins the RAM cache
+            protect(state.data);
             it_disk = states.insert(states.end(), std::move(state));
             it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
         }
@@ -955,8 +1082,19 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
         const int64_t t_start = ggml_time_us();
 
+        // decrypt with the RAM stage key before the state enters the KV cache
+        common_state_data main_plain, drft_plain;
+        const common_state_data * p_main = &it_best->data.main;
+        const common_state_data * p_drft = &it_best->data.drft;
+        if (crypto.enabled) {
+            crypto.open_ram(it_best->data.main, main_plain);
+            crypto.open_ram(it_best->data.drft, drft_plain);
+            p_main = &main_plain;
+            p_drft = &drft_plain;
+        }
+
         {
-            const auto & data = it_best->data.main;
+            const auto & data = *p_main;
 
             const size_t size = data.size();
             const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
@@ -968,7 +1106,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
 
         {
-            const auto & data = it_best->data.drft;
+            const auto & data = *p_drft;
 
             if (!data.empty()) {
                 const size_t size = data.size();

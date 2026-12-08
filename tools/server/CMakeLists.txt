@@ -40,6 +40,13 @@ target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(${TARGET} PUBLIC llama-common mtmd ${CMAKE_THREAD_LIBS_INIT})
 target_link_libraries(${TARGET} PRIVATE vendor::hash)
 
+# prompt cache encryption (--cache-disk-key) needs OpenSSL
+find_package(OpenSSL QUIET)
+if (TARGET OpenSSL::SSL)
+    target_link_libraries(${TARGET} PRIVATE OpenSSL::SSL)
+    target_compile_definitions(${TARGET} PRIVATE SERVER_CACHE_CRYPTO)
+endif()
+
 # llama-server-impl: server logic, reusable by app
 
 set(TARGET llama-server-impl)

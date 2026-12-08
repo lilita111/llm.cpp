@@ -1727,6 +1727,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_SAVE_PARTIAL_PREFIXES").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-disk-key"}, "KEY",
+        "encrypt the disk prompt cache with this key (default: disabled, requires --cache-disk and SSL support)",
+        [](common_params & params, const std::string & value) {
+            params.cache_disk_key = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_KEY").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cdisk", "--cache-disk"}, "PATH",
         "existing directory for the disk prompt cache (used with --index-prefixes)",
         [](common_params & params, const std::string & value) {

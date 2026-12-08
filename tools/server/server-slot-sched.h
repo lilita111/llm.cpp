@@ -4,6 +4,7 @@
 #include "server-task.h"
 
 #include "file-lock.h"
+#include "server-cache-crypto.h"
 
 #include <filesystem>
 #include <list>
@@ -107,13 +108,17 @@ struct server_prompt_cache_disk_entry {
 struct server_prompt_cache_disk {
     // compat: 16 hex chars, changes when the saved states can no longer be used (other model, mmproj, etc.)
     // limit_size: in bytes, 0 = no limit
+    // key: encrypts the file contents at rest, empty = plaintext
     server_prompt_cache_disk(const std::string & dir, const std::string & compat, size_t limit_size, bool has_mtmd,
-                             const std::string & model_id, bool per_model, bool log_startup = false);
+                             const std::string & model_id, bool per_model, const std::string & key = "", bool log_startup = false);
 
     const std::string & get_model_code() const { return model_code; }
 
     // the files as of the last operation, another server can change them at any time
     const std::list<server_prompt_cache_disk_entry> & get_entries() const { return entries; }
+
+    // seals the file contents at rest, disabled without a key
+    server_cache_crypto crypto;
 
     size_t size() const;
 
@@ -166,12 +171,28 @@ private:
 std::string server_prompt_cache_disk_compat(const common_params & params);
 
 struct server_prompt_cache {
-    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
+    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens, const std::string & key = "") {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
+        this->crypto.init(key);
     }
 
     std::list<server_prompt_cache_state> states;
+
+    // encrypts the state blobs kept in the RAM cache, no-op without a key
+    server_cache_crypto crypto;
+
+    // seal the state blobs with the RAM stage key
+    void protect(server_prompt_data & data) const {
+        if (!crypto.enabled) {
+            return;
+        }
+        common_state_data tmp;
+        crypto.seal_ram(data.main, tmp);
+        data.main = std::move(tmp);
+        crypto.seal_ram(data.drft, tmp);
+        data.drft = std::move(tmp);
+    }
 
     // optional, the states that are dropped from the RAM are saved there
     std::unique_ptr<server_prompt_cache_disk> disk;

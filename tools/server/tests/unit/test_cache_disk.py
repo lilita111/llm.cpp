@@ -266,3 +266,57 @@ def test_cache_disk_partial_prefix():
     partial = timings["cache_n"]
     assert 64 <= partial < len(long_prompt)
     assert timings["prompt_n"] == len(long_prompt) - partial
+
+
+def test_cache_disk_encrypted():
+    # the file is sealed with the disk key, the same key restores it after a restart
+    server.cache_disk_key = "test-key-1"
+    server.start()
+    process_prompt(PROMPT_A)
+    server.stop()
+
+    files = cache_files()
+    assert len(files) == 1
+    with open(files[0], "rb") as f:
+        magic = f.read(4)
+    assert magic == b"LCPE"
+
+    server.start()
+    timings = process_prompt(PROMPT_A)
+    assert TAG_DISK_LOAD in read_log()
+    # the last token is re-evaluated for the logits
+    assert timings["cache_n"] == len(PROMPT_A) - 1
+
+
+def test_cache_disk_encrypted_wrong_key():
+    # another key gives another compat: the file is ignored, not deleted
+    server.cache_disk_key = "test-key-1"
+    server.start()
+    process_prompt(PROMPT_A)
+    server.stop()
+
+    assert len(cache_files()) == 1
+
+    server.cache_disk_key = "test-key-2"
+    server.start()
+    timings = process_prompt(PROMPT_A)
+    assert TAG_DISK_LOAD not in read_log()
+    assert timings["cache_n"] == 0
+    assert len(cache_files()) == 1
+
+
+def test_cache_disk_encrypted_no_key():
+    # without a key the sealed files are invisible, not deleted
+    server.cache_disk_key = "test-key-1"
+    server.start()
+    process_prompt(PROMPT_A)
+    server.stop()
+
+    assert len(cache_files()) == 1
+
+    server.cache_disk_key = None
+    server.start()
+    timings = process_prompt(PROMPT_A)
+    assert TAG_DISK_LOAD not in read_log()
+    assert timings["cache_n"] == 0
+    assert len(cache_files()) == 1

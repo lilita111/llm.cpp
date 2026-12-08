@@ -128,6 +128,7 @@ class ServerProcess:
     sleep_idle_seconds: int | None = None
     cache_ram: int | None = None
     cache_disk: str | None = None
+    cache_disk_key: str | None = None
     save_partial_prefixes: bool = False
     cache_disk_max_size: int | None = None
     override_kv: str | None = None
@@ -321,6 +322,8 @@ class ServerProcess:
             server_args.extend(["--cache-ram", self.cache_ram])
         if self.cache_disk is not None:
             server_args.extend(["--save-prefixes", "--cache-disk", self.cache_disk])
+        if self.cache_disk_key is not None:
+            server_args.extend(["--cache-disk-key", self.cache_disk_key])
         if self.save_partial_prefixes:
             server_args.append("--save-partial-prefixes")
         if self.cache_disk_max_size is not None:
