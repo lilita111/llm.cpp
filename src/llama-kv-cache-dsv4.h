@@ -143,6 +143,25 @@ public:
     llama_kv_cache_iswa * get_raw() const;
     llama_kv_cache      * get_csa() const;
     llama_kv_cache      * get_hca() const;
+
+    uint32_t get_csa_ratio() const { return csa_ratio; }
+    uint32_t get_hca_ratio() const { return hca_ratio; }
+
+    // V4 pools overlapping groups (its compressor is twice as wide); V4.1 pools disjoint
+    // ones, like the reference's unflatten(1, (-1, ratio))
+    bool get_comp_overlap() const { return comp_overlap; }
+    uint32_t get_lid_ratio() const { return lid_ratio; }
+
+    // Compressed token ids per (sequence, position), for the engram n-gram lookback. Empty when
+    // the model has no engram. ENGRAM_NONE marks a position that was never written.
+    static constexpr int32_t ENGRAM_NONE = -2;
+    static constexpr int32_t ENGRAM_DEAD = -1;
+
+    bool engram_enabled() const { return !engram_hist.empty(); }
+    void engram_hist_copy(llama_seq_id seq_id_src, llama_seq_id seq_id_dst);
+    void engram_hist_clear(llama_seq_id seq_id, llama_pos p0);
+    void engram_set(llama_seq_id seq_id, llama_pos pos, int32_t cid);
+    int32_t engram_get(llama_seq_id seq_id, llama_pos pos) const;
     llama_kv_cache      * get_lid() const;
     llama_dsv4_comp_state * get_csa_state() const;
     llama_dsv4_comp_state * get_hca_state() const;
@@ -161,7 +180,19 @@ private:
     const uint32_t n_seq_max;
     const uint32_t n_rs_seq;
 
+    // compression ratios of the two compressed caches, taken from hparams.dsv4_compress_ratios.
+    // V4 uses 4 and 128; V4.1 uses 2 and 1. Order is first-seen among the non-zero values.
+    const uint32_t csa_ratio;
+    const uint32_t hca_ratio;
+    const bool     comp_overlap;
+    // the index cache holds one key per compressed position, so it is sized by the finest
+    // ratio any source compresses at. Everything that counts its rows needs this, not csa_ratio.
+    const uint32_t lid_ratio;
+
     std::vector<uint32_t> rs_idx;
+
+    std::vector<int32_t> engram_hist;   // [n_seq_max * engram_hist_size]
+    uint32_t engram_hist_size = 0;
 
     std::unique_ptr<llama_kv_cache_iswa> kv_raw;
     std::unique_ptr<llama_kv_cache>      kv_csa;
@@ -267,6 +298,8 @@ private:
 
 class llama_kv_cache_dsv4_context : public llama_memory_context_i {
 public:
+    llama_kv_cache_dsv4 * get_kv() const { return kv; }
+
     using slot_info_vec_t = llama_kv_cache::slot_info_vec_t;
     using stream_copy_info = llama_kv_cache::stream_copy_info;
 
@@ -303,6 +336,9 @@ public:
         // Final compressed-cache row ids written by state-backed commits.
         // A non-boundary CSA/LID decode step can target a masked scratch row.
         std::vector<int64_t> state_write_idxs;
+        // the same rows, addressed with the index cache's own per-stream stride: it is sized
+        // by the finest ratio and the compressor cache by its own, so the offsets differ
+        std::vector<int64_t> state_write_idxs_lid;
 
         // RoPE positions for state-backed commits.
         std::vector<int32_t> state_write_pos;
@@ -375,6 +411,19 @@ private:
     size_t i_next = 0;
 
     std::vector<llama_ubatch> ubatches;
+
+    llama_kv_cache_dsv4 * kv = nullptr;
+
+    const uint32_t csa_ratio = 0;
+    const uint32_t hca_ratio = 0;
+
+public:
+    // the graph classifies layers by these too, and must not re-derive them
+    uint32_t get_csa_ratio() const { return csa_ratio; }
+    uint32_t get_hca_ratio() const { return hca_ratio; }
+    bool get_comp_overlap() const { return kv->get_comp_overlap(); }
+
+private:
 
     std::vector<comp_plan> plans_csa;
     std::vector<comp_plan> plans_hca;

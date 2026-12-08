@@ -16,6 +16,8 @@ set(LLAMA_CORE_SOURCES
     llama-chat.cpp
     llama-context.cpp
     llama-cparams.cpp
+    llama-engram.cpp
+    llama-expert-stream.cpp
     llama-grammar.cpp
     llama-graph.cpp
     llama-hparams.cpp

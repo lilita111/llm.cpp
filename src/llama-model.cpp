@@ -7,6 +7,7 @@
 #include "llama-mmap.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
+#include "llama-expert-stream.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -38,6 +39,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
@@ -207,6 +209,7 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
         case LLM_ARCH_DOTS3NOTE:
             return new llama_model_dots3note(params);
         case LLM_ARCH_DEEPSEEK4:
+        case LLM_ARCH_DEEPSEEK41:
             return new llama_model_deepseek4(params);
         case LLM_ARCH_GLM_DSA:
             return new llama_model_glm_dsa(params);
@@ -1246,7 +1249,9 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
 
 struct llama_model::impl {
     impl() = default;
-    ~impl() = default;
+    // Custom destructor defined out-of-line below — must stop the async
+    // prefetch worker before any member (esp. mappings) is destroyed.
+    ~impl();
 
     uint64_t n_elements = 0;
 
@@ -1281,6 +1286,49 @@ struct llama_model::impl {
     bool has_tensor_overrides;
 
     std::vector<float> tensor_split_owned;
+
+    // Expert streaming state (active only when params.expert_streaming = true
+    // AND the model exposes routed expert tensors).
+    llama_expert_stream::manager expert_stream_mgr;
+    bool expert_stream_init = false;
+    int32_t expert_cache_size_mib = 0;
+    int32_t expert_keep_recent = 0;
+    // Expert prefetch: when true, a background worker issues non-blocking
+    // OS prefetch hints (madvise(WILLNEED) on Linux, PrefetchVirtualMemory
+    // on Windows) for the predicted next-token routed-expert pages, so the
+    // SSD reads overlap with the next forward pass's CPU compute and the
+    // next pass finds its expert weights already paged in.
+    bool expert_prefetch = false;
+    // Set of layer indices that are hash-routed (DeepSeek-V4 only): for
+    // these layers the per-token expert IDs depend only on the INPUT TOKEN
+    // (via ffn_gate_tid2eid), not on the hidden state, so they cannot be
+    // predicted from the previous token. We skip both fixation and
+    // prefetch prediction for these layers.
+    std::unordered_set<int> expert_hash_routed_layers;
+
+    // Expert fixation state (v7).
+    //
+    // Pins the routed-expert selection for the first N forward passes so
+    // the same experts are reused, avoiding repeated SSD reads. Implemented
+    // as a ggml graph node inserted by llm_graph_context::build_moe_ffn()
+    // (see llama-expert-stream.h) rather than a ggml_backend_sched
+    // eval-callback -- the eval-callback approach used in v6 forced the
+    // scheduler to synchronize once per MoE layer per token (and, because
+    // the callback was never unregistered, continued walking every graph
+    // node for the rest of the session even after the fixation window
+    // elapsed). The graph-node approach has none of that overhead: it's a
+    // small memcpy fused into the model's normal single-shot graph dispatch.
+    //
+    // `fixation_state` is owned here and referenced by raw pointer from
+    // graph nodes (via `fixation_node_args`, one per layer, also owned
+    // here in a vector that is never reallocated after load).
+    llama_expert_stream::fixation_state expert_fixation_state;
+    std::vector<llama_expert_stream::fixation_node_args> expert_fixation_node_args;
+
+    // impl destructor is declared at the top of this struct (out-of-line
+    // definition below) — it must stop the async prefetch worker BEFORE
+    // any member (esp. mappings) is destroyed, otherwise the worker would
+    // dereference a dangling mappings pointer.
 };
 
 bool llama_prec_policy::apply(ggml_tensor * res) const {
@@ -1341,6 +1389,21 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
         this->params.tensor_split = pimpl->tensor_split_owned.data();
     }
     pimpl->has_tensor_overrides = params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern;
+}
+
+// Defined out-of-line because the destructor body needs to see the full
+// definition of llama_expert_stream::manager (which is included via
+// llama-expert-stream.h) — keeping it inline in the struct would force
+// every translation unit that includes llama-model.h to also pull in
+// <thread>, <condition_variable>, etc.
+//
+// impl is declared as `protected:` in llama-model.h, so ~impl() must be
+// defined as a member function of llama_model (which has access), not as
+// a free function.
+llama_model::impl::~impl() {
+    if (expert_stream_init) {
+        expert_stream_mgr.stop_prefetch_thread();
+    }
 }
 
 llama_model::~llama_model() {
@@ -1617,8 +1680,19 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     LLAMA_LOG_INFO("%s: loading model tensors, this can take a while... (load_mode = %s)\n",
         __func__, load_mode_name);
 
+    // Expert streaming requires mmap demand paging. Extra buffer types
+    // (used for weight repacking) would copy tensors into separate buffers
+    // and break demand paging — routed experts would end up in a buffer
+    // with no data loaded. Force-disable extra bufts when expert streaming
+    // is active.
+    bool use_extra_bufts = params.use_extra_bufts;
+    if (params.expert_streaming && use_extra_bufts) {
+        LLAMA_LOG_WARN("%s: --expert-streaming requires mmap-backed tensors; disabling extra buffer types (weight repacking)\n", __func__);
+        use_extra_bufts = false;
+    }
+
     // build a list of buffer types for the CPU and GPU devices
-    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
+    pimpl->cpu_buft_list = make_cpu_buft_list(devices, use_extra_bufts, params.no_host);
     for (const auto & dev : devices) {
         buft_list_t buft_list = make_gpu_buft_list(dev.dev, split_mode, tensor_split);
         // add CPU buffer types as a fallback
@@ -1887,8 +1961,103 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // per-tensor activation precision policy
     prec_policy.load(ml, *this);
 
-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    // Expert streaming: when active, disable initial mmap prefetch so the OS
+    // does not eagerly read expert pages into RAM. We will then explicitly
+    // evict expert regions after data load (below).
+    const bool expert_streaming = params.expert_streaming;
+    if (expert_streaming) {
+        LLAMA_LOG_INFO("%s: expert streaming enabled — skipping initial mmap prefetch for routed expert tensors\n", __func__);
+    }
+    ml.init_mappings(!expert_streaming /*prefetch*/, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
+
+    // Initialize expert streaming manager if requested. We must do this
+    // BEFORE load_all_data so that we can identify expert regions, but the
+    // actual eviction happens AFTER load_all_data to ensure shared experts
+    // and dense tensors are properly paged in first.
+    if (expert_streaming) {
+        pimpl->expert_stream_mgr.init(ml.weights_map);
+        pimpl->expert_stream_init = pimpl->expert_stream_mgr.active();
+        pimpl->expert_cache_size_mib = params.expert_cache_size_mib;
+        pimpl->expert_keep_recent   = params.expert_keep_recent;
+        if (params.expert_keep_recent > 0) {
+            pimpl->expert_stream_mgr.set_keep_recent((size_t) params.expert_keep_recent);
+        }
+        // Expert fixation: arm the countdown (clamping negative to 0) and
+        // size the per-layer cache/node-args tables. This also (re-)builds
+        // expert_fixation_node_args with stable pointers into
+        // expert_fixation_state, which build_moe_ffn() will bake into the
+        // fixation graph node for each layer as ggml_map_custom1 userdata.
+        const int32_t n_fixation = std::max<int32_t>(0, params.expert_fixation);
+        const size_t  n_layer    = (size_t) hparams.n_layer();
+        pimpl->expert_fixation_state.configure(n_fixation, n_layer);
+        pimpl->expert_fixation_node_args.assign(n_layer, {});
+        for (size_t il = 0; il < n_layer; ++il) {
+            pimpl->expert_fixation_node_args[il].state = &pimpl->expert_fixation_state;
+            pimpl->expert_fixation_node_args[il].il    = (int) il;
+        }
+        // DeepSeek-V4: detect hash-routed layers (those that have a
+        // ffn_gate_tid2eid tensor). For these layers the per-token expert
+        // IDs are a deterministic function of the INPUT TOKEN (via the
+        // tid2eid lookup table), not the hidden state. This means:
+        //   (1) --expert-fixation cannot safely reuse the cached top-k
+        //       (different tokens need different experts; reusing would
+        //       trip GGML_ASSERT(i01 >= 0 && i01 < ne01) in mul_mat_id).
+        //   (2) --expert-prefetch cannot predict the next-token expert IDs
+        //       from the current-token expert IDs (they depend on the
+        //       next input token, which we don't know).
+        // We therefore record these layer indices and skip both fixation
+        // (build_moe_ffn checks selected_experts_in == nullptr) and
+        // prefetch prediction (expert_stream_collect_used checks the
+        // hash-routed set) for them. The features still work normally on
+        // the non-hash-routed layers (typically the deeper layers, where
+        // hash routing is disabled in favor of learned routing).
+        pimpl->expert_hash_routed_layers.clear();
+        for (size_t il = 0; il < n_layer; ++il) {
+            const std::string tid2eid_name = "blk." + std::to_string(il) + ".ffn_gate_tid2eid.weight";
+            if (ml.weights_map.find(tid2eid_name) != ml.weights_map.end()) {
+                pimpl->expert_hash_routed_layers.insert((int) il);
+            }
+        }
+        if (!pimpl->expert_stream_init) {
+            LLAMA_LOG_WARN("%s: --expert-streaming requested but no routed expert tensors detected; falling back to normal load\n", __func__);
+        } else {
+            pimpl->expert_stream_mgr.print_summary();
+            if (params.expert_keep_recent > 0) {
+                LLAMA_LOG_INFO("%s: expert keep-recent window = %d experts per layer\n",
+                    __func__, params.expert_keep_recent);
+            }
+            if (n_fixation > 0) {
+                LLAMA_LOG_INFO("%s: expert fixation active — top-k pinned for the first %d forward passes (graph-node based, no scheduler callback)\n",
+                    __func__, n_fixation);
+                if (params.n_gpu_layers > 0) {
+                    LLAMA_LOG_WARN("%s: --expert-fixation combined with GPU-offloaded layers (-ngl %d) is not supported; "
+                        "the fixation node requires the routed-expert selection tensor to stay on the CPU backend. "
+                        "Use -ngl 0 with --expert-streaming.\n", __func__, params.n_gpu_layers);
+                }
+            }
+            // Expert prefetch: spawn the background worker that issues
+            // non-blocking OS prefetch hints for the predicted next-token
+            // routed-expert pages. The worker sleeps on a condition
+            // variable until kickoff_prefetch() is called from
+            // expert_stream_post_compute() after each forward pass.
+            //
+            // We start the thread AFTER pimpl->mappings is populated
+            // (below) — actually we have to wait until pimpl->mappings is
+            // filled, which happens later in this function. So we defer
+            // the start_prefetch_thread() call until after the
+            // post-load eviction block below.
+            pimpl->expert_prefetch = params.expert_prefetch;
+            if (pimpl->expert_prefetch) {
+                LLAMA_LOG_INFO("%s: expert prefetch enabled — background worker will prefetch predicted next-token expert pages (effective load time ~0 after the first token)\n",
+                    __func__);
+            }
+            if (!pimpl->expert_hash_routed_layers.empty()) {
+                LLAMA_LOG_INFO("%s: %zu hash-routed MoE layer(s) detected — fixation and prefetch-prediction are skipped for these layers (their expert IDs depend on the input token, not the hidden state)\n",
+                    __func__, pimpl->expert_hash_routed_layers.size());
+            }
+        }
+    }
 
     // create the backend buffers
     // note: the buffers are owned by pimpl->ctxs_bufs, this is a raw-pointer view used to load the data
@@ -2025,7 +2194,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // load tensor data
     for (auto & [ctx, bufs] : ctx_bufs) {
-        if (!ml.load_all_data(ctx, bufs, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
+        if (!ml.load_all_data(ctx, bufs, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data, expert_streaming)) {
             return false;
         }
     }
@@ -2037,6 +2206,28 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+
+    // Expert streaming post-load: explicitly evict routed expert pages from
+    // the working set so that only shared experts and dense tensors remain
+    // resident. The OS will demand-page experts back in on first access
+    // during MoE forward.
+    //
+    // Note: This must run AFTER pimpl->mappings is populated above so the
+    // manager can resolve mmap addresses.
+    if (expert_streaming && pimpl->expert_stream_init) {
+        LLAMA_LOG_INFO("%s: evicting routed expert pages from RAM (expert streaming)\n", __func__);
+        pimpl->expert_stream_mgr.evict_all(pimpl->mappings);
+        if (pimpl->expert_cache_size_mib > 0) {
+            LLAMA_LOG_INFO("%s: expert cache target = %d MiB\n", __func__, pimpl->expert_cache_size_mib);
+        }
+        // Spawn the background prefetch worker now that pimpl->mappings is
+        // populated. The worker will sleep until the first non-warmup
+        // forward pass completes and kickoff_prefetch() is called from
+        // expert_stream_post_compute(). Stopping it is handled by ~impl().
+        if (pimpl->expert_prefetch) {
+            pimpl->expert_stream_mgr.start_prefetch_thread(pimpl->mappings);
+        }
+    }
 
     return true;
 }
@@ -3011,6 +3202,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                 }
             } break;
         case LLM_ARCH_DEEPSEEK4:
+        case LLM_ARCH_DEEPSEEK41:
             {
                 GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE);
 
@@ -3339,6 +3531,180 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     return llm->res->get_gf();
 }
 
+// Expert streaming: post-token LRU maintenance hook invoked by
+// llama_context::graph_compute. No-op when expert streaming is inactive.
+void llama_model::expert_stream_post_compute() const {
+    if (!pimpl->expert_stream_init) {
+        return;
+    }
+    const auto & mappings = pimpl->mappings;
+    if (mappings.empty()) {
+        return;
+    }
+
+    // LRU keep-recent: evict experts outside the per-layer LRU window.
+    if (pimpl->expert_keep_recent > 0) {
+        size_t n_evicted = pimpl->expert_stream_mgr.lru_evict_stale(mappings);
+        LLAMA_LOG_DEBUG("%s: expert_stream LRU evicted %zu experts\n", __func__, n_evicted);
+    }
+
+    // Optional byte-budget fallback (rarely used together with keep-recent).
+    const int32_t target_mib = pimpl->expert_cache_size_mib;
+    if (target_mib > 0) {
+        pimpl->expert_stream_mgr.lru_maintain(
+            mappings,
+            (size_t) target_mib * 1024 * 1024);
+    }
+
+    // Expert prefetch: kick off the background worker to issue non-blocking
+    // OS prefetch hints for the predicted next-token expert pages. The
+    // prediction was just refreshed by expert_stream_collect_used() above
+    // (called before this from llama_context::graph_compute). This call
+    // returns immediately — the prefetch work happens on the worker thread,
+    // overlapping with the next forward pass's CPU compute.
+    if (pimpl->expert_prefetch) {
+        pimpl->expert_stream_mgr.kickoff_prefetch();
+    }
+}
+
+// Scan the computed graph for "ffn_moe_topk-<il>" tensors and notify the
+// expert-stream manager of which experts were used per layer.
+//
+// This both updates the LRU keep-recent state (when enabled) AND records
+// the per-layer expert IDs as the prediction for the next-token prefetch
+// (when --expert-prefetch is enabled). The graph scan is therefore run
+// when EITHER feature is enabled.
+//
+// Hash-routed layers (DeepSeek-V4 only) are explicitly skipped: their
+// expert IDs are a deterministic function of the INPUT TOKEN (via the
+// ffn_gate_tid2eid lookup table), not the hidden state, so the previous
+// token's selection is NOT a valid prediction for the next token.
+void llama_model::expert_stream_collect_used(struct ggml_cgraph * gf) const {
+    if (!pimpl->expert_stream_init) {
+        return;
+    }
+    // Skip the scan entirely if neither keep-recent nor prefetch needs the
+    // per-layer expert IDs.
+    if (pimpl->expert_keep_recent == 0 && !pimpl->expert_prefetch) {
+        return;
+    }
+    if (!gf) {
+        return;
+    }
+    const int n_nodes = ggml_graph_n_nodes(gf);
+    for (int i = 0; i < n_nodes; ++i) {
+        ggml_tensor * t = ggml_graph_node(gf, i);
+        if (!t) continue;
+        const char * tname = ggml_get_name(t);
+        if (!tname) continue;
+        static const char prefix[] = "ffn_moe_topk-";
+        const size_t plen = sizeof(prefix) - 1;
+        if (strncmp(tname, prefix, plen) != 0) continue;
+        int il = atoi(tname + plen);
+        // Skip hash-routed layers (DeepSeek-V4): their expert IDs depend
+        // on the input token, not the hidden state, so they are not
+        // useful as a prediction for the next token. They are also not
+        // useful for LRU bookkeeping since the same expert may be
+        // repeatedly used by different tokens due to the hash table
+        // structure (LRU is harmless but pointless here, and skipping
+        // saves the per-token scan cost).
+        if (pimpl->expert_hash_routed_layers.count(il)) {
+            continue;
+        }
+        if (t->type != GGML_TYPE_I32) continue;
+        if (t->buffer && !ggml_backend_buffer_is_host(t->buffer)) {
+            continue;
+        }
+        const int n_expert_used = (int) t->ne[0];
+        const int n_tokens      = (int) t->ne[1];
+        if (n_expert_used <= 0 || n_tokens <= 0) continue;
+        const int32_t * data = (const int32_t *) t->data;
+        if (!data) continue;
+        std::vector<int32_t> ids;
+        ids.reserve(n_expert_used * n_tokens);
+        for (int k = 0; k < n_expert_used * n_tokens; ++k) {
+            int32_t v = data[k];
+            if (v < 0) continue;
+            ids.push_back(v);
+        }
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        if (!ids.empty()) {
+            // LRU keep-recent bookkeeping (no-op when keep_recent == 0,
+            // checked inside notify_used).
+            if (pimpl->expert_keep_recent > 0) {
+                pimpl->expert_stream_mgr.notify_used(il, (const uint32_t *) ids.data(), ids.size());
+            }
+            // Prefetch prediction: record the per-layer expert IDs as
+            // the prediction for the next-token expert selection. The
+            // background worker (if started) will issue prefetch hints
+            // for these regions when kickoff_prefetch() is called from
+            // expert_stream_post_compute().
+            if (pimpl->expert_prefetch) {
+                pimpl->expert_stream_mgr.record_used(il, (const uint32_t *) ids.data(), ids.size());
+            }
+        }
+    }
+}
+
+// Whether expert fixation is currently pinning the routed-expert selection
+// (countdown > 0). Used to decide whether to skip LRU maintenance for this
+// token (fixation guarantees no new experts were paged in this token, so
+// there is nothing new to evict).
+bool llama_model::expert_stream_fixation_active() const {
+    return pimpl->expert_stream_init && pimpl->expert_fixation_state.remaining.load(std::memory_order_relaxed) > 0;
+}
+
+// Whether expert fixation is configured (even if the window has expired).
+// Used by llama_context::graph_params() to decide whether to hand the
+// fixation state/node-args pointers to llm_graph_context, which in turn
+// decides whether build_moe_ffn() inserts the fixation graph node at all.
+bool llama_model::expert_stream_fixation_configured() const {
+    return pimpl->expert_stream_init && pimpl->expert_fixation_state.configured;
+}
+
+// Pointer to the shared fixation runtime state, or nullptr if fixation is
+// not configured. Consumed by build_moe_ffn() via llm_graph_params.
+llama_expert_stream::fixation_state * llama_model::expert_stream_fixation_state() const {
+    if (!expert_stream_fixation_configured()) {
+        return nullptr;
+    }
+    return &pimpl->expert_fixation_state;
+}
+
+// Per-layer node-argument table (size == n_layer), or nullptr if fixation
+// is not configured. Consumed by build_moe_ffn() via llm_graph_params.
+const std::vector<llama_expert_stream::fixation_node_args> * llama_model::expert_stream_fixation_node_args() const {
+    if (!expert_stream_fixation_configured()) {
+        return nullptr;
+    }
+    return &pimpl->expert_fixation_node_args;
+}
+
+// Mark whether a warmup forward pass is in flight, so the fixation graph
+// node skips capture/override on placeholder warmup data. Called from
+// llama_context::set_warmup().
+void llama_model::expert_stream_set_warmup(bool value) const {
+    if (!pimpl->expert_stream_init) {
+        return;
+    }
+    pimpl->expert_fixation_state.warmup.store(value, std::memory_order_relaxed);
+}
+
+// Tick the fixation countdown. Called once per non-warmup graph_compute
+// (NOT once per layer -- the per-layer graph nodes all read the same
+// countdown value via fixation_state::remaining). When it reaches 0, the
+// fixation graph nodes fall back to a plain per-layer memcpy passthrough,
+// with no further bookkeeping cost.
+void llama_model::expert_stream_tick_fixation() const {
+    int32_t remaining = pimpl->expert_fixation_state.remaining.load(std::memory_order_relaxed);
+    if (remaining > 0) {
+        pimpl->expert_fixation_state.remaining.store(remaining - 1, std::memory_order_relaxed);
+        LLAMA_LOG_DEBUG("%s: expert fixation — %d forward passes remaining\n",
+            __func__, remaining - 1);
+    }
+}
+
 
 //
 // interface implementation
@@ -3363,6 +3729,11 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.expert_streaming            =*/ false,
+        /*.expert_cache_size_mib       =*/ 0,
+        /*.expert_keep_recent          =*/ 0,
+        /*.expert_fixation             =*/ 0,
+        /*.expert_prefetch             =*/ false,
     };
 
     return result;
@@ -3419,7 +3790,7 @@ int32_t llama_model_n_head_kv(const llama_model * model) {
 int32_t llama_model_n_swa(const llama_model * model) {
     // dsv4 kv-cache has SWA but it cannot be used as a rollback because of
     // other compression ratios, so we return 0 here
-    if (model->arch == LLM_ARCH_DEEPSEEK4) {
+    if (model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_DEEPSEEK41) {
         return 0;
     }
     return model->hparams.n_swa;
@@ -3506,6 +3877,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_DEEPSEEK2OCR:
         case LLM_ARCH_DEEPSEEK32:
         case LLM_ARCH_DEEPSEEK4:
+        case LLM_ARCH_DEEPSEEK41:
         case LLM_ARCH_MUSE_GLIMMER:
         case LLM_ARCH_MUSE_SPARK:
         case LLM_ARCH_PLM:
@@ -3819,7 +4191,8 @@ llama_model_base::llama_model_base(const struct llama_model_params & params) : l
     TENSOR_SKIP           (llama_model_loader::TENSOR_SKIP),
     TENSOR_SKIP_IF_VIRTUAL(llama_model_loader::TENSOR_SKIP_IF_VIRTUAL),
     TENSOR_ALLOW_RESHAPE  (llama_model_loader::TENSOR_ALLOW_RESHAPE),
-    TENSOR_READ_LAZY      (llama_model_loader::TENSOR_READ_LAZY) {}
+    TENSOR_READ_LAZY      (llama_model_loader::TENSOR_READ_LAZY),
+    TENSOR_HOST           (llama_model_loader::TENSOR_HOST) {}
 
 ggml_tensor * llama_model_base::create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     GGML_ASSERT(ml != nullptr);

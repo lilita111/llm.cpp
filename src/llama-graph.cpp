@@ -1,7 +1,12 @@
 #include "llama-graph.h"
 
+#include "llama-mmap.h"
+
+#include <cinttypes>
+
 #include "llama-impl.h"
 #include "llama-model.h"
+#include "llama-engram.h"
 #include "llama-moe-cache.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
@@ -166,6 +171,114 @@ bool llm_graph_input_embd_h::can_reuse(const llm_graph_params & params) {
     res &= (!params.ubatch.embd_state) || (h      && h->ne[1]      == params.ubatch.n_tokens);
 
     return res;
+}
+
+void llm_graph_input_engram::set_input(const llama_ubatch * ubatch) {
+    if (kv.empty() || ubatch == nullptr || ubatch->token == nullptr) {
+        return;
+    }
+
+    auto * cache = mctx->get_kv();
+    GGML_ASSERT(cache != nullptr && cache->engram_enabled());
+
+    llama_engram_tables t;
+    t.token_map   = (const int32_t *) model.engram_token_map->data;
+    t.primes      = (const int64_t *) model.engram_primes->data;
+    t.offsets     = (const int64_t *) model.engram_offsets->data;
+    t.multipliers = (const int64_t *) model.engram_multipliers->data;
+    t.n_layer     = hparams.engram_n_layer;
+    t.n_head      = hparams.engram_n_head;
+    t.max_ngram   = hparams.engram_max_ngram;
+    t.n_hash_cols = hparams.engram_n_hash_cols;
+    t.head_dim    = hparams.engram_head_dim;
+    t.pad_id      = t.token_map[hparams.engram_pad_token];
+
+    const uint32_t n_tokens = ubatch->n_tokens;
+    const size_t   row      = (size_t) t.n_hash_cols*t.head_dim;
+
+    // the whole batch goes into the history first: an n-gram inside the batch looks back at
+    // tokens of this same batch
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        cache->engram_set(ubatch->seq_id[i][0], ubatch->pos[i], t.token_map[ubatch->token[i]]);
+    }
+
+    std::vector<int32_t> hist(t.max_ngram);
+    std::vector<float>   buf(row*n_tokens);
+    // every row this layer will read, hashed before anything is read
+    std::vector<int64_t> todas((size_t) n_tokens * t.n_hash_cols);
+
+    // H4. These rows are random reads over a 189 GiB mapping, issued one at a time on the
+    // thread the graph is waiting on. The addresses come from the token ids alone, so nothing
+    // about them has to wait for anything -- which is the whole reason this is worth timing.
+    static int64_t t_engram_us  = 0;
+    static int64_t n_engram_row = 0;
+    static int64_t n_engram_set = 0;
+    const int64_t t0_engram = ggml_time_us();
+
+    for (uint32_t e = 0; e < t.n_layer; ++e) {
+        const auto & layer = model.layers[hparams.engram_layer_ids[e]];
+
+        GGML_ASSERT(ggml_backend_buffer_is_host(layer.engram_embd->buffer));
+
+        const uint8_t * w  = (const uint8_t *) layer.engram_embd->data;
+        const uint8_t * sc = (const uint8_t *) layer.engram_embd_scale->data;
+
+        // H4. Two passes on purpose. The first only hashes -- it touches no table memory, so it
+        // cannot fault -- and by the end of it every address this layer will read is known.
+        // The second reads. Between them, the OS is handed the whole list at once, so the
+        // faults go out together instead of one per row on the thread the graph waits on.
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            const llama_seq_id s = ubatch->seq_id[i][0];
+            const llama_pos    p = ubatch->pos[i];
+
+            bool blocked = false;
+            for (uint32_t g = 0; g < t.max_ngram; ++g) {
+                const llama_pos q   = p - (llama_pos) g;
+                const int32_t   cid = q < 0 ? llama_kv_cache_dsv4::ENGRAM_DEAD : cache->engram_get(s, q);
+
+                blocked = blocked || cid == llama_kv_cache_dsv4::ENGRAM_DEAD
+                                  || cid == llama_kv_cache_dsv4::ENGRAM_NONE;
+                hist[g] = blocked ? t.pad_id : cid;
+            }
+
+            llama_engram_hash_row(t, e, hist.data(), todas.data() + (size_t) i*t.n_hash_cols);
+        }
+
+        // hand the whole list to the OS at once (upstream's llama_prefetch coalesces and
+        // merges the ranges): the faults go out together instead of one per row on the
+        // thread the graph waits on
+        {
+            llama_memory_ranges ranges;
+            ranges.reserve(todas.size()*2);
+            for (size_t k = 0; k < todas.size(); ++k) {
+                ranges.push_back({(const void *) (w  + (size_t) todas[k]*t.head_dim), t.head_dim});
+                ranges.push_back({(const void *) (sc + (size_t) todas[k]*(t.head_dim/32)), t.head_dim/32});
+            }
+            llama_prefetch(std::move(ranges));
+        }
+
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            const int64_t * r = todas.data() + (size_t) i*t.n_hash_cols;
+            float * dst = buf.data() + (size_t) i*row;
+            for (uint32_t c = 0; c < t.n_hash_cols; ++c) {
+                llama_engram_dequant_row(w  + (size_t) r[c]*t.head_dim,
+                                         sc + (size_t) r[c]*(t.head_dim/32),
+                                         t.head_dim, dst + (size_t) c*t.head_dim);
+            }
+        }
+
+        ggml_backend_tensor_set(kv[e], buf.data(), 0, row*n_tokens*sizeof(float));
+    }
+
+    t_engram_us  += ggml_time_us() - t0_engram;
+    n_engram_row += (int64_t) t.n_layer * n_tokens * t.n_hash_cols;
+    n_engram_set++;
+    if ((n_engram_set % 64) == 0) {
+        LLAMA_LOG_DEBUG("engram: %" PRId64 " us over %" PRId64 " set_input calls, %" PRId64 " rows "
+                "(%.3f ms per call, %.1f us per row)\n",
+                t_engram_us, n_engram_set, n_engram_row,
+                t_engram_us/1000.0/n_engram_set, (double) t_engram_us/n_engram_row);
+    }
 }
 
 void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
@@ -938,6 +1051,36 @@ static bool dsv4_compress_debug() {
     return debug;
 }
 
+static void dsv4_set_cand_pin(
+        ggml_tensor * dst,
+        const llama_kv_cache_dsv4_context::comp_plan & plan,
+        size_t n_tokens,
+        int64_t n_stream) {
+    if (!dst || !dst->buffer) {
+        return;
+    }
+
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+    GGML_ASSERT((int64_t) plan.n_visible.size() == (int64_t) n_tokens);
+    GGML_ASSERT(dst->ne[1] == (int64_t) n_tokens/n_stream);
+
+    const int64_t n_blocks = dst->ne[0];
+    const int64_t block    = plan.n_kv/n_blocks;
+    float * data = (float *) dst->data;
+
+    for (int64_t i = 0; i < (int64_t) n_tokens; ++i) {
+        // the block holding this query's newest compressed position. A query that sees
+        // nothing yet pins nothing.
+        const int32_t n_visible = plan.n_visible[i];
+        const int64_t last = n_visible > 0 ? (int64_t) (n_visible - 1)/block : -1;
+
+        for (int64_t j = 0; j < n_blocks; ++j) {
+            data[i*n_blocks + j] = j == last ? INFINITY : 0.0f;
+        }
+    }
+}
+
 static void dsv4_set_comp_inputs(
         const llm_graph_input_dsv4::comp_input & inp,
         const llama_kv_cache_dsv4_context::comp_plan & plan,
@@ -945,6 +1088,7 @@ static void dsv4_set_comp_inputs(
         bool debug,
         uint32_t n_tokens,
         int64_t n_stream) {
+    dsv4_set_cand_pin(inp.cand_pin, plan, n_tokens, n_stream);
     dsv4_set_i32(inp.state_pos, plan.state_pos);
     dsv4_set_i32(inp.state_persist_src_idxs, plan.state_persist_src_idxs);
     dsv4_set_i32(inp.state_persist_dst_idxs, plan.state_persist_dst_idxs);
@@ -954,8 +1098,12 @@ static void dsv4_set_comp_inputs(
     dsv4_set_i32(inp.state_snapshot_dst_idxs, plan.state_snapshot_dst_idxs);
     dsv4_set_i32(inp.state_read_idxs, plan.state_read_idxs);
     dsv4_set_i64(inp.state_write_idxs, plan.state_write_idxs);
+    dsv4_set_i64(inp.state_write_idxs_lid, plan.state_write_idxs_lid);
     dsv4_set_i32(inp.state_write_pos, plan.state_write_pos);
     dsv4_set_kq_mask(inp.kq_mask, plan, n_tokens, n_stream);
+    if (inp.lid_mask != inp.kq_mask) {
+        dsv4_set_kq_mask(inp.lid_mask, plan, n_tokens, n_stream);
+    }
 
     if (debug || dsv4_compress_debug()) {
         LLAMA_LOG_INFO("%s: %s n_tokens=%u, n_stream=%d, state_persist_dst=%s, state_write_pos=%s\n",
@@ -1004,6 +1152,9 @@ static bool dsv4_can_reuse_comp_input(
     res &= dsv4_can_reuse_tensor_1d(inp.state_write_idxs, plan.state_write_idxs.size());
     res &= dsv4_can_reuse_tensor_1d(inp.state_write_pos, plan.state_write_pos.size());
     res &= dsv4_can_reuse_kq_mask(inp.kq_mask, plan, n_tokens, n_stream);
+    if (inp.lid_mask != inp.kq_mask) {
+        res &= dsv4_can_reuse_kq_mask(inp.lid_mask, plan, n_tokens, n_stream);
+    }
 
     return res;
 }
@@ -1030,7 +1181,9 @@ static void dsv4_build_comp_inputs(
         const llama_kv_cache_dsv4_context::comp_plan & plan,
         const char * name,
         const llama_cparams & cparams,
-        int64_t n_stream) {
+        int64_t n_stream,
+        int64_t cand_block,
+        int64_t cand_topk) {
     inp.state_pos = dsv4_build_input_1d(ctx, GGML_TYPE_I32, plan.state_pos.size(), std::string("dsv4_") + name + "_state_pos");
     inp.state_persist_src_idxs = dsv4_build_input_1d(ctx, GGML_TYPE_I32, plan.state_persist_src_idxs.size(), std::string("dsv4_") + name + "_state_persist_src_idxs");
     inp.state_persist_dst_idxs = dsv4_build_input_1d(ctx, GGML_TYPE_I32, plan.state_persist_dst_idxs.size(), std::string("dsv4_") + name + "_state_persist_dst_idxs");
@@ -1040,6 +1193,7 @@ static void dsv4_build_comp_inputs(
     inp.state_snapshot_dst_idxs = dsv4_build_input_1d(ctx, GGML_TYPE_I32, plan.state_snapshot_dst_idxs.size(), std::string("dsv4_") + name + "_state_snapshot_dst_idxs");
     inp.state_read_idxs = dsv4_build_input_1d(ctx, GGML_TYPE_I32, plan.state_read_idxs.size(), std::string("dsv4_") + name + "_state_read_idxs");
     inp.state_write_idxs = dsv4_build_input_1d(ctx, GGML_TYPE_I64, plan.state_write_idxs.size(), std::string("dsv4_") + name + "_state_write_idxs");
+    inp.state_write_idxs_lid = dsv4_build_input_1d(ctx, GGML_TYPE_I64, plan.state_write_idxs_lid.size(), std::string("dsv4_") + name + "_state_write_idxs_lid");
     inp.state_write_pos = dsv4_build_input_1d(ctx, GGML_TYPE_I32, plan.state_write_pos.size(), std::string("dsv4_") + name + "_state_write_pos");
 
     if (plan.n_kv > 0) {
@@ -1051,6 +1205,25 @@ static void dsv4_build_comp_inputs(
         inp.kq_mask = ggml_new_tensor_4d(ctx, (strcmp(name, "lid") != 0 && cparams.flash_attn) || (strcmp(name, "lid") == 0 && cparams.fused_lid) ? GGML_TYPE_F16 : GGML_TYPE_F32, plan.n_kv, n_tokens/n_stream, 1, n_stream);
         ggml_set_input(inp.kq_mask);
         ggml_set_name(inp.kq_mask, (std::string("dsv4_") + name + "_kq_mask").c_str());
+
+        // the indexer scores against this group's positions but needs the fused_lid type,
+        // not the attention one. Same tensor when they agree, which is the common case.
+        const ggml_type lid_type = cparams.fused_lid ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        if (lid_type == inp.kq_mask->type) {
+            inp.lid_mask = inp.kq_mask;
+        } else {
+            inp.lid_mask = ggml_new_tensor_4d(ctx, lid_type, plan.n_kv, n_tokens/n_stream, 1, n_stream);
+            ggml_set_input(inp.lid_mask);
+            ggml_set_name(inp.lid_mask, (std::string("dsv4_") + name + "_lid_mask").c_str());
+        }
+
+        // the block pin is only built when the selection can bite: with every block inside the
+        // top-k the mask it produces is the identity (bench/dsv41/prova_blocos_candidatos.py)
+        if (cand_block > 0 && plan.n_kv % cand_block == 0 && plan.n_kv/cand_block > cand_topk) {
+            inp.cand_pin = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, plan.n_kv/cand_block, n_tokens/n_stream, 1, n_stream);
+            ggml_set_input(inp.cand_pin);
+            ggml_set_name(inp.cand_pin, (std::string("dsv4_") + name + "_cand_pin").c_str());
+        }
     }
 }
 
@@ -1573,6 +1746,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     moe_cache        (params.moe_cache),
     prec_policy      (params.prec_policy),
     hdmd             (params.hdmd),
+    expert_fixation_state     (params.expert_fixation_state),
+    expert_fixation_node_args (params.expert_fixation_node_args),
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
@@ -1968,7 +2143,7 @@ ggml_tensor * llm_graph_context::build_ffn(
                     const float limit = hparams.swiglu_clamp_shexp[il];
                     constexpr float eps = 1e-6f;
                     if (limit > eps) {
-                        if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_GLM5_NEXT || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0)) {
+                        if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_GLM5_NEXT || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0)) {
                             cur = ggml_swiglu_clamp(ctx0, cur, tmp, limit);
                         } else {
                             tmp = ggml_clamp(ctx0, tmp, -limit, limit);
@@ -2270,6 +2445,46 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
         cb(selected_experts->src[0], "ffn_moe_argsort", il);
     }
+
+    // Expert fixation (v7): optionally pin the routed-expert selection so
+    // the same experts are reused across a warmup window of forward
+    // passes, avoiding repeated SSD reads for --expert-streaming models.
+    //
+    // This is implemented as an ordinary ggml graph node
+    // (GGML_OP_MAP_CUSTOM1) rather than a ggml_backend_sched eval-callback,
+    // so it participates in the model's normal single-shot graph dispatch:
+    // no scheduler-level node-by-node synchronization, and the graph's
+    // topology (hence "graph reuse" across tokens) never changes based on
+    // the live countdown -- only what the node computes does. See
+    // llama-expert-stream.h for the full rationale.
+    //
+    // The node is named "ffn_moe_topk-<il>" (same name the raw argsort
+    // output would otherwise have taken) so that downstream consumers --
+    // both the mul_mat_id calls below and expert_stream_collect_used()'s
+    // LRU bookkeeping -- transparently see whichever selection is actually
+    // used to compute this token, fixation-overridden or not.
+    //
+    // IMPORTANT: fixation is ONLY safe when the selection was produced by
+    // the router's argsort_top_k (i.e. selected_experts_in == nullptr).
+    // When selected_experts_in is non-null — which happens on DeepSeek-V4
+    // hash-routed layers (selected_experts = ggml_get_rows(tid2eid, tokens))
+    // — the per-token expert IDs are a deterministic function of the
+    // INPUT TOKEN, not the hidden state. Reusing token N's IDs on
+    // token N+1 would feed out-of-range expert indices into mul_mat_id,
+    // tripping GGML_ASSERT(i01 >= 0 && i01 < ne01) in ops.cpp. We
+    // therefore skip the fixation node entirely on the hash-routed path;
+    // those layers see no SSD I/O benefit from fixation anyway (their
+    // expert IDs depend only on token IDs, which we cannot predict from
+    // the previous token either, so expert-prefetch also skips them via
+    // the same `selected_experts_in != nullptr` check in
+    // expert_stream_collect_used()).
+    if (expert_fixation_state != nullptr && il >= 0 &&
+        expert_fixation_node_args != nullptr && (size_t) il < expert_fixation_node_args->size() &&
+        selected_experts_in == nullptr) {
+        selected_experts = ggml_map_custom1(ctx0, selected_experts,
+            llama_expert_stream::fixation_apply, /*n_tasks=*/1,
+            (void *) &(*expert_fixation_node_args)[il]);
+    }
     cb(selected_experts, "ffn_moe_topk", il);
 
     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
@@ -2389,7 +2604,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     const float limit = hparams.swiglu_clamp_exp[il];
                     constexpr float eps = 1e-6f;
                     if (limit > eps) {
-                        if (arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_GLM5_NEXT || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0) || arch == LLM_ARCH_HY_V4) {
+                        if (arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_GLM5_NEXT || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0) || arch == LLM_ARCH_HY_V4) {
                             cur = ggml_swiglu_clamp(ctx0, cur, up, limit);
                         } else {
                             up = ggml_clamp(ctx0, up, -limit, limit);
@@ -3791,9 +4006,12 @@ llm_graph_input_dsv4 * llm_graph_context::build_inp_dsv4() const {
     inp_raw->self_k_rot = raw_ctx->build_input_k_rot(ctx0);
     auto inp = std::make_unique<llm_graph_input_dsv4>(cparams, std::move(inp_raw), mctx_cur);
 
-    dsv4_build_comp_inputs(ctx0, inp->inp_csa, mctx_cur->get_csa_plan(ubatch), "csa", cparams, n_stream);
-    dsv4_build_comp_inputs(ctx0, inp->inp_hca, mctx_cur->get_hca_plan(ubatch), "hca", cparams, n_stream);
-    dsv4_build_comp_inputs(ctx0, inp->inp_lid, mctx_cur->get_lid_plan(ubatch), "lid", cparams, n_stream);
+    dsv4_build_comp_inputs(ctx0, inp->inp_csa, mctx_cur->get_csa_plan(ubatch), "csa", cparams, n_stream,
+            hparams.dsv4_candidate_block_size, hparams.dsv4_candidate_topk_blocks);
+    dsv4_build_comp_inputs(ctx0, inp->inp_hca, mctx_cur->get_hca_plan(ubatch), "hca", cparams, n_stream,
+            hparams.dsv4_candidate_block_size, hparams.dsv4_candidate_topk_blocks);
+    dsv4_build_comp_inputs(ctx0, inp->inp_lid, mctx_cur->get_lid_plan(ubatch), "lid", cparams, n_stream,
+            hparams.dsv4_candidate_block_size, hparams.dsv4_candidate_topk_blocks);
     inp->inp_csa.k_rot = mctx_cur->get_csa()->build_input_k_rot(ctx0);
     inp->inp_hca.k_rot = mctx_cur->get_hca()->build_input_k_rot(ctx0);
     inp->inp_lid.k_rot = mctx_cur->get_lid()->build_input_k_rot(ctx0);

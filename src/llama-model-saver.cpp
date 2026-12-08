@@ -338,6 +338,45 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_HASH_LAYER_COUNT,                     hparams.dsv4_hash_layer_count);
     add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,             hparams.hc_low_rank);
 
+    // DeepSeek-V4.1: the source-layer lists and the candidate-block indexer knobs.
+    // Without them the loader falls back to the V4 rule (ratio == 4 selects the index
+    // sources), which matches no V4.1 layer and leaves its indexer tensors unconsumed.
+    if (model->arch == LLM_ARCH_DEEPSEEK41) {
+        add_kv(LLM_KV_DSV41_SEMANTICS,                   hparams.dsv4_v41);
+
+        std::vector<uint32_t> kv_source_layer_ids;
+        std::vector<uint32_t> index_source_layer_ids;
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            if (hparams.dsv4_is_kv_source[il]) {
+                kv_source_layer_ids.push_back(il);
+            }
+            if (hparams.dsv4_is_index_source[il]) {
+                index_source_layer_ids.push_back(il);
+            }
+        }
+        add_kv(LLM_KV_KV_SOURCE_LAYER_IDS,               kv_source_layer_ids);
+        add_kv(LLM_KV_INDEX_SOURCE_LAYER_IDS,            index_source_layer_ids);
+
+        if (hparams.dsv4_candidate_source_layer >= 0) {
+            add_kv(LLM_KV_CANDIDATE_SOURCE_LAYER,        hparams.dsv4_candidate_source_layer);
+        }
+        add_kv(LLM_KV_CANDIDATE_BLOCK_SIZE,              hparams.dsv4_candidate_block_size);
+        add_kv(LLM_KV_CANDIDATE_TOPK_BLOCKS,             hparams.dsv4_candidate_topk_blocks);
+
+        // the engram group only means something whole: write all of it or none
+        if (hparams.engram_n_layer > 0) {
+            add_kv(LLM_KV_ENGRAM_PRESENT,                true);
+            add_kv(LLM_KV_ENGRAM_LAYER_IDS, std::vector<uint32_t>(
+                    hparams.engram_layer_ids.begin(), hparams.engram_layer_ids.begin() + hparams.engram_n_layer));
+            add_kv(LLM_KV_ENGRAM_HEAD_DIM,               hparams.engram_head_dim);
+            add_kv(LLM_KV_ENGRAM_HEAD_COUNT,             hparams.engram_n_head);
+            add_kv(LLM_KV_ENGRAM_MAX_NGRAM,              hparams.engram_max_ngram);
+            add_kv(LLM_KV_ENGRAM_PAD_TOKEN,              hparams.engram_pad_token);
+            add_kv(LLM_KV_ENGRAM_NUM_EMBD, std::vector<uint32_t>(
+                    hparams.engram_num_embd.begin(), hparams.engram_num_embd.begin() + hparams.engram_n_layer));
+        }
+    }
+
     // the PLE group only means anything whole: write all of it or none
     if (hparams.ple_n_heads > 0) {
         std::vector<uint32_t> ple_layers;

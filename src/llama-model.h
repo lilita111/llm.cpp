@@ -561,6 +561,14 @@ struct llama_layer {
     struct ggml_tensor * indexer_comp_ape   = nullptr;
     struct ggml_tensor * indexer_comp_norm  = nullptr;
 
+    // DeepSeek-V4.1 engram. embd and embd_scale stay on the CPU: they are gathered on the host,
+    // 24 rows per token, and the table is ~91 GiB per layer.
+    struct ggml_tensor * engram_embd       = nullptr;
+    struct ggml_tensor * engram_embd_scale = nullptr;
+    struct ggml_tensor * engram_wkv        = nullptr;
+    struct ggml_tensor * engram_q          = nullptr;
+    struct ggml_tensor * engram_k          = nullptr;
+
     // cogvlm
     struct ggml_tensor * visexp_attn_wqkv = nullptr;
     struct ggml_tensor * visexp_attn_wo   = nullptr;
@@ -738,6 +746,13 @@ struct llama_model {
     struct ggml_tensor * output_b        = nullptr;
     struct ggml_tensor * output_norm_enc = nullptr;
 
+    // DeepSeek-V4.1 engram hash tables, built from the tokenizer at conversion time. Small, and
+    // read on the host: the C++ side only does integer arithmetic with them.
+    struct ggml_tensor * engram_token_map   = nullptr;
+    struct ggml_tensor * engram_primes      = nullptr;
+    struct ggml_tensor * engram_offsets     = nullptr;
+    struct ggml_tensor * engram_multipliers = nullptr;
+
 
     // NVFP4 per-tensor scale2, input_scale for LM head
     struct ggml_tensor * output_s    = nullptr;
@@ -899,6 +914,47 @@ struct llama_model {
 
     ggml_cgraph * build_graph(const llm_graph_params & params) const;
 
+    // Expert streaming: post-token LRU maintenance hook invoked by
+    // llama_context::graph_compute. No-op when expert streaming is inactive.
+    void expert_stream_post_compute() const;
+
+    // Expert streaming: scan the computed graph for "ffn_moe_topk-<il>"
+    // tensors and notify the manager of which experts were used per layer.
+    // No-op when expert streaming or keep-recent is inactive.
+    void expert_stream_collect_used(struct ggml_cgraph * gf) const;
+
+    // Expert fixation: whether the fixation window is currently active
+    // (countdown > 0). Used to decide whether to skip LRU maintenance for
+    // this token (no new experts were paged in, so nothing to evict).
+    bool expert_stream_fixation_active() const;
+
+    // Expert fixation: whether fixation is configured (--expert-fixation > 0
+    // and expert streaming initialized). Used by llm_graph_context to decide
+    // whether to insert the fixation graph node in build_moe_ffn(). This is
+    // intentionally independent of the live countdown so that the graph's
+    // topology never changes based on `remaining` (required for correctness
+    // of "graph reuse" across tokens).
+    bool expert_stream_fixation_configured() const;
+
+    // Expert fixation: pointer to the shared runtime state consumed by the
+    // fixation graph node (see llama-expert-stream.h). Returns nullptr when
+    // fixation is not configured.
+    llama_expert_stream::fixation_state * expert_stream_fixation_state() const;
+
+    // Expert fixation: per-layer node-argument table (size == n_layer),
+    // passed as ggml_map_custom1 userdata by build_moe_ffn(). Returns
+    // nullptr when fixation is not configured.
+    const std::vector<llama_expert_stream::fixation_node_args> * expert_stream_fixation_node_args() const;
+
+    // Expert fixation: mark whether a warmup forward pass is currently in
+    // flight, so the fixation graph node does not capture/override using
+    // placeholder warmup data. Called from llama_context::set_warmup().
+    void expert_stream_set_warmup(bool value) const;
+
+    // Expert fixation: tick the countdown. Called once per non-warmup
+    // graph_compute (NOT once per layer). O(1) per call.
+    void expert_stream_tick_fixation() const;
+
     virtual void load_stats  (llama_model_loader & ml) = 0;
     virtual void load_hparams(llama_model_loader & ml) = 0;
     virtual void load_vocab  (llama_model_loader & ml) = 0;
@@ -934,6 +990,7 @@ struct llama_model_base : public llama_model {
     const int TENSOR_SKIP_IF_VIRTUAL;
     const int TENSOR_ALLOW_RESHAPE;
     const int TENSOR_READ_LAZY;
+    const int TENSOR_HOST;
 
     explicit llama_model_base(const llama_model_params & params);
     virtual ~llama_model_base() = default;

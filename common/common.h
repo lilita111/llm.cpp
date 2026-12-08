@@ -398,12 +398,27 @@ struct common_params_speculative {
         return synth_len != -1.0 || !synth_rates.empty();
     }
 
+    // Any speculative type rejects tokens, and a rejected token has to be undone in the
+    // recurrent state too -- on a DSV4 cache the compressor keeps a partial group that the
+    // raw KV does not know how to roll back. Restricting this to model-based drafts left
+    // every n-gram type decoding into a cache it could not rewind: the next batch then
+    // arrived with positions past the ones the cache still held. Depth is the largest draft
+    // any active type can produce; the snapshots are 24 KiB each, so being generous is free.
     uint32_t need_n_rs_seq() const {
-        bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
-            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 || t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+        const bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
+            return t != COMMON_SPECULATIVE_TYPE_NONE;
         });
-
-        return needs_rs_seq ? draft.n_max : 0u;
+        if (!needs_rs_seq) {
+            return 0u;
+        }
+        int32_t depth = draft.n_max;
+        const bool has_ngram_mod = std::any_of(types.begin(), types.end(), [&](auto t) {
+            return t == COMMON_SPECULATIVE_TYPE_NGRAM_MOD;
+        });
+        if (has_ngram_mod) {
+            depth = std::max(depth, ngram_mod.n_max);
+        }
+        return depth > 0 ? (uint32_t) depth : 0u;
     }
 };
 
@@ -580,6 +595,32 @@ struct common_params {
     bool kv_unified        = false; // enable unified KV cache
 
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
+    // [EXPERIMENTAL] Expert streaming: skip prefetching routed expert
+    // weights into RAM at startup. OS demand-pages them from SSD on
+    // MoE forward. Reduces startup time and RAM usage for large MoE
+    // models (e.g. MiniMax-M2.7 230B-A10B, Qwen3.5-235B-A22B-style MoE).
+    bool expert_streaming       = false;
+    // [EXPERIMENTAL] Target RAM (MiB) for the routed expert page cache.
+    // 0 = rely on OS page replacement.
+    int32_t expert_cache_size_mib = 0;
+    // [EXPERIMENTAL] Keep N most-recently-used experts per layer in RAM
+    // by explicitly evicting (MADV_DONTNEED) experts outside the LRU
+    // window. 0 = disabled.
+    int32_t expert_keep_recent = 0;
+    // [EXPERIMENTAL] Expert fixation: for the first N forward passes,
+    // override the MoE router top-k with cached expert IDs from the
+    // first token, forcing the same experts to be used. Eliminates
+    // SSD I/O for expert weight loading during the fixation window.
+    // 0 = disabled. Orthogonal to --override-kv.
+    int32_t expert_fixation = 0;
+    // [EXPERIMENTAL] Expert prefetch: asynchronously prefetch routed-expert
+    // pages from SSD into the OS page cache in parallel with CPU compute,
+    // using the previous-token router output as the prediction for the
+    // next-token expert selection. Hides SSD read latency behind CPU work
+    // so the next forward pass finds its expert weights already paged in.
+    // Only meaningful with --expert-streaming.
+    bool expert_prefetch = false;
+
     bool verbose_prompt    = false; // print prompt tokens before generation
     bool display_prompt    = true;  // print prompt before generation
     bool no_kv_offload     = false; // disable KV offloading

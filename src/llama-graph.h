@@ -4,6 +4,7 @@
 #include "llama-batch.h"
 #include "llama-hparams.h"
 #include "llama-adapter.h"
+#include "llama-expert-stream.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -624,9 +625,20 @@ public:
         ggml_tensor * state_snapshot_dst_idxs = nullptr; // I32 [n_state_snapshot]
         ggml_tensor * state_read_idxs  = nullptr; // I32 [ratio*n_state_write]
         ggml_tensor * state_write_idxs = nullptr; // I64 [n_state_write]
+        ggml_tensor * state_write_idxs_lid = nullptr; // I64 [n_state_write], index cache stride
         ggml_tensor * state_write_pos  = nullptr; // I32 [n_state_write]
 
         ggml_tensor * kq_mask    = nullptr; // F32 [n_kv, n_batch/n_stream, 1, n_stream]
+
+        // the same mask, typed for the lightning indexer instead of for attention: the fused
+        // op asserts F16 and the unfused path adds it to an F32 score. Aliases kq_mask when
+        // the two types already agree.
+        ggml_tensor * lid_mask   = nullptr;
+
+        // V4.1 first-level indexer: +inf on the block holding each query's newest compressed
+        // position, 0 elsewhere. Null when the model has no block selection, or when every
+        // block fits in the top-k and the selection is provably the identity.
+        ggml_tensor * cand_pin   = nullptr; // F32 [n_kv/block, n_batch/n_stream, 1, n_stream]
 
         ggml_tensor * k_rot      = nullptr;
     };
@@ -657,6 +669,31 @@ public:
     comp_input inp_lid;
 
     const llama_cparams cparams;
+
+    const llama_kv_cache_dsv4_context * mctx;
+};
+
+// DeepSeek-V4.1 conditional memory. The table is ~91 GiB per layer and only n_hash_cols rows
+// are read per token, so the gather and the FP8 dequantization run on the host and the graph
+// gets one plain F32 tensor per engram layer.
+class llm_graph_input_engram : public llm_graph_input_i {
+public:
+    llm_graph_input_engram(
+            const llama_hparams & hparams,
+            const llama_model & model,
+            const llama_kv_cache_dsv4_context * mctx) :
+        hparams(hparams),
+        model(model),
+        mctx(mctx) {
+    }
+    ~llm_graph_input_engram() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    std::vector<ggml_tensor *> kv; // per engram layer: F32 [n_hash_cols*head_dim, n_tokens]
+
+    const llama_hparams & hparams;
+    const llama_model   & model;
 
     const llama_kv_cache_dsv4_context * mctx;
 };
@@ -809,6 +846,14 @@ struct llm_graph_params {
     const llama_prec_policy * prec_policy = nullptr;
 
     const llama_hadamard * hdmd = nullptr;
+
+    // Expert fixation (v7): non-null only when --expert-fixation was
+    // configured for a MoE model. See llama-expert-stream.h for why this is
+    // implemented as a graph node rather than a scheduler eval-callback.
+    // Constant for the lifetime of a given llama_context, so it does not
+    // need to participate in allow_reuse()'s topology comparison below.
+    llama_expert_stream::fixation_state                         * expert_fixation_state      = nullptr;
+    const std::vector<llama_expert_stream::fixation_node_args>  * expert_fixation_node_args  = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1062,6 +1107,11 @@ struct llm_graph_context {
     const llama_prec_policy * prec_policy;
 
     const llama_hadamard * hdmd;
+
+    // Expert fixation (v7): see llm_graph_params and llama-expert-stream.h.
+    // Consumed by build_moe_ffn() to optionally pin routed-expert selection.
+    llama_expert_stream::fixation_state                         * expert_fixation_state      = nullptr;
+    const std::vector<llama_expert_stream::fixation_node_args>  * expert_fixation_node_args  = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 

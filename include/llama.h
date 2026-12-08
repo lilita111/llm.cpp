@@ -354,6 +354,95 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+
+        // [EXPERIMENTAL] Expert streaming: when true, routed (non-shared)
+        // expert weights are NOT prefetched into RAM at model load time.
+        // The OS demand-pages them from SSD on first access during MoE
+        // forward. Significantly reduces startup time and RAM usage for
+        // large MoE models (e.g. MiniMax-M2.7 230B-A10B, Qwen3.5-MoE).
+        //
+        // Supported for any MoE architecture whose routed expert tensors
+        // use the standard naming blk.%d.ffn_{gate,up,down,gate_up}_exps.weight,
+        // including: Qwen3-MoE, Qwen3.5-MoE, MiniMax-M2 / MiniMax-M2.7,
+        // DeepSeek-V2 / V3. Shared expert tensors (ffn_*_shexp) and router
+        // tensors (ffn_gate_inp) are always kept in RAM.
+        // Implies use_mmap = true and use_mlock = false.
+        bool expert_streaming;
+
+        // [EXPERIMENTAL] Target RAM usage (in MiB) for the routed expert
+        // page cache. When 0, no explicit eviction is performed and the
+        // OS manages page replacement. When > 0, an LRU-like eviction
+        // pass runs after each token to keep resident expert bytes at or
+        // below this target. Only meaningful when expert_streaming = true.
+        int32_t expert_cache_size_mib;
+
+        // [EXPERIMENTAL] Number of most-recently-used experts to keep
+        // resident in RAM per layer, on top of OS page-cache behaviour.
+        // When 0, only the OS page cache decides what stays resident.
+        // When > 0, after each forward pass the manager explicitly evicts
+        // (MADV_DONTNEED / VirtualUnlock) the pages of experts that fell
+        // out of the per-layer LRU window of size N. Only meaningful when
+        // expert_streaming = true.
+        int32_t expert_keep_recent;
+
+        // [EXPERIMENTAL] Expert fixation: for the first N forward passes
+        // after model load, override the MoE router's top-k selection with
+        // the expert IDs computed on the very first token. This forces the
+        // SAME experts to be used for N tokens, eliminating SSD I/O for
+        // expert weight loading during the fixation window.
+        //
+        // 0 = disabled (default). Only meaningful when expert_streaming = true.
+        //
+        // Implementation: a per-node eval callback intercepts the
+        // "ffn_moe_topk-<il>" tensors (output of argsort_top_k). On the
+        // first token, the real top-k result is cached per layer. On
+        // subsequent tokens within the fixation window, the cached IDs
+        // overwrite the freshly-computed top-k BEFORE mul_mat_id runs,
+        // so the same expert weights are read from the page cache.
+        //
+        // Per-token overhead: O(1) when fixation is inactive (counter == 0,
+        // callback returns false for all nodes). When active, the callback
+        // adds one synchronization point per MoE layer per token (a few
+        // microseconds), which is negligible compared to SSD I/O savings.
+        //
+        // Orthogonal to --override-kv: --override-kv modifies model
+        // metadata at load time (e.g. expert_used_count), while
+        // --expert-fixation overrides the runtime top-k selection. They
+        // can be combined: --override-kv expands expert_used_count to
+        // compensate for the accuracy impact of fixation, while
+        // --expert-fixation eliminates SSD thrash.
+        int32_t expert_fixation;
+
+        // [EXPERIMENTAL] Expert prefetch: when true, a background thread
+        // asynchronously prefetches routed-expert weight pages from SSD
+        // into the OS page cache in parallel with CPU compute, so the next
+        // forward pass finds its expert weights already paged in (effective
+        // load time ~0).
+        //
+        // Prediction strategy: the per-layer expert IDs selected on the
+        // previous (non-warmup) forward pass are used as the prediction
+        // for the current pass. Adjacent tokens almost always share most of
+        // their routed experts (especially during decode), so this prediction
+        // is highly accurate. The prefetch is issued as a non-blocking OS
+        // hint (madvise(WILLNEED) on Linux, PrefetchVirtualMemory on
+        // Windows), which lets the kernel schedule the SSD reads in the
+        // background while the CPU works through the early layers of the
+        // forward pass.
+        //
+        // The first forward pass after load has no prediction available;
+        // demand-paging handles it as usual. Subsequent passes benefit
+        // from the prediction.
+        //
+        // On DeepSeek-V4 models with hash-routed layers
+        // (dsv4_hash_layer_count > 0), fixation and prefetch-prediction
+        // are automatically skipped for those layers because their expert
+        // IDs depend on the input token, not the hidden state, and cannot
+        // be predicted from the previous token. Non-hash-routed layers
+        // still benefit from both features.
+        //
+        // Only meaningful when expert_streaming = true. Orthogonal to
+        // expert_fixation and expert_keep_recent.
+        bool expert_prefetch;
     };
 
     struct llama_sampler_seq_config {

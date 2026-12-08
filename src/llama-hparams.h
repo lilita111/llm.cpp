@@ -328,8 +328,36 @@ struct llama_hparams {
     uint32_t dsv4_hc_mult              = 0;
     uint32_t dsv4_hc_sinkhorn_iters    = 0;
     uint32_t dsv4_hash_layer_count     = 0;
+
+    // DeepSeek-V4.1 engram (conditional memory). engram_n_layer == 0 means no engram.
+    uint32_t engram_n_layer     = 0;
+    uint32_t engram_head_dim    = 0;
+    uint32_t engram_n_head      = 0;
+    uint32_t engram_max_ngram   = 0;
+    uint32_t engram_pad_token   = 0;
+    uint32_t engram_n_hash_cols = 0;  // (max_ngram - 1) * n_head
+    // V4.1 only: which layers produce the compressed KV and which run their own indexer query.
+    // V4 has neither key and falls back to the compression ratio.
+    // which layer's compressed caches this one reads. V4.1 shares them from the nearest
+    // preceding kv source; V4 gives every layer its own, so there this is the identity.
+    // first level of the V4.1 indexer: it is the identity while every block fits in the
+    // top-k, which bounds the context this port can serve exactly
+    int32_t  dsv4_candidate_source_layer = -1;
+    uint32_t dsv4_candidate_block_size  = 0;
+    uint32_t dsv4_candidate_topk_blocks = 0;
+
+    std::array<int32_t, LLAMA_MAX_LAYERS> dsv4_kv_src_layer = {};
+
+    std::array<bool, LLAMA_MAX_LAYERS> dsv4_is_kv_source    = {};
+    std::array<bool, LLAMA_MAX_LAYERS> dsv4_is_index_source = {};
+
+    std::array<uint32_t, LLAMA_MAX_LAYERS> engram_layer_ids = {};
+    std::array<uint32_t, LLAMA_MAX_LAYERS> engram_num_embd  = {};
     float    dsv4_compress_rope_base   = 0.0f;
     float    dsv4_hc_eps               = 0.0f;
+    // V4.1 semantics: no per-head q norm, hc mix threaded one sublayer ahead, final collapse
+    // with the last ffn mix. Set from the arch for the main model, from a KV for a DFLASH draft.
+    bool     dsv4_v41                  = false;
     std::array<uint32_t, LLAMA_MAX_LAYERS> dsv4_compress_ratios;
 
     // 0 = full rank (DeepSeek-V4)

@@ -1686,6 +1686,38 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
 
+    // Expert streaming implies mmap (no mlock) so the OS can page experts
+    // in/out. Force these on the user's behalf with a warning if they
+    // requested otherwise. use_mmap/use_mlock are encoded in the single
+    // `load_mode` enum:
+    //   LLAMA_LOAD_MODE_AUTO       -> mmap unless a device does not support it
+    //   LLAMA_LOAD_MODE_NONE       -> no mmap, no mlock
+    //   LLAMA_LOAD_MODE_MMAP       -> mmap only
+    //   LLAMA_LOAD_MODE_MLOCK      -> mlock only (no mmap)
+    //   LLAMA_LOAD_MODE_MMAP_MLOCK -> mmap + mlock
+    // AUTO already resolves to mmap in the loader (see
+    // llama_model_loader's load_mode handling), so it is compatible.
+    if (params.expert_streaming) {
+        const bool mmap_ok    = (mparams.load_mode == LLAMA_LOAD_MODE_MMAP) ||
+                                (mparams.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK) ||
+                                (mparams.load_mode == LLAMA_LOAD_MODE_AUTO);
+        const bool want_mlock = (mparams.load_mode == LLAMA_LOAD_MODE_MLOCK) ||
+                                (mparams.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK);
+        if (!mmap_ok) {
+            LOG_WRN("%s: --expert-streaming requires mmap; forcing load_mode = MMAP\n", __func__);
+            mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
+        }
+        if (want_mlock) {
+            LOG_WRN("%s: --expert-streaming is incompatible with mlock; forcing load_mode = MMAP (no mlock)\n", __func__);
+            mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
+        }
+    }
+    mparams.expert_streaming      = params.expert_streaming;
+    mparams.expert_cache_size_mib = params.expert_cache_size_mib;
+    mparams.expert_keep_recent    = params.expert_keep_recent;
+    mparams.expert_fixation       = params.expert_fixation;
+    mparams.expert_prefetch       = params.expert_prefetch;
+
     if (params.kv_overrides.empty()) {
         mparams.kv_overrides = NULL;
     } else {

@@ -2692,6 +2692,41 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_RPC"));
     add_opt(common_arg(
+        {"--expert-streaming"},
+        "skip prefetching routed expert weights at startup; OS demand-pages them from SSD on MoE forward (implies --load-mode mmap, conflicts with mlock). Supported for Qwen3.8-Flash-Next (qwen4exp), Qwen3/3.5-MoE, MiniMax-M2/M2.7, DeepSeek-V2/V3/V4/V4.1 and any MoE arch that uses the standard ffn_*_exps tensor names.",
+        [](common_params & params) {
+            params.expert_streaming = true;
+        }
+    ).set_env("LLAMA_ARG_EXPERT_STREAMING"));
+    add_opt(common_arg(
+        {"--expert-cache-size"}, "N_MiB",
+        "target RAM (MiB) for the routed expert page cache when --expert-streaming is active. 0 = let OS manage (default: 0). When set, an LRU-style byte-budget eviction pass runs after each token.",
+        [](common_params & params, const std::string & value) {
+            params.expert_cache_size_mib = std::stoi(value);
+        }
+    ).set_env("LLAMA_ARG_EXPERT_CACHE_SIZE"));
+    add_opt(common_arg(
+        {"--expert-keep-recent"}, "N",
+        "keep the N most-recently-used routed experts per layer resident in RAM by explicitly evicting experts outside the LRU window after each forward pass. 0 = disabled (default: 0). Only meaningful with --expert-streaming. Recommended: equal to or slightly larger than num_experts_per_tok (e.g. 8 for MiniMax-M2.7).",
+        [](common_params & params, const std::string & value) {
+            params.expert_keep_recent = std::stoi(value);
+        }
+    ).set_env("LLAMA_ARG_EXPERT_KEEP_RECENT"));
+    add_opt(common_arg(
+        {"--expert-fixation"}, "N",
+        "for the first N forward passes, pin the MoE router's top-k selection to the cached expert IDs from the first (non-warmup) pass, forcing the SAME routed experts to be reused and eliminating repeated SSD I/O for expert weight loading. 0 = disabled (default: 0). Only meaningful with --expert-streaming. Implemented as a graph node (not a scheduler callback): near-zero overhead whether active, expired, or unused, and never fragments the per-token compute graph. Fully orthogonal to --override-kv: --override-kv modifies model metadata at load time (e.g. minimax-m2.expert_used_count), while --expert-fixation overrides the runtime top-k selection. They are commonly combined: --override-kv expands expert_used_count to compensate for fixation's accuracy impact, while --expert-fixation eliminates SSD thrash. Example: --expert-streaming --expert-fixation 64 --override-kv \"minimax-m2.expert_count=int:256,minimax-m2.expert_used_count=int:12\".",
+        [](common_params & params, const std::string & value) {
+            params.expert_fixation = std::stoi(value);
+        }
+    ).set_env("LLAMA_ARG_EXPERT_FIXATION"));
+    add_opt(common_arg(
+        {"--expert-prefetch"},
+        "asynchronously prefetch routed-expert weight pages from SSD into the OS page cache in parallel with CPU compute, so the next forward pass finds its expert weights already paged in (effective load time ~0). Predicts the next-token experts from the previous-token router output and issues non-blocking prefetch hints (madvise(WILLNEED) on Linux, PrefetchVirtualMemory on Windows) from a background thread. Only meaningful with --expert-streaming. The first token after load is not prefetched (no prediction available yet); demand-paging handles it as usual. Recommended for decode-heavy workloads on slow SSDs. On DeepSeek-V4/V4.1 models with hash-routed layers, fixation and prefetch-prediction are automatically skipped for those layers (their expert IDs depend on the input token, not the hidden state).",
+        [](common_params & params) {
+            params.expert_prefetch = true;
+        }
+    ).set_env("LLAMA_ARG_EXPERT_PREFETCH"));
+    add_opt(common_arg(
         {"-lm", "--load-mode"}, "MODE",
         "model loading mode (default: auto)\n"
         "- auto: mmap, unless a device does not support it\n"

@@ -5,6 +5,7 @@
 #include "gguf.h"
 #include "llama-hparams.h"
 #include "llama.h"
+#include "llama-expert-stream.h"
 
 #include <algorithm>
 #include <array>
@@ -12,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <future>
+#include <mutex>
 #include <regex>
 #include <unordered_set>
 
@@ -1175,8 +1177,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             throw std::runtime_error(format("missing tensor info mapping for %s", tn.str().c_str()));
         }
 
-        // skip unused tensors
-        if (info.op == GGML_OP_NONE || (flags & TENSOR_SKIP)) {
+        // skip unused tensors. A host tensor is used -- just not by the graph.
+        if (!(flags & TENSOR_HOST) && (info.op == GGML_OP_NONE || (flags & TENSOR_SKIP))) {
             const size_t nbytes = ggml_nbytes(t_meta);
             LLAMA_LOG_WARN("model has unused tensor %s (size = %zu bytes) -- ignoring\n", tn.str().c_str(), nbytes);
 
@@ -1215,6 +1217,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         // select the buffer type for this tensor
         const buft_list_t * buft_list;
+        if (flags & TENSOR_HOST) {
+            // the host dereferences ->data, so it has to live where the host can reach it
+            buft_list = buft_list_cpu;
+        } else
         switch (info.layer) {
             case LLM_TENSOR_LAYER_INPUT:
                 buft_list = buft_list_input;
@@ -1258,6 +1264,15 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                     break;
                 }
             }
+        }
+
+        if (!buft && (flags & TENSOR_HOST)) {
+            // no graph op runs on it, so there is nothing to ask the backend about
+            auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            if (!cpu_dev) {
+                throw std::runtime_error("no CPU backend found");
+            }
+            buft = ggml_backend_dev_buffer_type(cpu_dev);
         }
 
         if (!buft) {
@@ -1427,7 +1442,27 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
                 }
             }
 
-            const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
+            // Prefetch is for warming a mapping that will be used whole and that fits.
+            // When the file is larger than free memory it cannot help: everything it brings
+            // in beyond what fits evicts what it brought in before. Measured on a 467 GiB
+            // model with 125 GiB of RAM: free memory at 0.1 GiB and the process trimmed to
+            // 0.1 GiB, which is paging, not caching.
+            size_t prefetch_size = prefetch && use_mmap ? (size_t) -1 : 0;
+
+            if (prefetch_size != 0) {
+                auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+                if (cpu_dev) {
+                    size_t free_mem = 0, total_mem = 0;
+                    ggml_backend_dev_memory(cpu_dev, &free_mem, &total_mem);
+
+                    const size_t headroom = 8ull*1024*1024*1024;
+                    if (free_mem > 0 && file->size() + headroom > free_mem) {
+                        LLAMA_LOG_INFO("%s: not prefetching: %.1f GiB of mapping against %.1f GiB free\n",
+                                __func__, file->size()/1073741824.0, free_mem/1073741824.0);
+                        prefetch_size = 0;
+                    }
+                }
+            }
 
             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
                     lazy.for_file(idx));
@@ -1555,7 +1590,8 @@ bool llama_model_loader::load_all_data(
         std::vector<ggml_backend_buffer_t> & bufs,
         llama_mlocks * lmlocks,
         llama_progress_callback progress_callback,
-        void * progress_callback_user_data) {
+        void * progress_callback_user_data,
+        bool expert_streaming) {
     if (files.empty()) {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             set_tensor_data(t, set_tensor_data_ud);
@@ -1694,6 +1730,27 @@ bool llama_model_loader::load_all_data(
             }
         }
 
+        // Expert streaming: skip data touching for routed expert tensors in
+        // the mmap path. We still need to allocate the tensor's buffer slot
+        // (so the graph can reference it), but we must NOT validate or read
+        // its data here — otherwise the OS would page in expert data,
+        // defeating the purpose of expert streaming.
+        const bool is_routed_expert = expert_streaming &&
+            llama_expert_stream::is_routed_expert_tensor(ggml_get_name(cur) ? ggml_get_name(cur) : "");
+
+        // Warn once if --check-tensors was requested but routed expert
+        // validation is being skipped due to expert streaming.
+        if (is_routed_expert && check_tensors) {
+            static std::once_flag flag;
+            std::call_once(flag, [] {
+                LLAMA_LOG_WARN("%s: --check-tensors is active but routed expert tensor validation "
+                               "is skipped because --expert-streaming is on (validating would page "
+                               "all experts into RAM and defeat the purpose of expert streaming). "
+                               "Validate the GGUF file separately with `gguf-dump` if you suspect corruption.\n",
+                               __func__);
+            });
+        }
+
         size_t n_size = ggml_nbytes(cur);
 
         const bool from_mapping = use_mmap || lazy.has(cur);
@@ -1712,7 +1769,10 @@ bool llama_model_loader::load_all_data(
                 }
             }
 
-            if (check_tensors) {
+            // routed experts are NOT validated when expert streaming is on:
+            // validating would fault all expert pages into RAM and defeat
+            // the purpose (see the warning above)
+            if (check_tensors && !is_routed_expert) {
                 validation_result.emplace_back(std::async(std::launch::async, [cur, data, n_size] {
                     return std::make_pair(cur, ggml_validate_row_data(cur->type, data, n_size));
                 }));
@@ -1720,21 +1780,41 @@ bool llama_model_loader::load_all_data(
 
             GGML_ASSERT(buf_mmap || cur->data); // either we have a buffer to allocate the tensor in, or it is already allocated
             if (buf_mmap && cur->data == nullptr) {
+                // Even for routed experts we still need to set up the tensor
+                // buffer pointer (the OS will demand-page on first access).
                 ggml_backend_tensor_alloc(buf_mmap, cur, data);
-
-                // locking a lazy tensor would fault all of it in, which is what lazy avoids
+                // locking a lazy tensor would fault all of it in, which is what lazy avoids;
+                // likewise, mlocks should be nullptr when expert_streaming is on (forced
+                // by common_model_params_to_llama), but guard anyway
                 if (lmlocks && !lazy.has(cur)) {
                     const auto & lmlock = lmlocks->at(weight->idx);
                     lmlock->grow_to(weight->offs + n_size);
                 }
 
+                // Track mmap usage for ALL tensors (including routed experts)
+                // so that the final unmap_fragment cleanup does not unmap the
+                // expert regions. The cleanup is skipped when expert_streaming
+                // is active, but we still update mmaps_used for consistency
+                // and in case other code paths inspect it.
                 auto & mmap_used = mmaps_used[weight->idx];
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
-            } else {
+            } else if (!is_routed_expert) {
+                // Only call tensor_set for non-expert tensors. For routed
+                // experts we want to leave the data untouched (OS will
+                // demand-page it in on first access during inference).
                 ggml_backend_tensor_set(cur, data, 0, n_size);
+
+                auto & mmap_used = mmaps_used[weight->idx];
+                mmap_used.first  = std::min(mmap_used.first,  weight->offs);
+                mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             }
-        } else {
+        } else if (!is_routed_expert) {
+            // Non-mmap path: skip reading routed expert data from file.
+            // The expert tensor's data pointer will be set up by the buffer
+            // allocator but not populated; expert streaming requires mmap
+            // (enforced by caller), so this branch should not be reached
+            // for routed experts in practice.
             const auto & file = files.at(weight->idx);
 
             if (ggml_backend_buffer_is_host(cur->buffer)) {
@@ -1840,8 +1920,12 @@ bool llama_model_loader::load_all_data(
 
     // check if this is the last call and do final cleanup
     if (size_done >= size_data) {
-        // unmap offloaded tensors and metadata
-        if (use_mmap) {
+        // unmap offloaded tensors and metadata.
+        // Skip this entirely when expert_streaming is active: routed expert
+        // tensors intentionally have their pages not yet faulted in, so
+        // mmaps_used does not cover their byte ranges. Calling unmap_fragment
+        // here would unmap the expert regions on Linux and break inference.
+        if (use_mmap && !expert_streaming) {
             for (uint32_t idx = 0; idx < mappings.size(); idx++) {
                 const auto & mmap_used = mmaps_used.at(idx);
                 auto & mapping = mappings.at(idx);

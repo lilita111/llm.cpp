@@ -15,8 +15,32 @@
 #include <sstream>
 #include <stdexcept>
 
-static constexpr uint32_t DSV4_CSA_RATIO = 4;
-static constexpr uint32_t DSV4_HCA_RATIO = 128;
+// The two distinct non-zero compression ratios, in order of first appearance.
+// V4 has {4, 128}, V4.1 has {2, 1}. Layers with ratio 0 use the raw cache only.
+static std::pair<uint32_t, uint32_t> dsv4_comp_ratios(const llama_model & model) {
+    uint32_t a = 0;
+    uint32_t b = 0;
+
+    for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
+        const uint32_t r = model.hparams.dsv4_compress_ratios[il];
+        if (r == 0 || r == a || r == b) {
+            continue;
+        }
+        if (a == 0) {
+            a = r;
+        } else if (b == 0) {
+            b = r;
+        } else {
+            throw std::runtime_error("DSV4: more than two distinct compression ratios");
+        }
+    }
+
+    if (a == 0) {
+        throw std::runtime_error("DSV4: no non-zero compression ratio in hparams");
+    }
+
+    return { a, b == 0 ? a : b };
+}
 
 static constexpr uint32_t DSV4_STATE_MAGIC         = 0x34565344; // DSV4
 static constexpr uint32_t DSV4_STATE_VERSION       = 1;
@@ -436,7 +460,8 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
         uint32_t kv_size,
         uint32_t n_stream,
         uint32_t n_rs_seq,
-        const std::vector<uint32_t> & rs_idx) {
+        const std::vector<uint32_t> & rs_idx,
+        uint32_t kv_size_lid) {
     llama_kv_cache_dsv4_context::comp_plan plan;
     plan.n_visible.resize(ubatch.n_tokens);
     plan.n_stream = dsv4_comp_graph_n_stream(ubatch, n_stream);
@@ -528,6 +553,10 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
             const int64_t cache_off = dsv4_stream_offset(n_stream, seq_id, kv_size);
 
             plan.state_write_idxs.push_back(cache_off + pos/ratio);
+            if (kv_size_lid > 0) {
+                plan.state_write_idxs_lid.push_back(
+                        dsv4_stream_offset(n_stream, seq_id, kv_size_lid) + pos/ratio);
+            }
             plan.state_write_pos.push_back((int32_t) source_start);
             ++state_write_counts[seq_id];
 
@@ -548,7 +577,10 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
         }
     }
 
-    if (ratio == DSV4_CSA_RATIO && !plan.state_pos.empty()) {
+    // the dummy block keeps the plan non-empty so the graph shapes stay constant when no group
+    // completes in this ubatch. It is not overlap-specific: append_dummy_block already handles
+    // both, and with ratio 2 a decode step closes a group only every other token.
+    if (!plan.state_pos.empty()) {
         assert(kv_size > 0);
 
         // Pad each stream to the reserve plan's block count.
@@ -557,6 +589,10 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
             const int32_t source_idx = state_source_idx(seq_id, ubatch.pos[i]);
 
             plan.state_write_idxs.push_back(cache_off + kv_size - 1);
+            if (kv_size_lid > 0) {
+                plan.state_write_idxs_lid.push_back(
+                        dsv4_stream_offset(n_stream, seq_id, kv_size_lid) + kv_size_lid - 1);
+            }
             plan.state_write_pos .push_back(0);
 
             if (overlap) {
@@ -603,32 +639,6 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
         }
     }
 
-    if (ratio == DSV4_HCA_RATIO && !plan.state_pos.empty() && plan.state_write_idxs.empty()) {
-        assert(kv_size > 0);
-        // the last slot must not be live, or the dummy write would corrupt it;
-        // a full stream implies a completed block, which implies real writes
-        assert(plan.n_kv < (int64_t) kv_size);
-
-        // Keep the compress/write ops in the graph when no HCA block completes
-        // in this ubatch. The dummy block writes to the last cache slot and is
-        // masked out.
-        uint32_t i = 0;
-        while (i < ubatch.n_tokens && ubatch.pos[i] < 0) {
-            ++i;
-        }
-        assert(i < ubatch.n_tokens);
-
-        const llama_seq_id seq_id = ubatch.seq_id[i][0];
-        const int64_t cache_off = dsv4_stream_offset(n_stream, seq_id, kv_size);
-        const int32_t source_idx = state_source_idx(seq_id, ubatch.pos[i]);
-
-        plan.state_write_idxs.push_back(cache_off + kv_size - 1);
-        plan.state_write_pos .push_back(0);
-
-        for (uint32_t j = 0; j < ratio; ++j) {
-            plan.state_read_idxs.push_back(source_idx);
-        }
-    }
 
     if (overlap) {
         // [ all blocks' prev-window indices | all blocks' cur-window indices ]
@@ -748,14 +758,15 @@ static std::vector<llama_kv_cache_dsv4_context::comp_plan> dsv4_build_comp_plans
         uint32_t kv_size,
         uint32_t n_stream,
         uint32_t n_rs_seq,
-        const std::vector<uint32_t> & rs_idx) {
+        const std::vector<uint32_t> & rs_idx,
+        uint32_t kv_size_lid) {
     std::vector<llama_kv_cache_dsv4_context::comp_plan> plans;
     plans.reserve(ubatches.size());
 
     // the first ubatch touching a seq consumes its rollback restore
     std::vector<uint32_t> rs(rs_idx);
     for (const llama_ubatch & ubatch : ubatches) {
-        plans.push_back(dsv4_build_comp_plan(ubatch, ratio, overlap, state_size, kv_size, n_stream, n_rs_seq, rs));
+        plans.push_back(dsv4_build_comp_plan(ubatch, ratio, overlap, state_size, kv_size, n_stream, n_rs_seq, rs, kv_size_lid));
 
         for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
             const llama_seq_id seq_id = ubatch.seq_id_unq[s];
@@ -879,6 +890,9 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_reserve_comp_plan(
     plan.state_snapshot_dst_idxs.resize(n_snapshot);
     plan.state_read_idxs .resize((overlap ? 2u : 1u)*ratio*n_blocks);
     plan.state_write_idxs.resize(n_blocks);
+    // the parallel vector has to be sized after the one it mirrors, not before: taken in the
+    // other order it copies a zero and the graph gets an empty index tensor
+    plan.state_write_idxs_lid.resize(n_blocks);
     plan.state_write_pos .resize(n_blocks);
 
     return plan;
@@ -1232,7 +1246,17 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     hparams_lid(model.hparams),
     n_seq_max(n_seq_max),
     n_rs_seq(n_rs_seq),
+    csa_ratio(dsv4_comp_ratios(model).first),
+    hca_ratio(dsv4_comp_ratios(model).second),
+    comp_overlap(model.arch != LLM_ARCH_DEEPSEEK41),
+    lid_ratio(std::min(dsv4_comp_ratios(model).first, dsv4_comp_ratios(model).second)),
     rs_idx(n_seq_max, 0) {
+
+    if (model.hparams.engram_n_layer > 0) {
+        engram_hist_size = kv_size;
+        engram_hist.assign((size_t) n_seq_max * engram_hist_size, ENGRAM_NONE);
+    }
+
 
     const layer_filter_cb filter_raw = [&](int32_t il) {
         if (filter && !filter(il)) {
@@ -1277,7 +1301,8 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
             return false;
         }
 
-        return model.hparams.dsv4_compress_ratios[il] == DSV4_CSA_RATIO;
+        // only a source owns storage; V4 marks every compressing layer as a source
+        return model.hparams.dsv4_is_kv_source[il] && model.hparams.dsv4_compress_ratios[il] == csa_ratio;
     };
 
     const layer_filter_cb filter_hca = [&](int32_t il) {
@@ -1285,58 +1310,93 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
             return false;
         }
 
-        return model.hparams.dsv4_compress_ratios[il] == DSV4_HCA_RATIO;
+        return model.hparams.dsv4_is_kv_source[il] && model.hparams.dsv4_compress_ratios[il] == hca_ratio;
+    };
+
+    // the index keys live only where a layer both owns KV and runs an indexer. For V4 that is
+    // exactly ratio == 4, which is what filter_csa selected before.
+    const layer_filter_cb filter_lid = [&](int32_t il) {
+        if (filter && !filter(il)) {
+            return false;
+        }
+
+        return model.hparams.dsv4_is_kv_source[il] && model.hparams.dsv4_is_index_source[il];
     };
 
     const bool unified_compressed = false;
 
     LLAMA_LOG_INFO("%s: creating DSV4 CSA compressed KV cache, size = %u cells\n",
-            __func__, dsv4_comp_size(kv_size, DSV4_CSA_RATIO));
+            __func__, dsv4_comp_size(kv_size, csa_ratio));
 
     kv_csa = std::make_unique<llama_kv_cache>(
             model, hparams_csa, type_k, type_v,
-            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, DSV4_CSA_RATIO), 256u), n_seq_max, n_pad,
+            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, csa_ratio), 256u), n_seq_max, n_pad,
             0, LLAMA_SWA_TYPE_NONE, nullptr, filter_csa, nullptr, nullptr);
 
     LLAMA_LOG_INFO("%s: creating DSV4 HCA compressed KV cache, size = %u cells\n",
-            __func__, dsv4_comp_size(kv_size, DSV4_HCA_RATIO));
+            __func__, dsv4_comp_size(kv_size, hca_ratio));
 
     kv_hca = std::make_unique<llama_kv_cache>(
             model, hparams_hca, type_k, type_v,
-            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, DSV4_HCA_RATIO), 256u), n_seq_max, n_pad,
+            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, hca_ratio), 256u), n_seq_max, n_pad,
             0, LLAMA_SWA_TYPE_NONE, nullptr, filter_hca, nullptr, nullptr);
 
+    // the index keys sit one per compressed position, so the cache has to fit the finest
+    // ratio any source layer compresses at. V4 has a single indexer ratio and is unaffected.
     LLAMA_LOG_INFO("%s: creating DSV4 lightning-indexer KV cache, size = %u cells\n",
-            __func__, dsv4_comp_size(kv_size, DSV4_CSA_RATIO));
+            __func__, dsv4_comp_size(kv_size, lid_ratio));
 
     kv_lid = std::make_unique<llama_kv_cache>(
             model, hparams_lid, type_k, type_v,
-            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, DSV4_CSA_RATIO), 256u), n_seq_max, n_pad,
-            0, LLAMA_SWA_TYPE_NONE, nullptr, filter_csa, nullptr, nullptr);
+            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, lid_ratio), 256u), n_seq_max, n_pad,
+            0, LLAMA_SWA_TYPE_NONE, nullptr, filter_lid, nullptr, nullptr);
 
     LLAMA_LOG_INFO("%s: creating DSV4 CSA compressor state\n", __func__);
 
     csa_state = std::make_unique<llama_dsv4_comp_state>(
-            model, offload, unified_compressed, n_seq_max, DSV4_CSA_RATIO, 2*DSV4_CSA_RATIO,
-            2*model.hparams.n_embd_head_k(), n_rs_seq, "csa", filter_csa);
+            model, offload, unified_compressed, n_seq_max, csa_ratio,
+            comp_overlap ? 2*csa_ratio : csa_ratio,
+            (comp_overlap ? 2 : 1)*model.hparams.n_embd_head_k(), n_rs_seq, "csa", filter_csa);
 
     LLAMA_LOG_INFO("%s: creating DSV4 HCA compressor state\n", __func__);
 
     hca_state = std::make_unique<llama_dsv4_comp_state>(
-            model, offload, unified_compressed, n_seq_max, DSV4_HCA_RATIO, DSV4_HCA_RATIO,
+            model, offload, unified_compressed, n_seq_max, hca_ratio, hca_ratio,
             model.hparams.n_embd_head_k(), n_rs_seq, "hca", filter_hca);
 
     LLAMA_LOG_INFO("%s: creating DSV4 lightning-indexer compressor state\n", __func__);
 
     lid_state = std::make_unique<llama_dsv4_comp_state>(
-            model, offload, unified_compressed, n_seq_max, DSV4_CSA_RATIO, 2*DSV4_CSA_RATIO,
-            2*model.hparams.indexer_head_size, n_rs_seq, "lid", filter_csa);
+            model, offload, unified_compressed, n_seq_max, csa_ratio,
+            comp_overlap ? 2*csa_ratio : csa_ratio,
+            (comp_overlap ? 2 : 1)*model.hparams.indexer_head_size, n_rs_seq, "lid", filter_lid);
 
     // DSV4 attention reads compressed-K / compressor-state rows that the current
     // graph does not necessarily overwrite; uninitialized buffer contents would
     // otherwise leak in (instance-specific garbage) and corrupt recall. Zero all
     // compressed buffers up front so reads of un-written rows are deterministic.
     clear_compressed(-1, true);
+}
+
+void llama_kv_cache_dsv4::engram_set(llama_seq_id seq_id, llama_pos pos, int32_t cid) {
+    // seq_id has to be checked like every sibling here does: engram_hist holds n_seq_max
+    // rows, but with a unified cache the batch validator admits any seq_id below
+    // LLAMA_MAX_SEQ, and an unchecked one writes past the end of the vector
+    if (engram_hist.empty() || seq_id < 0 || (uint32_t) seq_id >= n_seq_max ||
+            pos < 0 || (uint32_t) pos >= engram_hist_size) {
+        return;
+    }
+
+    engram_hist[(size_t) seq_id*engram_hist_size + pos] = cid;
+}
+
+int32_t llama_kv_cache_dsv4::engram_get(llama_seq_id seq_id, llama_pos pos) const {
+    if (engram_hist.empty() || seq_id < 0 || (uint32_t) seq_id >= n_seq_max ||
+            pos < 0 || (uint32_t) pos >= engram_hist_size) {
+        return ENGRAM_NONE;
+    }
+
+    return engram_hist[(size_t) seq_id*engram_hist_size + pos];
 }
 
 llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
@@ -1470,14 +1530,16 @@ bool llama_kv_cache_dsv4::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
             return false;
         }
 
+        engram_hist_clear(seq_id, p0);
+
         const llama_pos pos_max = kv_raw->seq_pos_max(seq_id);
         if (p0 > pos_max) {
             bool res = true;
 
             res = res & kv_raw->seq_rm(seq_id, p0, -1);
-            res = res & kv_csa->seq_rm(seq_id, p0/DSV4_CSA_RATIO, -1);
-            res = res & kv_hca->seq_rm(seq_id, p0/DSV4_HCA_RATIO, -1);
-            res = res & kv_lid->seq_rm(seq_id, p0/DSV4_CSA_RATIO, -1);
+            res = res & kv_csa->seq_rm(seq_id, p0/csa_ratio, -1);
+            res = res & kv_hca->seq_rm(seq_id, p0/hca_ratio, -1);
+            res = res & kv_lid->seq_rm(seq_id, p0/csa_ratio, -1);
 
             return res;
         }
@@ -1528,6 +1590,40 @@ void llama_kv_cache_dsv4::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_ds
     if (seq_id_src != seq_id_dst) {
         rs_idx[seq_id_dst] = 0;
     }
+
+    engram_hist_copy(seq_id_src, seq_id_dst);
+}
+
+// The n-gram history travels with the sequence. Without this the copy keeps the whole KV
+// but starts with an empty history, so every n-gram collapses onto the pad id and the first
+// tokens come out different from the sequence they were copied from.
+void llama_kv_cache_dsv4::engram_hist_copy(llama_seq_id seq_id_src, llama_seq_id seq_id_dst) {
+    if (engram_hist.empty() || seq_id_src == seq_id_dst) {
+        return;
+    }
+    if (seq_id_src < 0 || (uint32_t) seq_id_src >= n_seq_max ||
+        seq_id_dst < 0 || (uint32_t) seq_id_dst >= n_seq_max) {
+        return;
+    }
+
+    const size_t src = (size_t) seq_id_src*engram_hist_size;
+    const size_t dst = (size_t) seq_id_dst*engram_hist_size;
+    std::copy(engram_hist.begin() + src, engram_hist.begin() + src + engram_hist_size,
+              engram_hist.begin() + dst);
+}
+
+void llama_kv_cache_dsv4::engram_hist_clear(llama_seq_id seq_id, llama_pos p0) {
+    if (engram_hist.empty() || seq_id < 0 || (uint32_t) seq_id >= n_seq_max) {
+        return;
+    }
+
+    const size_t base = (size_t) seq_id*engram_hist_size;
+    const size_t from = p0 > 0 ? (size_t) p0 : 0;
+    if (from >= engram_hist_size) {
+        return;
+    }
+    std::fill(engram_hist.begin() + base + from, engram_hist.begin() + base + engram_hist_size,
+              (int32_t) ENGRAM_NONE);
 }
 
 void llama_kv_cache_dsv4::seq_keep(llama_seq_id seq_id) {
@@ -1613,11 +1709,11 @@ void llama_kv_cache_dsv4::state_write(llama_io_write_i & io, llama_seq_id seq_id
 
         //FIXME : note that we conflate token positions with rows, which is not true for multi-modal case.
         const uint32_t n_rows_csa = seq_id >= 0 ?
-            dsv4_state_n_used_k_rows(pos_max, DSV4_CSA_RATIO, kv_csa->get_size()) : kv_csa->get_size();
+            dsv4_state_n_used_k_rows(pos_max, csa_ratio, kv_csa->get_size()) : kv_csa->get_size();
         const uint32_t n_rows_hca = seq_id >= 0 ?
-            dsv4_state_n_used_k_rows(pos_max, DSV4_HCA_RATIO, kv_hca->get_size()) : kv_hca->get_size();
+            dsv4_state_n_used_k_rows(pos_max, hca_ratio, kv_hca->get_size()) : kv_hca->get_size();
         const uint32_t n_rows_lid = seq_id >= 0 ?
-            dsv4_state_n_used_k_rows(pos_max, DSV4_CSA_RATIO, kv_lid->get_size()) : kv_lid->get_size();
+            dsv4_state_n_used_k_rows(pos_max, lid_ratio, kv_lid->get_size()) : kv_lid->get_size();
 
         dsv4_state_write_k_cache(io, kv_csa.get(), seq_id, flags, n_rows_csa);
         dsv4_state_write_k_cache(io, kv_hca.get(), seq_id, flags, n_rows_hca);
@@ -2003,6 +2099,9 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(llama_memory_status sta
 
 llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
         llama_kv_cache_dsv4 * kv) :
+    kv(kv),
+    csa_ratio(kv->get_csa_ratio()),
+    hca_ratio(kv->get_hca_ratio()),
     ctx_raw(std::make_unique<llama_kv_cache_dsv4_raw_context>(kv->get_raw())),
     ctx_csa_mem(kv->get_csa()->init_full()),
     ctx_hca_mem(kv->get_hca()->init_full()),
@@ -2026,6 +2125,9 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
         stream_copy_info sc_info_csa,
         stream_copy_info sc_info_hca,
         stream_copy_info sc_info_lid) :
+    kv(kv),
+    csa_ratio(kv->get_csa_ratio()),
+    hca_ratio(kv->get_hca_ratio()),
     ctx_raw(std::make_unique<llama_kv_cache_dsv4_raw_context>(kv->get_raw(), lctx, optimize)),
     ctx_csa_mem(kv->get_csa()->init_update(lctx, optimize)),
     ctx_hca_mem(kv->get_hca()->init_update(lctx, optimize)),
@@ -2052,15 +2154,18 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
         std::vector<llama_ubatch> ubatches,
         std::vector<llama_ubatch> ubatches_raw) :
     ubatches(std::move(ubatches)),
-    plans_csa(dsv4_build_comp_plans(this->ubatches, DSV4_CSA_RATIO, true,
+    kv(kv),
+    csa_ratio(kv->get_csa_ratio()),
+    hca_ratio(kv->get_hca_ratio()),
+    plans_csa(dsv4_build_comp_plans(this->ubatches, csa_ratio, kv->get_comp_overlap(),
                 kv->get_csa_state()->get_state_size(), kv->get_csa()->get_size(), kv->get_csa_state()->get_n_stream(),
-                kv->get_n_rs_seq(), kv->get_rs_idx())),
-    plans_hca(dsv4_build_comp_plans(this->ubatches, DSV4_HCA_RATIO, false,
+                kv->get_n_rs_seq(), kv->get_rs_idx(), kv->get_lid()->get_size())),
+    plans_hca(dsv4_build_comp_plans(this->ubatches, hca_ratio, false,
                 kv->get_hca_state()->get_state_size(), kv->get_hca()->get_size(), kv->get_hca_state()->get_n_stream(),
-                kv->get_n_rs_seq(), kv->get_rs_idx())),
-    plans_lid(dsv4_build_comp_plans(this->ubatches, DSV4_CSA_RATIO, true,
+                kv->get_n_rs_seq(), kv->get_rs_idx(), kv->get_lid()->get_size())),
+    plans_lid(dsv4_build_comp_plans(this->ubatches, csa_ratio, kv->get_comp_overlap(),
                 kv->get_lid_state()->get_state_size(), kv->get_lid()->get_size(), kv->get_lid_state()->get_n_stream(),
-                kv->get_n_rs_seq(), kv->get_rs_idx())),
+                kv->get_n_rs_seq(), kv->get_rs_idx(), 0)),
     ctx_raw(std::make_unique<llama_kv_cache_dsv4_raw_context>(
                 kv->get_raw(),
                 std::move(sinfos_raw_base_write),
@@ -2222,7 +2327,7 @@ const llama_kv_cache_dsv4_context::comp_plan & llama_kv_cache_dsv4_context::get_
     }
 
     reserve_plan_csa = dsv4_build_reserve_comp_plan(
-            ubatch, DSV4_CSA_RATIO, true,
+            ubatch, csa_ratio, kv->get_comp_overlap(),
             csa_state->get_state_size(), get_csa()->get_n_kv(), csa_state->get_n_stream(), csa_state->get_n_rs_seq());
 
     return reserve_plan_csa;
@@ -2236,7 +2341,7 @@ const llama_kv_cache_dsv4_context::comp_plan & llama_kv_cache_dsv4_context::get_
     }
 
     reserve_plan_hca = dsv4_build_reserve_comp_plan(
-            ubatch, DSV4_HCA_RATIO, false,
+            ubatch, hca_ratio, false,
             hca_state->get_state_size(), get_hca()->get_n_kv(), hca_state->get_n_stream(), hca_state->get_n_rs_seq());
 
     return reserve_plan_hca;
@@ -2250,7 +2355,7 @@ const llama_kv_cache_dsv4_context::comp_plan & llama_kv_cache_dsv4_context::get_
     }
 
     reserve_plan_lid = dsv4_build_reserve_comp_plan(
-            ubatch, DSV4_CSA_RATIO, true,
+            ubatch, csa_ratio, kv->get_comp_overlap(),
             lid_state->get_state_size(), get_lid()->get_n_kv(), lid_state->get_n_stream(), lid_state->get_n_rs_seq());
 
     return reserve_plan_lid;

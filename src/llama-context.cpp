@@ -1,6 +1,7 @@
 #include "llama-context.h"
 
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -1384,6 +1385,10 @@ void llama_context::set_warmup(bool value) {
 
     cparams.warmup = value;
 
+    // Expert fixation: the fixation graph node must never capture or
+    // override using placeholder warmup-pass data (see llama-expert-stream.h).
+    model.expert_stream_set_warmup(value);
+
     // warmups are usually with small batches, so no need to reserve
     //sched_need_reserve = true;
 }
@@ -2520,6 +2525,7 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         model.arch == LLM_ARCH_CLEF ||
         model.arch == LLM_ARCH_QWEN4EXP ||
         model.arch == LLM_ARCH_DEEPSEEK4 ||
+        model.arch == LLM_ARCH_DEEPSEEK41 ||
         (model.arch == LLM_ARCH_DFLASH && model.hparams.dsv4_hc_mult > 0) ||
         model.arch == LLM_ARCH_NANBEIGE ||
         model.arch == LLM_ARCH_MINIMAX_01 ||
@@ -2702,6 +2708,8 @@ llm_graph_params llama_context::graph_params(
         /*.moe_cache   =*/ moe_cache.get(),
         /*.prec_policy =*/ &model.prec_policy,
         /*.hdmd        =*/ model.hdmd.rot.empty() ? nullptr : &model.hdmd,
+        /*.expert_fixation_state     =*/ model.expert_stream_fixation_state(),
+        /*.expert_fixation_node_args =*/ model.expert_stream_fixation_node_args(),
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
@@ -2755,6 +2763,27 @@ ggml_status llama_context::graph_compute(
     }
 
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
+
+    // Expert streaming: best-effort LRU maintenance after each graph compute.
+    // Skipped during warmup (the warmup pass intentionally pages experts in).
+    //
+    // Expert fixation: tick the countdown. When the fixation window is
+    // active (counter > 0), the eval callback has already overridden the
+    // top-k selection mid-compute. We still skip LRU maintenance during
+    // fixation because the same experts are used (no new SSD I/O, so no
+    // need to evict). After the fixation window expires, normal LRU
+    // maintenance resumes.
+    if (!cparams.warmup) {
+        // Tick the fixation counter first. This also serves as the gate
+        // for LRU maintenance: during fixation, we skip collect_used and
+        // post_compute entirely (O(1) overhead).
+        bool fixation_active = model.expert_stream_fixation_active();
+        model.expert_stream_tick_fixation();
+        if (!fixation_active) {
+            model.expert_stream_collect_used(gf);
+            model.expert_stream_post_compute();
+        }
+    }
 
     return status;
 }
@@ -4055,7 +4084,7 @@ llama_context * llama_init_from_model(
         }
     }
 
-    if ((model->hparams.is_mla() || model->arch == LLM_ARCH_DEEPSEEK4) && params.type_k != params.type_v) {
+    if ((model->hparams.is_mla() || model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_DEEPSEEK41) && params.type_k != params.type_v) {
         LLAMA_LOG_ERROR("%s: model does not support different K (%s) and V (%s) cache types\n", __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_v));
         return nullptr;
     }

@@ -68,6 +68,10 @@ struct llama_model_loader {
     static const int TENSOR_SKIP_IF_VIRTUAL = 1 << 3;
     static const int TENSOR_ALLOW_RESHAPE   = 1 << 4;
     static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand instead of loading whole tensor; requires mmap for now
+    // DeepSeek-V4.1 engram tables: read by the host, never by the graph. The tensor is
+    // allocated on the CPU buffer list, and the backend is not asked whether it supports
+    // an op, because no op touches it.
+    static const int TENSOR_HOST            = 1 << 6;
 
     int n_kv      = 0;
     int n_tensors = 0;
@@ -259,12 +263,17 @@ struct llama_model_loader {
     const void * load_data_range(const llama_tensor_weight & w, size_t offs, size_t size, void * buf) const;
 
     // Returns false if cancelled by progress_callback
+    //
+    // When expert_streaming is true, routed expert tensors have their
+    // buffer pointers set up but their data is NOT read or validated,
+    // leaving the corresponding mmap pages paged out on SSD.
     bool load_all_data(
             struct ggml_context * ctx,
             std::vector<ggml_backend_buffer_t> & bufs,
             llama_mlocks * lmlocks,
             llama_progress_callback progress_callback,
-            void * progress_callback_user_data);
+            void * progress_callback_user_data,
+            bool expert_streaming = false);
 
     std::string ftype_name() const;
 

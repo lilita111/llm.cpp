@@ -1301,6 +1301,9 @@ struct llama_model_deepseek4 : public llama_model_base {
         // mean over the hyper-connection streams: [n_embd, hc, n_tokens] -> [n_embd, n_tokens]
         ggml_tensor * build_hc_mean(ggml_tensor * x) const;
 
+        // carry threads the mix one sublayer ahead (V4.1): on entry it holds the mix the
+        // previous sublayer produced and on exit this sublayer's. nullptr keeps the V4
+        // behaviour of collapsing with the mix just computed from the same stream.
         // returns the collapsed input and fills the post / comb weights
         ggml_tensor * build_hc_pre(
                 ggml_tensor * x,
@@ -1309,7 +1312,8 @@ struct llama_model_deepseek4 : public llama_model_base {
                 ggml_tensor * hc_base,
                 ggml_tensor ** post,
                 ggml_tensor ** comb,
-                int il) const;
+                int il,
+                ggml_tensor ** carry = nullptr) const;
 
         ggml_tensor * build_hc_post(
                 ggml_tensor * x,
@@ -1328,12 +1332,16 @@ struct llama_model_deepseek4 : public llama_model_base {
                 ggml_tensor * hc_scale,
                 ggml_tensor * hc_base) const;
 
+        // topk_carry holds the compressed positions the last index source picked; layers that
+        // are not index sources reuse it instead of running an indexer they do not have
         ggml_tensor * build_attention(
                 const llama_model & model,
                 llm_graph_input_dsv4 * inp_dsv4,
                 ggml_tensor * cur,
                 ggml_tensor * inp_pos,
-                int il) const;
+                int il,
+                ggml_tensor ** topk_carry = nullptr,
+                ggml_tensor ** cand_carry = nullptr) const;
 
         ggml_tensor * build_attention(
                 const llama_model & model,
@@ -1348,7 +1356,9 @@ struct llama_model_deepseek4 : public llama_model_base {
                 llm_graph_input_attn_k_iswa * inp_mtp,
                 ggml_tensor * cur,
                 ggml_tensor * inp_pos,
-                int il) const;
+                int il,
+                ggml_tensor ** topk_carry,
+                ggml_tensor ** cand_carry) const;
 
         ggml_tensor * build_hca_compressed_kv_from_state(
                 ggml_tensor * kv_state,
@@ -1356,9 +1366,11 @@ struct llama_model_deepseek4 : public llama_model_base {
                 ggml_tensor * state_read_idxs,
                 ggml_tensor * comp_pos,
                 ggml_tensor * norm,
+                int64_t ratio,
                 int64_t n_embd_head,
                 const char * name,
-                int il) const;
+                int il,
+                ggml_tensor ** pre_rope = nullptr) const;
 
         ggml_tensor * build_overlap_compressed_kv_from_state(
                 ggml_tensor * kv_state,
@@ -1369,6 +1381,24 @@ struct llama_model_deepseek4 : public llama_model_base {
                 int64_t ratio,
                 int64_t n_embd_head,
                 const char * name,
+                int il,
+                ggml_tensor ** pre_rope = nullptr) const;
+
+        // V4.1 derives the index keys from the attention compressor's latent instead of
+        // running a second compressor of its own
+        ggml_tensor * build_v41_index_key(
+                const llama_model & model,
+                llm_graph_input_dsv4 * inp_dsv4,
+                ggml_tensor * latent,
+                ggml_tensor * comp_pos,
+                ggml_tensor * write_idxs,
+                int il) const;
+
+        // V4.1 first level: keep the highest scoring blocks of compressed positions. Returns
+        // null when every block fits the top-k, where the selection is provably the identity.
+        ggml_tensor * build_candidate_mask(
+                ggml_tensor * index_score,
+                ggml_tensor * cand_pin,
                 int il) const;
 
         ggml_tensor * build_lid_top_k(
@@ -1377,6 +1407,9 @@ struct llama_model_deepseek4 : public llama_model_base {
                 ggml_tensor * qr,
                 ggml_tensor * cur,
                 ggml_tensor * inp_pos,
+                ggml_tensor * score_mask,
+                ggml_tensor * inp_lid_pin,
+                ggml_tensor ** cand_carry,
                 int il) const;
 
         ggml_tensor * build_top_k_mask(
@@ -1396,7 +1429,10 @@ struct llama_model_deepseek4 : public llama_model_base {
                 ggml_tensor * inp_pos,
                 ggml_tensor * sinks,
                 float kq_scale,
-                int il) const;
+                bool use_hca,
+                int il,
+                ggml_tensor ** topk_carry,
+                ggml_tensor ** cand_carry) const;
 
         ggml_tensor * build_hca_attention(
                 llm_graph_input_dsv4 * inp_dsv4,
