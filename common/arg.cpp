@@ -1720,6 +1720,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_SAVE_PREFIXES").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--save-partial-prefixes"},
+        "save the processed prefix of a prompt that is interrupted mid-prefill (default: disabled, used with --index-prefixes)",
+        [](common_params & params) {
+            params.save_partial_prefixes = true;
+        }
+    ).set_env("LLAMA_ARG_SAVE_PARTIAL_PREFIXES").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cdisk", "--cache-disk"}, "PATH",
         "existing directory for the disk prompt cache (used with --index-prefixes)",
         [](common_params & params, const std::string & value) {

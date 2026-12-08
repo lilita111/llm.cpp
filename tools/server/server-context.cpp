@@ -431,7 +431,7 @@ struct server_slot {
     // not in server_slot_stats to avoid copying to every task result
     std::vector<uint64_t> n_accepted_per_pos;
 
-    std::function<void(int /* id_slot */)>   callback_on_release;
+    std::function<void(const server_slot &)> callback_on_release;
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
 
     // this is for printing timings with slot progress, not part of metrics
@@ -708,7 +708,7 @@ struct server_slot {
 
             reset();
 
-            callback_on_release(id);
+            callback_on_release(*this);
         }
     }
 
@@ -1177,6 +1177,11 @@ private:
         for (auto & slot : slots) {
             if (!slot.is_processing()) {
                 slot.prompt_save(*prompt_cache);
+            } else if (params_base.save_partial_prefixes &&
+                    slot.task && slot.prompt.tokens.size() < slot.task->n_tokens() &&
+                    slot.prompt.tokens.size() >= server_tokens::hash_block_size) {
+                // the slot is mid-prefill, its prompt is the processed prefix
+                slot.prompt_save(*prompt_cache);
             }
         }
 
@@ -1594,8 +1599,16 @@ private:
 
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
-            slot.callback_on_release = [this](int id_slot) {
-                queue_tasks.pop_deferred_task(id_slot);
+            slot.callback_on_release = [this](const server_slot & slot) {
+                queue_tasks.pop_deferred_task(slot.id);
+
+                // keep the processed prefix of a prompt that was interrupted mid-prefill
+                if (params_base.save_partial_prefixes && prompt_cache &&
+                        slot.task_prev && slot.prompt.tokens.size() < slot.task_prev->n_tokens() &&
+                        slot.prompt.tokens.size() >= server_tokens::hash_block_size &&
+                        slot.prompt_save(*prompt_cache)) {
+                    prompt_cache->update();
+                }
             };
 
             slot.callback_on_reset = [this](const server_slot & slot) {
@@ -4878,6 +4891,13 @@ private:
 
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
+
+                // the prompt is fully processed - keep the prefix even if the generation is interrupted
+                if (params_base.save_partial_prefixes && prompt_cache &&
+                        slot.prompt.tokens.size() >= server_tokens::hash_block_size &&
+                        slot.prompt_save(*prompt_cache)) {
+                    prompt_cache->update();
+                }
 
                 if (slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());

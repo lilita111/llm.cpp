@@ -214,3 +214,55 @@ def test_cache_disk_lora():
     process_prompt(PROMPT_A)
     server.stop()
     assert len(cache_files()) == 1
+
+
+@pytest.mark.slow
+def test_cache_disk_partial_prefix():
+    # a prompt that is interrupted mid-prefill saves its processed prefix
+    server.model_hf_repo = "Qwen/Qwen2.5-0.5B-Instruct-GGUF"
+    server.model_hf_file = "qwen2.5-0.5b-instruct-q4_0.gguf"
+    server.n_ctx = 8192
+    server.n_batch = 2048
+    server.n_ubatch = 512
+    server.server_slots = True
+    server.save_partial_prefixes = True
+    server.start()
+
+    long_prompt = PROMPT_A * 35  # 7000 tokens
+
+    res = requests.post(server.make_url("/completion"), json={
+        "prompt": long_prompt,
+        "n_predict": 1,
+        "stream": True,
+    }, stream=True, timeout=DEFAULT_REQUEST_TIMEOUT)
+    assert res.status_code == 200
+
+    def get_slots():
+        body = server.make_request("GET", "/slots").body
+        return body["slots"] if isinstance(body, dict) else body
+
+    # wait until the prefill is underway, then cancel the request
+    deadline = time.time() + 300
+    while True:
+        slots = get_slots()
+        if any(s.get("n_prompt_tokens", 0) >= 2000 and s["is_processing"] for s in slots):
+            break
+        assert time.time() < deadline, "prefill did not start"
+        time.sleep(0.1)
+
+    res.close()
+
+    # wait for the slot to be released
+    deadline = time.time() + 30
+    while any(s["is_processing"] for s in get_slots()):
+        assert time.time() < deadline, "slot not released"
+        time.sleep(0.1)
+
+    server.stop()
+    assert len(cache_files()) == 1
+
+    server.start()
+    timings = process_prompt(long_prompt)
+    partial = timings["cache_n"]
+    assert 64 <= partial < len(long_prompt)
+    assert timings["prompt_n"] == len(long_prompt) - partial
