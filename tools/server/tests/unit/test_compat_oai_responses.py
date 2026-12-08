@@ -112,3 +112,37 @@ def test_responses_stream_with_llama_telemetry():
     assert completed is not None
     assert "usage" in completed["response"]
     assert "timings" in completed
+
+
+def test_responses_reasoning_item_without_content():
+    # reasoning items in the input may carry only a summary or encrypted_content,
+    # or omit 'content' entirely - the request must not fail
+    global server
+    server.start()
+
+    inputs = [
+        [
+            {"role": "user", "content": "hello"},
+            {"type": "reasoning", "id": "rs_1", "summary": []},
+        ],
+        [
+            {"role": "user", "content": "hello"},
+            {"type": "reasoning", "id": "rs_2", "summary": [], "content": []},
+        ],
+        [
+            {"role": "user", "content": "hello"},
+            {"type": "reasoning", "id": "rs_3", "summary": [], "content": [{}]},
+        ],
+        [
+            {"role": "user", "content": "hello"},
+            {"type": "reasoning", "id": "rs_4", "summary": [{"type": "summary_text", "text": "thought"}]},
+            {"type": "reasoning", "id": "rs_5", "summary": [], "content": [{"type": "reasoning_text", "text": "more thought"}]},
+        ],
+    ]
+
+    for input_items in inputs:
+        res = server.make_request("POST", "/responses", data={
+            "input": input_items,
+            "max_output_tokens": 8,
+        })
+        assert res.status_code == 200, res.body
