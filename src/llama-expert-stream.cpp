@@ -54,7 +54,7 @@ bool is_routed_expert_tensor(const std::string & name) {
         contains_substr(name, "_shexp")) {
         return false;
     }
-    // Router (gate_inp without _shexp suffix) stays in RAM — it's tiny and hot.
+    // Router (gate_inp without _shexp suffix) stays in RAM - it's tiny and hot.
     // This also covers the NVFP4 router scale "ffn_gate_inp.scale".
     if (contains_substr(name, "ffn_gate_inp")) {
         return false;
@@ -65,7 +65,7 @@ bool is_routed_expert_tensor(const std::string & name) {
     // biases ("blk.%d.ffn_*_exps.bias", e.g. OpenAI-MoE) to the SAME base
     // names. Those variants are tiny (a few KB at most), must stay resident
     // for correctness of the fused quantized matmuls of OTHER experts, and
-    // — worst of all — a 1-D ".scale" tensor would be mis-sliced as a
+    // - worst of all - a 1-D ".scale" tensor would be mis-sliced as a
     // single "expert 0" region whose (layer, expert_id=0, tensor_kind) key
     // collides with the real weight region in region_index_, silently
     // redirecting LRU eviction / prefetch of expert 0 to the wrong bytes.
@@ -204,7 +204,7 @@ void manager::init(const std::map<std::string, llama_model_loader::llama_tensor_
 }
 
 // Platform-specific page-level operations on a contiguous range within a
-// mapping. These are best-effort — failures are logged but do not abort.
+// mapping. These are best-effort - failures are logged but do not abort.
 static void advise_range_willneed(void * base, size_t len) {
     if (base == nullptr || len == 0) return;
 #if defined(_POSIX_MAPPED_FILES) && defined(POSIX_MADV_WILLNEED)
@@ -250,7 +250,7 @@ static void advise_range_dontneed(void * base, size_t len) {
 #elif defined(_WIN32)
     // VirtualUnlock evicts pages from the working set.
     // It requires the process to hold SE_DEBUG_NAME or similar privilege,
-    // and may fail silently otherwise — that's acceptable, the OS will
+    // and may fail silently otherwise - that's acceptable, the OS will
     // still page out under memory pressure.
     if (!VirtualUnlock(base, len)) {
         DWORD err = GetLastError();
@@ -361,7 +361,7 @@ void manager::notify_used(int layer, const uint32_t * expert_ids, size_t n) {
         lst.remove(eid);
         lst.push_front(eid);
     }
-    // No truncation here — we truncate in lru_evict_stale to batch the work.
+    // No truncation here - we truncate in lru_evict_stale to batch the work.
 }
 
 size_t manager::lru_evict_stale(const llama_mmaps & mappings) {
@@ -414,7 +414,7 @@ size_t manager::lru_evict_stale(const llama_mmaps & mappings) {
                 s.insert(*it);
                 ++cnt;
             } else {
-                // Beyond the keep window — candidate for eviction.
+                // Beyond the keep window - candidate for eviction.
                 extra.insert(*it);
             }
         }
@@ -429,7 +429,7 @@ size_t manager::lru_evict_stale(const llama_mmaps & mappings) {
 
         for (uint32_t eid : old_set) {
             if (new_set.find(eid) != new_set.end()) {
-                continue;  // Still resident — no eviction needed.
+                continue;  // Still resident - no eviction needed.
             }
             // Evict all tensor kinds for this (layer, expert_id).
             // Typical MoE has 3 kinds: gate, up, down. Some merge gate+up
@@ -537,7 +537,7 @@ size_t manager::lru_resident_count() const {
 //   Hash-routed layers (DeepSeek-V4 only): expert_stream_collect_used()
 //   skips recording the per-layer expert IDs for these layers because
 //   they are a deterministic function of the INPUT TOKEN, not the hidden
-//   state — the previous token's selection is NOT a valid prediction for
+//   state - the previous token's selection is NOT a valid prediction for
 //   the next token. These layers simply aren't in the snapshot, so the
 //   worker never tries to prefetch for them; they fall back to normal
 //   demand-paging.
@@ -574,7 +574,7 @@ void manager::stop_prefetch_thread() {
             prefetch_thread_->join();
         }
     } catch (...) {
-        // Swallow — we're tearing down and cannot recover.
+        // Swallow - we're tearing down and cannot recover.
     }
     delete prefetch_thread_;
     prefetch_thread_ = nullptr;
@@ -600,7 +600,7 @@ void manager::record_used(int layer, const uint32_t * expert_ids, size_t n) {
 
 void manager::kickoff_prefetch() {
     if (prefetch_thread_ == nullptr) {
-        return;  // Worker not running — nothing to do.
+        return;  // Worker not running - nothing to do.
     }
     prefetch_kick_.store(true, std::memory_order_relaxed);
     prefetch_cv_.notify_one();

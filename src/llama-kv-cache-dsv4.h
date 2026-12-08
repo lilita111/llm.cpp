@@ -16,14 +16,15 @@ public:
 
     llama_dsv4_comp_state(
             const llama_model & model,
-            bool            offload,
-            bool            unified,
-            uint32_t        n_seq_max,
-            uint32_t        ratio,
-            uint32_t        state_size,
-            uint32_t        n_embd_state,
-            uint32_t        n_rs_seq,
-            const char    * name,
+                         bool   no_alloc,
+                         bool   offload,
+                         bool   unified,
+                     uint32_t   n_seq_max,
+                     uint32_t   ratio,
+                     uint32_t   state_size,
+                     uint32_t   n_embd_state,
+                     uint32_t   n_rs_seq,
+                   const char * name,
         const llama_memory_i::layer_filter_cb & filter);
 
     void clear(llama_seq_id seq_id, bool data);
@@ -31,6 +32,7 @@ public:
     void apply_copies(const stream_copy_info & sc_info) const;
 
     uint32_t get_ratio()      const;
+    bool     is_overlap()     const; // V4 CSA: state holds 2*ratio rows of 2x width
     uint32_t get_state_size() const;
     uint32_t get_n_stream()   const;
     uint32_t get_n_rs_seq()   const;
@@ -66,7 +68,7 @@ private:
     const uint32_t n_stream;
     const uint32_t n_rs_seq;
 
-    std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> ctxs_bufs;
+    llama_memory_bufs ctxs_bufs;
 
     std::vector<layer> layers;
 
@@ -89,6 +91,7 @@ class llama_kv_cache_dsv4 : public llama_memory_i {
 public:
     llama_kv_cache_dsv4(
             const llama_model & model,
+                         bool   no_alloc,
                     ggml_type   type_k,
                     ggml_type   type_v,
                          bool   v_trans,
@@ -98,7 +101,6 @@ public:
                      uint32_t   kv_size,
                      uint32_t   n_seq_max,
                      uint32_t   n_ubatch,
-                     uint32_t   n_pad,
                      uint32_t   n_rs_seq,
         const layer_filter_cb & filter,
         const  layer_reuse_cb & reuse);
@@ -143,33 +145,20 @@ public:
     llama_kv_cache_iswa * get_raw() const;
     llama_kv_cache      * get_csa() const;
     llama_kv_cache      * get_hca() const;
-
-    uint32_t get_csa_ratio() const { return csa_ratio; }
-    uint32_t get_hca_ratio() const { return hca_ratio; }
-
-    // V4 pools overlapping groups (its compressor is twice as wide); V4.1 pools disjoint
-    // ones, like the reference's unflatten(1, (-1, ratio))
-    bool get_comp_overlap() const { return comp_overlap; }
-    uint32_t get_lid_ratio() const { return lid_ratio; }
-
-    // Compressed token ids per (sequence, position), for the engram n-gram lookback. Empty when
-    // the model has no engram. ENGRAM_NONE marks a position that was never written.
-    static constexpr int32_t ENGRAM_NONE = -2;
-    static constexpr int32_t ENGRAM_DEAD = -1;
-
-    bool engram_enabled() const { return !engram_hist.empty(); }
-    void engram_hist_copy(llama_seq_id seq_id_src, llama_seq_id seq_id_dst);
-    void engram_hist_clear(llama_seq_id seq_id, llama_pos p0);
-    void engram_set(llama_seq_id seq_id, llama_pos pos, int32_t cid);
-    int32_t engram_get(llama_seq_id seq_id, llama_pos pos) const;
     llama_kv_cache      * get_lid() const;
     llama_dsv4_comp_state * get_csa_state() const;
     llama_dsv4_comp_state * get_hca_state() const;
     llama_dsv4_comp_state * get_lid_state() const;
 
+    // layer whose compressed-KV storage `il` reads, -1 = no compressed KV
+    int32_t get_comp_read_layer(int32_t il) const;
+
     uint32_t get_n_rs_seq() const;
     const std::vector<uint32_t> & get_rs_idx() const;
-    void reset_rs_idx_for_ubatches(const std::vector<llama_ubatch> & ubatches);
+    void update_rs_for_ubatches(const std::vector<llama_ubatch> & ubatches);
+
+    // copy the sources into their mirrors after a state read
+    void refill_comp_mirrors();
 
 private:
     llama_hparams hparams_raw;
@@ -180,19 +169,19 @@ private:
     const uint32_t n_seq_max;
     const uint32_t n_rs_seq;
 
-    // compression ratios of the two compressed caches, taken from hparams.dsv4_compress_ratios.
-    // V4 uses 4 and 128; V4.1 uses 2 and 1. Order is first-seen among the non-zero values.
-    const uint32_t csa_ratio;
-    const uint32_t hca_ratio;
-    const bool     comp_overlap;
-    // the index cache holds one key per compressed position, so it is sized by the finest
-    // ratio any source compresses at. Everything that counts its rows needs this, not csa_ratio.
-    const uint32_t lid_ratio;
-
     std::vector<uint32_t> rs_idx;
 
-    std::vector<int32_t> engram_hist;   // [n_seq_max * engram_hist_size]
-    uint32_t engram_hist_size = 0;
+    // [n_seq_max] largest rollback whose snapshot the last ubatch of the seq wrote: snapshot d is
+    // exact for d <= n tokens of the seq in that ubatch (d == n is the state before the ubatch)
+    std::vector<uint32_t> rs_max;
+
+    // [n_layer] storage layer -> layer whose rows it holds (itself, or the source of a mirror)
+    std::vector<int32_t> comp_il_src;
+
+    // [n_layer] layer -> layer whose compressed-KV storage it reads (itself, its V4.1 kv source or a mirror), -1 = none
+    std::vector<int32_t> comp_read;
+
+    bool comp_mirrors_stale = false;
 
     std::unique_ptr<llama_kv_cache_iswa> kv_raw;
     std::unique_ptr<llama_kv_cache>      kv_csa;
@@ -239,11 +228,13 @@ public:
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const;
 
     ggml_tensor * build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
-    ggml_tensor * build_input_k_rot(ggml_context * ctx) const;
+    std::vector<ggml_tensor *> get_k_rot() const;
 
     void set_input_k_idxs(ggml_tensor * dst) const;
-    void set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
-    void set_input_k_rot(ggml_tensor * dst) const;
+    void set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+
+    // token history of the raw (window) cells, for host-side n-gram hashing (deepseek41 Engram)
+    void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 
 private:
     size_t i_next = 0;
@@ -283,8 +274,7 @@ public:
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const;
 
-    ggml_tensor * build_input_k_rot(ggml_context * ctx) const;
-    void set_input_k_rot(ggml_tensor * dst) const;
+    std::vector<ggml_tensor *> get_k_rot() const;
 
 private:
     llama_kv_cache * kv;
@@ -298,8 +288,6 @@ private:
 
 class llama_kv_cache_dsv4_context : public llama_memory_context_i {
 public:
-    llama_kv_cache_dsv4 * get_kv() const { return kv; }
-
     using slot_info_vec_t = llama_kv_cache::slot_info_vec_t;
     using stream_copy_info = llama_kv_cache::stream_copy_info;
 
@@ -336,9 +324,6 @@ public:
         // Final compressed-cache row ids written by state-backed commits.
         // A non-boundary CSA/LID decode step can target a masked scratch row.
         std::vector<int64_t> state_write_idxs;
-        // the same rows, addressed with the index cache's own per-stream stride: it is sized
-        // by the finest ratio and the compressor cache by its own, so the offsets differ
-        std::vector<int64_t> state_write_idxs_lid;
 
         // RoPE positions for state-backed commits.
         std::vector<int32_t> state_write_pos;
@@ -407,23 +392,12 @@ public:
     const comp_plan & get_hca_plan(const llama_ubatch & ubatch) const;
     const comp_plan & get_lid_plan(const llama_ubatch & ubatch) const;
 
+    int32_t get_comp_read_layer(int32_t il) const;
+
 private:
     size_t i_next = 0;
 
     std::vector<llama_ubatch> ubatches;
-
-    llama_kv_cache_dsv4 * kv = nullptr;
-
-    const uint32_t csa_ratio = 0;
-    const uint32_t hca_ratio = 0;
-
-public:
-    // the graph classifies layers by these too, and must not re-derive them
-    uint32_t get_csa_ratio() const { return csa_ratio; }
-    uint32_t get_hca_ratio() const { return hca_ratio; }
-    bool get_comp_overlap() const { return kv->get_comp_overlap(); }
-
-private:
 
     std::vector<comp_plan> plans_csa;
     std::vector<comp_plan> plans_hca;
@@ -452,4 +426,6 @@ private:
     mutable comp_plan reserve_plan_lid;
 
     const llama_memory_status status;
+
+    llama_kv_cache_dsv4 * kv = nullptr;
 };
