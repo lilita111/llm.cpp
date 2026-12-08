@@ -1178,7 +1178,7 @@ private:
             if (!slot.is_processing()) {
                 slot.prompt_save(*prompt_cache);
             } else if (params_base.save_partial_prefixes &&
-                    slot.task && slot.prompt.tokens.size() < slot.task->n_tokens() &&
+                    slot.task && slot.prompt.tokens.size() < (size_t) slot.task->n_tokens() &&
                     slot.prompt.tokens.size() >= server_tokens::hash_block_size) {
                 // the slot is mid-prefill, its prompt is the processed prefix
                 slot.prompt_save(*prompt_cache);
@@ -1604,7 +1604,7 @@ private:
 
                 // keep the processed prefix of a prompt that was interrupted mid-prefill
                 if (params_base.save_partial_prefixes && prompt_cache &&
-                        slot.task_prev && slot.prompt.tokens.size() < slot.task_prev->n_tokens() &&
+                        slot.task_prev && slot.prompt.tokens.size() < (size_t) slot.task_prev->n_tokens() &&
                         slot.prompt.tokens.size() >= server_tokens::hash_block_size &&
                         slot.prompt_save(*prompt_cache)) {
                     prompt_cache->update();
