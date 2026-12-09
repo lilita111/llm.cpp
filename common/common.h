@@ -670,6 +670,7 @@ struct common_params {
     int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
     bool cache_disk_per_model = false;
     bool cache_disk_force_read = false; // read prefixes saved under another compat key, drop the draft state if it does not apply
+    std::vector<std::string> cache_force_load; // load these .cache files on demand, bypassing the index and the guards
 
     // llama-connect params
     bool        server_connect      = false;

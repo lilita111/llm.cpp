@@ -1738,7 +1738,8 @@ private:
 
                 prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
                         params_base.cache_disk_path, disk_compat, cache_quant, limit_size,
-                        mctx != nullptr, model_name, params_base.cache_disk_per_model, params_base.cache_disk_force_read, disk_config, !is_resume);
+                        mctx != nullptr, model_name, params_base.cache_disk_per_model, params_base.cache_disk_force_read, disk_config,
+                        params_base.cache_force_load, !is_resume);
             }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");

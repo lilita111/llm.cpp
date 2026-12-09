@@ -252,6 +252,10 @@ static void write_bytes(std::ofstream & out, const void * data, size_t size) {
 }
 
 // reads the header and the hash chain, the stream is left at the start of the tokens
+// reads everything after the header: tokens, states, checkpoints and the config trailer
+static void read_state_rest(std::ifstream & in, const server_cache_disk_header & header, bool has_mtmd,
+                            const server_prompt_cache_disk_entry & entry, server_prompt_cache_state & res);
+
 static server_cache_disk_header read_header(std::ifstream & in, const std::string & compat, server_prompt_cache_disk_entry & entry) {
     server_cache_disk_header header;
 
@@ -292,9 +296,11 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
 }
 
 server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, const std::string & compat, const std::string & quant, size_t limit_size, bool has_mtmd,
-                                                   const std::string & model_id, bool per_model, bool force_read, const std::string & config, bool log_startup)
+                                                   const std::string & model_id, bool per_model, bool force_read, const std::string & config,
+                                                   const std::vector<std::string> & force_files, bool log_startup)
         : dir(dir), model_code("model-" + hash_sha256_hex(model_id.data(), model_id.size()).substr(0, 32)),
-          compat(compat), quant(quant), config(config), limit_size(limit_size), has_mtmd(has_mtmd), per_model(per_model), force_read(force_read), lock((this->dir / ".lock").string()) {
+          compat(compat), quant(quant), config(config), force_files(force_files),
+          limit_size(limit_size), has_mtmd(has_mtmd), per_model(per_model), force_read(force_read), lock((this->dir / ".lock").string()) {
     server_cache_disk_lock guard(lock);
     if (guard.acquired) {
         refresh();
@@ -725,6 +731,52 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
         return false;
     }
 
+    // hard force load: read the named files directly, bypassing the index, the compat key and the guards
+    for (const auto & file : force_files) {
+        std::error_code fec;
+        if (!fs::is_regular_file(file, fec)) {
+            SRV_WRN("force load: '%s' is not a regular file, skipped\n", file.c_str());
+            continue;
+        }
+        try {
+            server_prompt_cache_disk_entry cur;
+            cur.name = fs::path(file).filename().string();
+            cur.size = fs::file_size(file, fec);
+            cur.t_used = fs::last_write_time(file, fec);
+
+            const std::string file_compat = cur.name.substr(0, cur.name.find('-'));
+
+            std::ifstream in(file, std::ios::binary);
+            const auto header = read_header(in, file_compat, cur);
+
+            const size_t n_prefix = tokens.get_common_prefix_lower(cur.hashes);
+            if (n_prefix <= n_prefix_min) {
+                SRV_WRN("force load: '%s' shares only %zu tokens, skipped\n", file.c_str(), n_prefix);
+                continue;
+            }
+
+            SRV_INF("force load: '%s' matches %zu tokens, loading\n", file.c_str(), n_prefix);
+            srv_stages().banner("32", "MAIN LOOP : CACHE RESTORED FROM DISK");
+
+            read_state_rest(in, header, has_mtmd, cur, state);
+
+            if (src_key) {
+                *src_key = "force:" + file;
+            }
+            if (size_on_disk && common_log_get_verbosity_thold() >= LOG_LEVEL_INFO) {
+                server_cache_disk_storage storage;
+                storage.add(cur.size, cache_allocated_bytes(file));
+                *size_on_disk = storage.describe();
+            }
+
+            return true;
+        } catch (const std::exception & e) {
+            // never remove a user-named file
+            SRV_WRN("force load: '%s' failed: %s\n", file.c_str(), e.what());
+            continue;
+        }
+    }
+
     // Other servers can add a compatible entry after the first scan.
     refresh();
 
@@ -750,64 +802,66 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
     return true;
 }
 
-bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache_state & state) {
-    server_prompt_cache_state res;
+// reads everything after the header: tokens, states, checkpoints and the config trailer
+static void read_state_rest(std::ifstream & in, const server_cache_disk_header & header, bool has_mtmd,
+                            const server_prompt_cache_disk_entry & entry, server_prompt_cache_state & res) {
+    llama_tokens tokens_data(header.size_tokens / sizeof(llama_token));
+    read_bytes(in, tokens_data.data(), header.size_tokens);
 
+    res.prompt.tokens = server_tokens::deserialize(tokens_data, has_mtmd);
+
+    if (res.prompt.tokens.size() != entry.n_tokens || res.prompt.tokens.get_hash(entry.n_tokens) != entry.hash) {
+        throw std::runtime_error("the tokens do not match the hash");
+    }
+
+    res.data.main.resize(header.size_main);
+    res.data.drft.resize(header.size_drft);
+    read_bytes(in, res.data.main.data(), header.size_main);
+    read_bytes(in, res.data.drft.data(), header.size_drft);
+
+    uint64_t size_checkpoints = 0;
+    for (uint64_t i = 0; i < header.n_checkpoints; i++) {
+        server_cache_disk_checkpoint ckpt_header;
+        read_bytes(in, &ckpt_header, sizeof(ckpt_header));
+
+        size_checkpoints += sizeof(ckpt_header) + ckpt_header.size_tgt + ckpt_header.size_dft + ckpt_header.size_spec;
+        if (size_checkpoints > header.size_checkpoints) {
+            throw std::runtime_error("invalid checkpoint size");
+        }
+
+        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        ckpt->n_tokens = ckpt_header.n_tokens;
+        ckpt->pos_min  = ckpt_header.pos_min;
+        ckpt->pos_max  = ckpt_header.pos_max;
+        ckpt->data_tgt.resize(ckpt_header.size_tgt);
+        ckpt->data_dft.resize(ckpt_header.size_dft);
+        ckpt->data_spec.resize(ckpt_header.size_spec);
+        read_bytes(in, ckpt->data_tgt.data(), ckpt_header.size_tgt);
+        read_bytes(in, ckpt->data_dft.data(), ckpt_header.size_dft);
+        read_bytes(in, ckpt->data_spec.data(), ckpt_header.size_spec);
+
+        res.prompt.checkpoints.push_back(std::move(ckpt));
+    }
+
+    // the human-readable config that produced the state, files from older versions have none
+    if (header.version >= 2 && header.size_config > 0) {
+        res.saved_config.resize(header.size_config);
+        read_bytes(in, res.saved_config.data(), header.size_config);
+    }
+}
+
+bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache_state & state) {
     const int64_t t_start = ggml_time_us();
 
     try {
         std::ifstream in(cache_entry_path(dir, *it), std::ios::binary);
 
-        server_prompt_cache_disk_entry cur;
-        cur.name = it->name;
-        cur.size = it->size;
+        server_prompt_cache_disk_entry cur = *it;
         // under force read the file carries another compat key, validate the name against it
         const std::string file_compat = force_read ? it->name.substr(0, it->name.find('-')) : compat;
         const auto header = read_header(in, file_compat, cur);
 
-        llama_tokens tokens_data(header.size_tokens / sizeof(llama_token));
-        read_bytes(in, tokens_data.data(), header.size_tokens);
-
-        res.prompt.tokens = server_tokens::deserialize(tokens_data, has_mtmd);
-
-        if (res.prompt.tokens.size() != it->n_tokens || res.prompt.tokens.get_hash(it->n_tokens) != it->hash) {
-            throw std::runtime_error("the tokens do not match the hash");
-        }
-
-        res.data.main.resize(header.size_main);
-        res.data.drft.resize(header.size_drft);
-        read_bytes(in, res.data.main.data(), header.size_main);
-        read_bytes(in, res.data.drft.data(), header.size_drft);
-
-        uint64_t size_checkpoints = 0;
-        for (uint64_t i = 0; i < header.n_checkpoints; i++) {
-            server_cache_disk_checkpoint ckpt_header;
-            read_bytes(in, &ckpt_header, sizeof(ckpt_header));
-
-            size_checkpoints += sizeof(ckpt_header) + ckpt_header.size_tgt + ckpt_header.size_dft + ckpt_header.size_spec;
-            if (size_checkpoints > header.size_checkpoints) {
-                throw std::runtime_error("invalid checkpoint size");
-            }
-
-            auto ckpt = std::make_shared<common_prompt_checkpoint>();
-            ckpt->n_tokens = ckpt_header.n_tokens;
-            ckpt->pos_min  = ckpt_header.pos_min;
-            ckpt->pos_max  = ckpt_header.pos_max;
-            ckpt->data_tgt.resize(ckpt_header.size_tgt);
-            ckpt->data_dft.resize(ckpt_header.size_dft);
-            ckpt->data_spec.resize(ckpt_header.size_spec);
-            read_bytes(in, ckpt->data_tgt.data(), ckpt_header.size_tgt);
-            read_bytes(in, ckpt->data_dft.data(), ckpt_header.size_dft);
-            read_bytes(in, ckpt->data_spec.data(), ckpt_header.size_spec);
-
-            res.prompt.checkpoints.push_back(std::move(ckpt));
-        }
-
-        // the human-readable config that produced the state, files from older versions have none
-        if (header.version >= 2 && header.size_config > 0) {
-            res.saved_config.resize(header.size_config);
-            read_bytes(in, res.saved_config.data(), header.size_config);
-        }
+        read_state_rest(in, header, has_mtmd, *it, state);
     } catch (const std::bad_alloc & e) {
         SRV_ERR("failed to allocate memory for '%s': %s\n", it->name.c_str(), e.what());
         return false;
@@ -824,8 +878,6 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
     stats.t_load      += ggml_time_us() - t_start;
 
     touch(it);
-
-    state = std::move(res);
 
     return true;
 }

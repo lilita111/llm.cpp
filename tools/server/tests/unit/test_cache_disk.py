@@ -511,3 +511,20 @@ def test_cache_disk_file_has_config():
     timings = process_prompt(PROMPT_A)
     assert TAG_DISK_LOAD in read_log()
     assert timings["cache_n"] == len(PROMPT_A) - 1
+
+
+def test_cache_disk_force_load():
+    # a named .cache file loads on demand, bypassing the compat key and the guards
+    server.start()
+    process_prompt(PROMPT_A)
+    server.stop()
+    files = cache_files()
+    assert len(files) == 1
+    renamed = _rename_compat(files[0])
+
+    server.force_load = [renamed]
+    server.start()
+    timings = process_prompt(PROMPT_A)
+    assert "force load" in read_log()
+    assert TAG_DISK_LOAD in read_log()
+    assert timings["cache_n"] == len(PROMPT_A) - 1
