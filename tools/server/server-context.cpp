@@ -1703,10 +1703,17 @@ private:
             if (cache_disk_enabled) {
                 const size_t limit_size = 1024ull*1024ull*(params_base.cache_disk_max_size_mib < 0 ? 0 : params_base.cache_disk_max_size_mib);
 
+                std::string cache_quant = llama_ftype_name(llama_model_ftype(model_tgt));
+                for (auto & c : cache_quant) {
+                    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')) {
+                        c = '_';
+                    }
+                }
+
                 prompt_cache->disk_lora = params_base.lora_adapters;
 
                 prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
-                        params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base), limit_size,
+                        params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base), cache_quant, limit_size,
                         mctx != nullptr, model_name, params_base.cache_disk_per_model, !is_resume);
             }
         } else {

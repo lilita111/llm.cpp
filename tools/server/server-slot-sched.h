@@ -86,12 +86,13 @@ struct server_prompt_cache_state {
     }
 };
 
-// model-{id hash}/{compat}-{prompt hash}.cache
+// model-{id hash}/{quant}/{compat}-{prompt hash}.cache, unsorted entries from older versions have no {quant} level
 // file: header | hash chain | tokens | state | draft state | checkpoints
 // the directory can be shared by many servers, every operation holds a lock on it
 
 struct server_prompt_cache_disk_entry {
     std::string model_code; // empty for a legacy file in the root
+    std::string quant;      // empty for an unsorted file directly under the model folder
     std::string name;
 
     size_t size = 0; // in bytes
@@ -106,8 +107,9 @@ struct server_prompt_cache_disk_entry {
 
 struct server_prompt_cache_disk {
     // compat: 16 hex chars, changes when the saved states can no longer be used (other model, mmproj, etc.)
+    // quant: folder level inside the model folder, only the matching one is indexed
     // limit_size: in bytes, 0 = no limit
-    server_prompt_cache_disk(const std::string & dir, const std::string & compat, size_t limit_size, bool has_mtmd,
+    server_prompt_cache_disk(const std::string & dir, const std::string & compat, const std::string & quant, size_t limit_size, bool has_mtmd,
                              const std::string & model_id, bool per_model, bool log_startup = false);
 
     const std::string & get_model_code() const { return model_code; }
@@ -150,6 +152,7 @@ private:
     std::filesystem::path dir;
     std::string model_code;
     std::string compat;
+    std::string quant;
     size_t limit_size;
     bool has_mtmd;
     bool per_model;

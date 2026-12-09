@@ -197,7 +197,8 @@ def test_cache_disk_shared_dir():
     timings = process_prompt(PROMPT_A)
     assert TAG_DISK_LOAD in read_log()
     assert timings["cache_n"] == len(PROMPT_A) - 1
-    assert get_metric("files") == 2
+    # v2 layout: only the matching model/quant folder is indexed, the other model's files are out of scope
+    assert get_metric("files") == 1
 
 
 def test_cache_disk_lora():
@@ -283,3 +284,43 @@ def test_cache_disk_oversize_state():
     assert TAG_DISK_LOAD in read_log()
     assert timings["cache_n"] >= 1700
     assert timings["prompt_n"] == 1800 - timings["cache_n"]
+
+
+def test_cache_disk_sorted_layout():
+    # new saves are sorted into model-<hash>/<quant>/
+    server.start()
+    process_prompt(PROMPT_A)
+    server.stop()
+    files = cache_files()
+    assert len(files) == 1
+    rel = os.path.relpath(files[0], cache_dir)
+    parts = rel.split(os.sep)
+    assert len(parts) == 3, rel
+    assert parts[0].startswith("model-"), rel
+    assert parts[2].endswith(".cache"), rel
+
+    # and they restore on the next start
+    server.start()
+    timings = process_prompt(PROMPT_A)
+    assert TAG_DISK_LOAD in read_log()
+    assert timings["cache_n"] == len(PROMPT_A) - 1
+
+
+def test_cache_disk_unsorted_still_indexed():
+    # a prefix stored without the quant folder (older versions) is still indexed
+    server.start()
+    process_prompt(PROMPT_A)
+    server.stop()
+
+    files = cache_files()
+    assert len(files) == 1
+    sorted_path = files[0]
+    unsorted_dir = os.path.dirname(os.path.dirname(sorted_path))
+    unsorted_path = os.path.join(unsorted_dir, os.path.basename(sorted_path))
+    shutil.move(sorted_path, unsorted_path)
+    shutil.rmtree(os.path.dirname(sorted_path), ignore_errors=True)
+
+    server.start()
+    timings = process_prompt(PROMPT_A)
+    assert TAG_DISK_LOAD in read_log()
+    assert timings["cache_n"] == len(PROMPT_A) - 1

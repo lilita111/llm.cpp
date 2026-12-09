@@ -162,6 +162,11 @@ struct server_cache_disk_lock {
     }
 };
 
+// on-disk location of a cache entry, unsorted entries have no quant folder
+static fs::path cache_entry_path(const fs::path & dir, const server_prompt_cache_disk_entry & entry) {
+    return entry.quant.empty() ? dir / entry.model_code / entry.name : dir / entry.model_code / entry.quant / entry.name;
+}
+
 struct server_cache_disk_header {
     uint32_t magic   = 0x48434143; // "CACH"
     uint32_t version = 1; // to be increased when the file format changes
@@ -248,10 +253,10 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
     return header;
 }
 
-server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, const std::string & compat, size_t limit_size, bool has_mtmd,
+server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, const std::string & compat, const std::string & quant, size_t limit_size, bool has_mtmd,
                                                    const std::string & model_id, bool per_model, bool log_startup)
         : dir(dir), model_code("model-" + hash_sha256_hex(model_id.data(), model_id.size()).substr(0, 32)),
-          compat(compat), limit_size(limit_size), has_mtmd(has_mtmd), per_model(per_model), lock((this->dir / ".lock").string()) {
+          compat(compat), quant(quant), limit_size(limit_size), has_mtmd(has_mtmd), per_model(per_model), lock((this->dir / ".lock").string()) {
     server_cache_disk_lock guard(lock);
     if (guard.acquired) {
         refresh();
@@ -269,9 +274,12 @@ void server_prompt_cache_disk::lcp_index(const std::string & model_id) const {
     std::map<std::string, model_usage> models;
     for (const auto & entry : entries) {
         const size_t split = entry.name.find('-');
-        const auto code = entry.model_code.empty() ? "legacy-" + entry.name.substr(0, split) : entry.model_code;
+        auto code = entry.model_code.empty() ? "legacy-" + entry.name.substr(0, split) : entry.model_code;
+        if (!entry.quant.empty()) {
+            code += "/" + entry.quant;
+        }
         auto & model = models[code];
-        model.storage.add(entry.size, cache_allocated_bytes(dir / entry.model_code / entry.name));
+        model.storage.add(entry.size, cache_allocated_bytes(cache_entry_path(dir, entry)));
         // Compatibility variants have the same prefix hash in the file name.
         model.prefixes.insert(std::string_view(entry.name).substr(split + 1, entry.name.rfind('.') - split - 1));
     }
@@ -295,10 +303,10 @@ void server_prompt_cache_disk::refresh() {
     std::unordered_map<fs::path, server_prompt_cache_disk_entry *> known_files;
     known_files.reserve(known.size());
     for (auto & entry : known) {
-        known_files.emplace(fs::path(entry.model_code) / entry.name, &entry);
+        known_files.emplace(fs::path(entry.model_code) / entry.quant / entry.name, &entry);
     }
 
-    auto scan_file = [&](const fs::directory_entry & file, const std::string & code) {
+    auto scan_file = [&](const fs::directory_entry & file, const std::string & code, const std::string & quant_dir) {
         const std::string name = file.path().filename().string();
         const bool is_snapshot = std::regex_match(name, re_file_name);
         if ((!is_snapshot && !std::regex_match(name, re_file_name_tmp)) ||
@@ -315,6 +323,7 @@ void server_prompt_cache_disk::refresh() {
 
         server_prompt_cache_disk_entry entry;
         entry.model_code = code;
+        entry.quant      = quant_dir;
         entry.name       = name;
         entry.size       = file.file_size(ec);
         if (ec) {
@@ -326,7 +335,7 @@ void server_prompt_cache_disk::refresh() {
         }
 
         if ((!per_model || code.empty() || code == model_code) && string_starts_with(name, compat + "-")) {
-            const auto it = known_files.find(fs::path(code) / name);
+            const auto it = known_files.find(fs::path(code) / quant_dir / name);
             if (it != known_files.end() && it->second->size == entry.size && it->second->t_used == entry.t_used) {
                 entry.n_tokens = it->second->n_tokens;
                 entry.hash     = it->second->hash;
@@ -350,12 +359,29 @@ void server_prompt_cache_disk::refresh() {
     for (const auto & file : fs::directory_iterator(dir, ec)) {
         const std::string code = file.path().filename().string();
         if (std::regex_match(code, re_model_code) && is_cache_path(file.path(), fs::file_type::directory)) {
+            if (per_model && code != model_code) {
+                // other model folders are out of scope
+                continue;
+            }
             std::error_code child_ec;
             for (const auto & child : fs::directory_iterator(file.path(), child_ec)) {
-                scan_file(child, code);
+                std::error_code qec;
+                if (is_cache_path(child.path(), fs::file_type::directory)) {
+                    // a sorted quant folder, only the matching one is indexed
+                    const std::string q = child.path().filename().string();
+                    if (q != quant) {
+                        continue;
+                    }
+                    for (const auto & qf : fs::directory_iterator(child.path(), qec)) {
+                        scan_file(qf, code, q);
+                    }
+                } else {
+                    // an unsorted file directly under the model folder, the compat check decides
+                    scan_file(child, code, "");
+                }
             }
-        } else {
-            scan_file(file, "");
+        } else if (!is_cache_path(file.path(), fs::file_type::directory)) {
+            scan_file(file, "", "");
         }
     }
 
@@ -383,7 +409,7 @@ server_prompt_cache_disk_stats server_prompt_cache_disk::get_stats() const {
 
 bool server_prompt_cache_disk::remove(entry_list::iterator it) {
     std::error_code ec;
-    const auto path = dir / it->model_code / it->name;
+    const auto path = cache_entry_path(dir, *it);
     fs::remove(path, ec);
     if (ec) {
         SRV_WRN("failed to remove '%s': %s\n", path.string().c_str(), ec.message().c_str());
@@ -396,7 +422,7 @@ bool server_prompt_cache_disk::remove(entry_list::iterator it) {
 void server_prompt_cache_disk::touch(entry_list::iterator it) {
     std::error_code ec;
     it->t_used = fs::file_time_type::clock::now();
-    fs::last_write_time(dir / it->model_code / it->name, it->t_used, ec);
+    fs::last_write_time(cache_entry_path(dir, *it), it->t_used, ec);
 
     entries.splice(entries.end(), entries, it);
 }
@@ -449,9 +475,9 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
         return false;
     }
 
-    const fs::path model_dir = dir / model_code;
+    const fs::path model_dir = dir / model_code / quant;
     std::error_code ec;
-    fs::create_directory(model_dir, ec);
+    fs::create_directories(model_dir, ec);
     if (ec || !is_cache_path(model_dir, fs::file_type::directory)) {
         SRV_ERR("cannot use prompt cache model directory '%s'\n", model_dir.string().c_str());
         return false;
@@ -601,7 +627,7 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
     }
     if (size_on_disk && common_log_get_verbosity_thold() >= LOG_LEVEL_INFO) {
         server_cache_disk_storage storage;
-        storage.add(it->size, cache_allocated_bytes(dir / it->model_code / it->name));
+        storage.add(it->size, cache_allocated_bytes(cache_entry_path(dir, *it)));
         *size_on_disk = storage.describe();
     }
     return true;
@@ -613,7 +639,7 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
     const int64_t t_start = ggml_time_us();
 
     try {
-        std::ifstream in(dir / it->model_code / it->name, std::ios::binary);
+        std::ifstream in(cache_entry_path(dir, *it), std::ios::binary);
 
         server_prompt_cache_disk_entry cur;
         cur.name = it->name;
