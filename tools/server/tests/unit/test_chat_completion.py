@@ -675,6 +675,10 @@ def test_chat_strip_think():
 
 def test_chat_strip_tool_results():
     # tool results are stripped by default, --pass-tool-results keeps them; tool inputs are always kept
+    # the tiny preset template ignores tool messages, use one that renders every role
+    server.jinja = True
+    server.n_ctx = 4096
+    server.chat_template = "{% for m in messages %}[{{ m.role }}] {{ m.content }}\n{% endfor %}"
     msgs = [
         {"role": "user", "content": "run the tests"},
         {"role": "assistant", "content": None, "tool_calls": [
