@@ -1854,7 +1854,8 @@ private:
                 /* media_allow_private   */ params_base.media_allow_private_urls,
                 /* force_pure_content    */ params_base.force_pure_content_parser,
                 /* json_schema           */ params_base.sampling.json_schema,
-                /* pass_think            */ params_base.pass_think
+                /* pass_think            */ params_base.pass_think,
+                /* pass_tool_results     */ params_base.pass_tool_results
             };
 
             {

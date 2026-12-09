@@ -671,3 +671,29 @@ def test_chat_strip_think():
     server.stop()
 
     assert n_pass > n_strip
+
+
+def test_chat_strip_tool_results():
+    # tool results are stripped by default, --pass-tool-results keeps them; tool inputs are always kept
+    msgs = [
+        {"role": "user", "content": "run the tests"},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"type": "function", "function": {"name": "Bash", "arguments": "{\"command\": \"make test\"}"}, "id": "call_1"}
+        ]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "VERY_LONG_TOOL_OUTPUT_TOKEN_PROBE " * 40},
+        {"role": "user", "content": "and now?"},
+    ]
+    server.start()
+    res = server.make_request("POST", "/v1/chat/completions", data={"messages": msgs, "max_tokens": 1})
+    assert res.status_code == 200
+    n_strip = res.body["usage"]["prompt_tokens"]
+    server.stop()
+
+    server.pass_tool_results = True
+    server.start()
+    res = server.make_request("POST", "/v1/chat/completions", data={"messages": msgs, "max_tokens": 1})
+    assert res.status_code == 200
+    n_pass = res.body["usage"]["prompt_tokens"]
+    server.stop()
+
+    assert n_pass > n_strip

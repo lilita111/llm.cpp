@@ -1727,6 +1727,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_PASS_THINK").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--pass-tool-results"},
+        "pass tool results back to the model (default: stripped, only the tool inputs are kept)",
+        [](common_params & params) {
+            params.pass_tool_results = true;
+        }
+    ).set_env("LLAMA_ARG_PASS_TOOL_RESULTS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--save-partial-prefixes"},
         "save the processed prefix of a prompt that is interrupted mid-prefill (default: disabled, used with --index-prefixes)",
         [](common_params & params) {

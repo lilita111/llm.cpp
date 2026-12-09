@@ -1725,6 +1725,17 @@ json oaicompat_chat_params_parse(
             }
         }
     }
+    if (!opt.pass_tool_results) {
+        // keep the tool inputs, the outputs of past turns are dead weight for the next response
+        for (auto & msg : inputs.messages) {
+            const bool is_tool_result = msg.role == "tool" || (!msg.tool_call_id.empty());
+            if (!is_tool_result) {
+                continue;
+            }
+            msg.content = "[tool result stripped]";
+            msg.content_parts.clear();
+        }
+    }
     inputs.tools                  = common_chat_tools_parse_oaicompat(tools);
     inputs.tool_choice            = common_chat_tool_choice_parse_oaicompat(tool_choice, inputs.tools);
     inputs.json_schema            = json_schema.is_null() ? "" : json_schema.dump();

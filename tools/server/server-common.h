@@ -442,6 +442,8 @@ struct server_chat_params {
     std::string json_schema;
     // pass <think> blocks of previous assistant messages back to the model
     bool pass_think = false;
+    // pass tool results back to the model (default in this branch: stripped, inputs are kept)
+    bool pass_tool_results = false;
 };
 
 // used by /completions endpoint
