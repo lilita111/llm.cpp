@@ -69,7 +69,7 @@ def create_server():
 
 def test_cache_disk_restart():
     server.n_ctx = 1024
-    suffix = [7, 8, 9] + PROMPT_B * 4
+    suffix = [7, 8, 9] + PROMPT_B * 2
     server.start()
     process_prompt(PROMPT_A)
     assert len(cache_files()) == 0
@@ -93,9 +93,11 @@ def test_cache_disk_restart():
 
     # The shorter snapshot can serve another branch when the longer one is ineligible.
     server.stop()
-    assert len(cache_files()) == 2
+    # turn 2 restored turn 1's prefix and replaced it with the extended one
+    assert len(cache_files()) == 1
 
     server.start()
+    # the longer file still serves the shorter branch: PROMPT_A is its prefix
     timings = process_prompt(PROMPT_A + [9, 8, 7])
     assert timings["cache_n"] == len(PROMPT_A)
     assert timings["prompt_n"] == 3
@@ -114,7 +116,8 @@ def test_cache_disk_partial_match():
     assert timings["prompt_n"] == 50
 
     server.stop()
-    assert len(cache_files()) == 2
+    # the generation restored from the disk prefix replaced it in place
+    assert len(cache_files()) == 1
 
 
 def test_cache_disk_no_match():
@@ -460,3 +463,27 @@ def test_cache_disk_max_size_keeps_old():
     timings = process_prompt(PROMPT_A * 10)
     assert TAG_DISK_LOAD in read_log()
     assert timings["cache_n"] >= 1900
+
+
+def test_cache_disk_update_in_place():
+    # a generation restored from a disk prefix replaces that file instead of adding a new one
+    server.save_partial_prefixes = True
+    server.start()
+    process_prompt(PROMPT_A)  # cold, no prefix read - new file
+    files = cache_files()
+    assert len(files) == 1
+    old_file = files[0]
+    server.stop()
+
+    server.start()
+    process_prompt(PROMPT_A + PROMPT_B[:50])  # restored from old_file, extended - replaces it
+    files = cache_files()
+    assert len(files) == 1, files
+    assert files[0] != old_file
+    assert "replaced restored prefix" in read_log()
+    server.stop()
+
+    server.start()
+    timings = process_prompt(PROMPT_A + PROMPT_B[:50])
+    assert TAG_DISK_LOAD in read_log()
+    assert timings["cache_n"] >= 240

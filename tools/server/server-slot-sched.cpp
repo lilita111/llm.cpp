@@ -167,6 +167,11 @@ static fs::path cache_entry_path(const fs::path & dir, const server_prompt_cache
     return entry.quant.empty() ? dir / entry.model_code / entry.name : dir / entry.model_code / entry.quant / entry.name;
 }
 
+// stable identity of an entry, used for lineage tracking
+static std::string cache_entry_key(const server_prompt_cache_disk_entry & entry) {
+    return entry.model_code + "/" + entry.quant + "/" + entry.name;
+}
+
 struct server_cache_disk_header {
     uint32_t magic   = 0x48434143; // "CACH"
     uint32_t version = 1; // to be increased when the file format changes
@@ -429,7 +434,11 @@ void server_prompt_cache_disk::touch(entry_list::iterator it) {
     entries.splice(entries.end(), entries, it);
 }
 
-bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
+bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std::string * written_key) {
+    if (written_key) {
+        written_key->clear();
+    }
+
     const auto & tokens = state.prompt.tokens;
 
     // a prompt without a full hash block can never be found
@@ -491,6 +500,13 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
         if (it->model_code == model_code && it->name == name) {
             SRV_TRC(" - prompt is already on disk, '%s'\n", name.c_str());
             touch(it);
+            if (!state.disk_from.empty() && state.disk_from != cache_entry_key(*it)) {
+                // the lineage now lives under this existing entry
+                remove_by_key(state.disk_from);
+            }
+            if (written_key) {
+                *written_key = cache_entry_key(*it);
+            }
             return true;
         }
     }
@@ -555,6 +571,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
 
     server_prompt_cache_disk_entry entry;
     entry.model_code = model_code;
+    entry.quant      = quant;
     entry.name       = name;
     entry.size       = size_file;
     entry.t_used     = fs::last_write_time(path, ec);
@@ -567,9 +584,59 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     stats.size_saved += size_file;
     stats.t_save     += ggml_time_us() - t_start;
 
+    if (written_key) {
+        *written_key = cache_entry_key(entries.back());
+    }
+
+    // lineage tracking: the entry the state was restored from is replaced by this one
+    if (!state.disk_from.empty() && state.disk_from != cache_entry_key(entries.back())) {
+        SRV_INF(" - replaced restored prefix '%s' -> '%s'\n", state.disk_from.c_str(), cache_entry_key(entries.back()).c_str());
+        remove_by_key(state.disk_from);
+    }
+
+    // drop block-aligned entries fully contained in the new state, they are superseded
+    // (entries with a partial tail are kept: their uncovered tokens may diverge)
+    for (auto it = entries.begin(); it != entries.end();) {
+        const bool superseded = it->name != name &&
+                it->n_tokens > 0 && it->n_tokens % server_tokens::hash_block_size == 0 &&
+                it->n_tokens < tokens.size() && it->hashes.size() <= hashes.size() &&
+                std::equal(it->hashes.begin(), it->hashes.end(), hashes.begin());
+        if (superseded) {
+            SRV_INF(" - removing superseded prefix '%s' (covered by '%s')\n", it->name.c_str(), name.c_str());
+            auto old = it++;
+            remove(old);
+        } else {
+            ++it;
+        }
+    }
+
     SRV_DBG("saved prompt with %zu tokens to disk, %.3f MiB, '%s'\n", tokens.size(), size_file / (1024.0 * 1024.0), name.c_str());
 
     return true;
+}
+
+bool server_prompt_cache_disk::remove_by_key(const std::string & key) {
+    const auto p1 = key.find('/');
+    const auto p2 = key.find('/', p1 + 1);
+    if (p1 == std::string::npos || p2 == std::string::npos) {
+        return false;
+    }
+    const std::string code = key.substr(0, p1);
+    const std::string q    = key.substr(p1 + 1, p2 - p1 - 1);
+    const std::string name = key.substr(p2 + 1);
+
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if (it->model_code == code && it->quant == q && it->name == name) {
+            return remove(it);
+        }
+    }
+
+    // the entry is not tracked here (e.g. removed by another server), drop the file anyway
+    std::error_code ec;
+    const fs::path path = q.empty() ? dir / code / name : dir / code / q / name;
+    fs::remove(path, ec);
+
+    return !ec;
 }
 
 server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max) {
@@ -601,7 +668,11 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
 }
 
 bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state,
-                                    std::string * size_on_disk) {
+                                    std::string * size_on_disk, std::string * src_key) {
+    if (src_key) {
+        src_key->clear();
+    }
+
     server_cache_disk_lock guard(lock);
     if (!guard.acquired) {
         return false;
@@ -620,6 +691,9 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
 
     if (!read(it, state)) {
         return false;
+    }
+    if (src_key) {
+        *src_key = cache_entry_key(*it);
     }
     if (size_on_disk && common_log_get_verbosity_thold() >= LOG_LEVEL_INFO) {
         server_cache_disk_storage storage;
@@ -935,16 +1009,20 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     return &states.back();
 }
 
-void server_prompt_cache::save_to_disk(const server_prompt_cache_state & state) {
+void server_prompt_cache::save_to_disk(server_prompt_cache_state & state) {
     if (!disk || state.prompt.lora_changed || !are_lora_equal(state.prompt.lora, disk_lora)) {
         return;
     }
 
-    disk->save(state);
+    std::string key;
+    if (disk->save(state, &key)) {
+        // the lineage now lives under this key, later saves replace it in place
+        state.disk_from = std::move(key);
+    }
 }
 
 void server_prompt_cache::flush_to_disk() {
-    for (const auto & state : states) {
+    for (auto & state : states) {
         save_to_disk(state);
     }
 }
@@ -1009,21 +1087,27 @@ bool server_prompt_cache::has_better(const server_prompt & prompt, const server_
     return find_better(prompt, tokens_new, lora_new, lcp) != states.cend();
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, bool force_read, bool * draft_dropped) {
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, bool force_read, bool * draft_dropped, std::string * src_key) {
     if (draft_dropped) {
         *draft_dropped = false;
     }
 
     int lcp_best = 0;
 
+    if (src_key) {
+        src_key->clear();
+    }
+
     auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
     auto it_disk = states.end();
     std::string disk_size;
     if (disk && are_lora_equal(lora_new, disk_lora)) {
         server_prompt_cache_state state;
-        if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, &disk_size)) {
+        std::string key;
+        if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, &disk_size, &key)) {
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
             state.prompt.lora = disk_lora;
+            state.disk_from = std::move(key);
             it_disk = states.insert(states.end(), std::move(state));
             it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
         }
@@ -1034,6 +1118,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     const auto it_best = states.erase(it_found, it_found);
 
     if (it_best != states.end()) {
+        if (src_key) {
+            *src_key = it_best->disk_from;
+        }
         if (it_best->data.drft.empty() != (ctx_dft == nullptr)) {
             if (force_read) {
                 // the draft does not match this state, keep the main state and drop the draft part

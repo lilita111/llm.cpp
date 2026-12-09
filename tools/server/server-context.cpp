@@ -352,6 +352,9 @@ struct server_slot {
 
     server_prompt prompt;
 
+    // key of the disk prefix this prompt was restored from, saves replace it in place
+    std::string disk_src;
+
     bool prompt_save(server_prompt_cache & prompt_cache, bool persist = false) const {
         if (prompt.tokens.size() == 0) {
             return false;
@@ -371,6 +374,9 @@ struct server_slot {
         if (cur == nullptr) {
             return false;
         }
+
+        // saving replaces the disk prefix this prompt was restored from
+        cur->disk_from = disk_src;
 
         const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
@@ -395,8 +401,8 @@ struct server_slot {
         return true;
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, bool force_read = false, bool * draft_dropped = nullptr) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx, force_read, draft_dropped);
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, bool force_read = false, bool * draft_dropped = nullptr, std::string * src_key = nullptr) {
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx, force_read, draft_dropped, src_key);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -1958,8 +1964,11 @@ private:
 
         const auto lora = get_task_lora(task);
 
+        slot.disk_src.clear();
+
         bool draft_dropped = false;
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora, params_base.cache_disk_force_read, &draft_dropped)) {
+        std::string src_key;
+        if (!slot.prompt_load(*prompt_cache, task.tokens, lora, params_base.cache_disk_force_read, &draft_dropped, &src_key)) {
             slot.prompt_clear();
 
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
@@ -1969,11 +1978,12 @@ private:
 
                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
 
-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora, params_base.cache_disk_force_read, &draft_dropped)) {
+                if (!slot.prompt_load(*prompt_cache, task.tokens, lora, params_base.cache_disk_force_read, &draft_dropped, &src_key)) {
                     slot.prompt_clear();
                 }
             }
         }
+        slot.disk_src = std::move(src_key);
 
         if (draft_dropped && spec) {
             SRV_WRN("%s", "draft state is incompatible with the forced prefix - disabling speculative decoding\n");
