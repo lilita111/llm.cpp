@@ -440,6 +440,8 @@ struct server_chat_params {
     bool media_allow_private_urls = false;
     bool force_pure_content = false;
     std::string json_schema;
+    // pass <think> blocks of previous assistant messages back to the model
+    bool pass_think = false;
 };
 
 // used by /completions endpoint

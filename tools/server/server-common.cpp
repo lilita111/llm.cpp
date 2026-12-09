@@ -1704,6 +1704,27 @@ json oaicompat_chat_params_parse(
 
     common_chat_templates_inputs inputs;
     inputs.messages               = common_chat_msgs_parse_oaicompat(messages);
+    if (!opt.pass_think) {
+        // thinking of past turns is dead weight for the next response, strip it
+        static const std::regex re_think_block("<think>[\\s\\S]*?</think>");
+        static const std::regex re_think_open("<think>[\\s\\S]*$");
+        for (auto & msg : inputs.messages) {
+            if (msg.role != "assistant") {
+                continue;
+            }
+            msg.reasoning_content.clear();
+            if (!msg.content.empty()) {
+                msg.content = std::regex_replace(msg.content, re_think_block, "");
+                msg.content = std::regex_replace(msg.content, re_think_open,  "");
+            }
+            for (auto & part : msg.content_parts) {
+                if (part.type == "text") {
+                    part.text = std::regex_replace(part.text, re_think_block, "");
+                    part.text = std::regex_replace(part.text, re_think_open,  "");
+                }
+            }
+        }
+    }
     inputs.tools                  = common_chat_tools_parse_oaicompat(tools);
     inputs.tool_choice            = common_chat_tool_choice_parse_oaicompat(tool_choice, inputs.tools);
     inputs.json_schema            = json_schema.is_null() ? "" : json_schema.dump();

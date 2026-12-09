@@ -1853,7 +1853,8 @@ private:
                 /* media_path            */ params_base.media_path,
                 /* media_allow_private   */ params_base.media_allow_private_urls,
                 /* force_pure_content    */ params_base.force_pure_content_parser,
-                /* json_schema           */ params_base.sampling.json_schema
+                /* json_schema           */ params_base.sampling.json_schema,
+                /* pass_think            */ params_base.pass_think
             };
 
             {

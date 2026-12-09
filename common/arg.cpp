@@ -1720,6 +1720,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_SAVE_PREFIXES").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--pass-think"},
+        "pass <think> blocks of previous assistant messages back to the model (default: stripped before templating)",
+        [](common_params & params) {
+            params.pass_think = true;
+        }
+    ).set_env("LLAMA_ARG_PASS_THINK").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--save-partial-prefixes"},
         "save the processed prefix of a prompt that is interrupted mid-prefill (default: disabled, used with --index-prefixes)",
         [](common_params & params) {

@@ -666,6 +666,7 @@ struct common_params {
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
     bool save_prefixes = false;
     bool save_partial_prefixes = false; // save the processed prefix of prompts interrupted mid-prefill
+    bool pass_think = false;            // pass <think> blocks of previous assistant messages back to the model
     std::string cache_disk_path;             // directory of the disk prompt cache
     int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
     bool cache_disk_per_model = false;

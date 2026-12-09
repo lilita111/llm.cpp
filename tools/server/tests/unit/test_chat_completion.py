@@ -648,3 +648,26 @@ def test_verbose_debug():
             assert "Book" in res.body["__verbose"]["prompt"]
         else:
             assert "__verbose" not in res.body
+
+
+def test_chat_strip_think():
+    # <think> blocks of previous assistant messages are stripped by default, --pass-think keeps them
+    msgs = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "visible answer <think>SECRET_THINK_BODY_TOKEN_PROBE</think> tail"},
+        {"role": "user", "content": "continue"},
+    ]
+    server.start()
+    res = server.make_request("POST", "/v1/chat/completions", data={"messages": msgs, "max_tokens": 1})
+    assert res.status_code == 200
+    n_strip = res.body["usage"]["prompt_tokens"]
+    server.stop()
+
+    server.pass_think = True
+    server.start()
+    res = server.make_request("POST", "/v1/chat/completions", data={"messages": msgs, "max_tokens": 1})
+    assert res.status_code == 200
+    n_pass = res.body["usage"]["prompt_tokens"]
+    server.stop()
+
+    assert n_pass > n_strip
