@@ -101,6 +101,9 @@ struct server_prompt_cache_disk_entry {
     std::string quant;      // empty for an unsorted file directly under the model folder
     std::string name;
 
+    // the file was saved under another compat key, used only as a fallback
+    bool foreign = false;
+
     size_t size = 0; // in bytes
     std::filesystem::file_time_type t_used;
 

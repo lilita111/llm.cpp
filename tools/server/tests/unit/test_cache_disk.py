@@ -400,9 +400,9 @@ def _rename_compat(path):
     return renamed
 
 
-def test_cache_disk_force_read():
-    # a prefix saved under another compat key (e.g. another draft model) is read
-    # on demand; the main state of the same base model is valid
+def test_cache_disk_foreign_key():
+    # a prefix saved under another compat key (e.g. an older build) is indexed
+    # and used by default, the main state of the same base model is valid
     server.start()
     process_prompt(PROMPT_A)
     server.stop()
@@ -410,14 +410,6 @@ def test_cache_disk_force_read():
     assert len(files) == 1
     _rename_compat(files[0])
 
-    # without the flag the foreign key is not indexed
-    server.start()
-    process_prompt(PROMPT_A)
-    assert TAG_DISK_LOAD not in read_log()
-    server.stop()
-
-    # with the flag the prefix restores
-    server.force_read = True
     server.start()
     timings = process_prompt(PROMPT_A)
     assert TAG_DISK_LOAD in read_log()
