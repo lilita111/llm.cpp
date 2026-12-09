@@ -1994,10 +1994,9 @@ private:
         }
         slot.disk_src = std::move(src_key);
 
-        if (draft_dropped && spec) {
-            SRV_WRN("%s", "draft state is incompatible with the forced prefix - disabling speculative decoding\n");
-            spec.reset();
-            srv_stages().banner("33", "MAIN LOOP : FORCED PREFIX - SPECULATIVE DECODING DISABLED");
+        if (draft_dropped) {
+            // the draft works with an empty context, it catches up within a few generated tokens
+            SRV_INF("%s", "draft state dropped, speculative decoding continues with a cold draft\n");
         }
 
         prompt_cache->update();

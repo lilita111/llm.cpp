@@ -595,7 +595,6 @@ def test_cache_disk_spec_toggle_both_ways():
     assert len(cache_files()) == 1
 
     server.model_draft = draft
-    server.force_read = True
     server.start()
     timings = process_prompt(PROMPT_A)
     assert TAG_DISK_LOAD in read_log()

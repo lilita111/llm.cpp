@@ -1307,12 +1307,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 const size_t size = data.size();
                 const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
                 if (n != size) {
-                    if (!force_read) {
-                        SRV_WRN("failed to restore draft state with size %zu\n", size);
-                        return false;
-                    }
-                    // the draft state is incompatible (e.g. saved with another draft model)
-                    SRV_WRN("forced prefix: failed to restore draft state with size %zu, dropping it\n", size);
+                    // the draft state is incompatible (e.g. saved with another draft model), keep the main state
+                    SRV_WRN("failed to restore draft state with size %zu, dropping it - the draft starts cold\n", size);
                     if (draft_dropped) {
                         *draft_dropped = true;
                     }
