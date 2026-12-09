@@ -775,6 +775,65 @@ std::string server_prompt_cache_disk_compat(const common_params & params) {
     return hash_sha256_hex(buf.data(), buf.size()).substr(0, 16);
 }
 
+// relaxed identity for shared caches (--per-model off): same architecture and quantisation
+// is enough, prefixes can be reused across different releases of the same model
+std::string server_prompt_cache_disk_compat_shared(const llama_model * model, const common_params & params) {
+    std::string buf;
+
+    compat_add(buf, (uint32_t) LLAMA_STATE_SEQ_VERSION);
+    compat_add(buf, (uint64_t) server_tokens::hash_block_size);
+
+    {
+        char desc[128];
+        llama_model_desc(model, desc, sizeof(desc));
+        compat_add(buf, std::string(desc));
+    }
+
+    // mmproj and draft still bind to their exact files, the saved state depends on them
+    compat_add_file(buf, params.mmproj.path);
+    compat_add_file(buf, params.speculative.draft.mparams.path);
+
+    for (const auto & lora : params.lora_adapters) {
+        compat_add_file(buf, lora.path);
+        compat_add(buf, lora.scale);
+    }
+
+    for (const auto & cvec : params.control_vectors) {
+        compat_add_file(buf, cvec.fname);
+        compat_add(buf, cvec.strength);
+    }
+    compat_add(buf, params.control_vector_layer_start);
+    compat_add(buf, params.control_vector_layer_end);
+
+    compat_add(buf, (int32_t) params.cache_type_k);
+    compat_add(buf, (int32_t) params.cache_type_v);
+    compat_add(buf, (uint8_t) params.swa_full);
+
+    compat_add(buf, params.rope_freq_base);
+    compat_add(buf, params.rope_freq_scale);
+    compat_add(buf, (int32_t) params.rope_scaling_type);
+    compat_add(buf, params.yarn_ext_factor);
+    compat_add(buf, params.yarn_attn_factor);
+    compat_add(buf, params.yarn_beta_fast);
+    compat_add(buf, params.yarn_beta_slow);
+    compat_add(buf, params.yarn_orig_ctx);
+
+    const auto & spec = params.speculative;
+    if (spec.has_dft() || std::any_of(spec.types.begin(), spec.types.end(), [](auto type) {
+        return type != COMMON_SPECULATIVE_TYPE_NONE;
+    })) {
+        compat_add(buf, std::string("speculative-v1"));
+        compat_add(buf, (uint64_t) spec.types.size());
+        for (const auto type : spec.types) {
+            compat_add(buf, (int32_t) type);
+        }
+        compat_add(buf, (int32_t) spec.draft.cache_type_k);
+        compat_add(buf, (int32_t) spec.draft.cache_type_v);
+    }
+
+    return hash_sha256_hex(buf.data(), buf.size()).substr(0, 16);
+}
+
 //
 // server_prompt_cache
 //

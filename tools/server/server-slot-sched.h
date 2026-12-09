@@ -168,6 +168,9 @@ private:
 // id of everything that makes a saved state unusable when it changes
 std::string server_prompt_cache_disk_compat(const common_params & params);
 
+// relaxed variant used when --per-model is off, see the .cpp for the difference
+std::string server_prompt_cache_disk_compat_shared(const llama_model * model, const common_params & params);
+
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);

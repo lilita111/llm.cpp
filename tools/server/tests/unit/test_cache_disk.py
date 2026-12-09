@@ -366,3 +366,24 @@ def test_cache_disk_persist_after_generation():
     server.start()
     timings = process_prompt(PROMPT_A)
     assert TAG_DISK_LOAD in read_log()
+
+
+def test_cache_disk_shared_quant():
+    # with --per-model off (default), a prefix restores from a different file
+    # of the same architecture and quantisation
+    server.start()
+    process_prompt(PROMPT_A)
+    server.stop()
+    assert len(cache_files()) == 1
+
+    cache = os.environ.get("LLAMA_CACHE", os.path.expanduser("~/.cache/huggingface/hub"))
+    src = glob.glob(os.path.join(cache, "models--ggml-org-dev--test-model-stories260K", "snapshots", "*", "*.gguf"))[0]
+    model_copy = os.path.join(cache_dir, "model-copy.gguf")
+    shutil.copy(src, model_copy)
+
+    server.model_hf_repo = None
+    server.model_file = model_copy
+    server.start()
+    timings = process_prompt(PROMPT_A)
+    assert TAG_DISK_LOAD in read_log()
+    assert timings["cache_n"] == len(PROMPT_A) - 1
