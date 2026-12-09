@@ -445,6 +445,7 @@ def test_cache_disk_max_size_keeps_old():
     # past the disk limit the new prefix is skipped and logged, the old files stay
     server.n_ctx = 2048
     server.cache_disk_max_size = 2
+    server.save_partial_prefixes = True
     server.start()
     process_prompt(PROMPT_A * 10)  # ~1.6 MB state, fits the 2 MiB limit
     assert len(cache_files()) == 1
