@@ -395,7 +395,9 @@ void server_prompt_cache_disk::refresh() {
             return;
         }
 
-        if ((!per_model || code.empty() || code == model_code) && (force_read || string_starts_with(name, compat + "-"))) {
+        if (!per_model || code.empty() || code == model_code) {
+            // backwards compat: every snapshot is indexed, also the ones saved under another compat key
+            entry.foreign = !string_starts_with(name, compat + "-");
             const auto it = known_files.find(fs::path(code) / quant_dir / name);
             if (it != known_files.end() && it->second->size == entry.size && it->second->t_used == entry.t_used) {
                 entry.n_tokens = it->second->n_tokens;
@@ -403,8 +405,8 @@ void server_prompt_cache_disk::refresh() {
                 entry.hashes   = std::move(it->second->hashes);
             } else {
                 try {
-                    // under force read the file carries another compat key, validate the name against it
-                    const std::string file_compat = force_read ? name.substr(0, name.find('-')) : compat;
+                    // a foreign file is validated against the compat key in its own name
+                    const std::string file_compat = entry.foreign ? name.substr(0, name.find('-')) : compat;
                     std::ifstream in(file.path(), std::ios::binary);
                     read_header(in, file_compat, entry);
                 } catch (const std::exception & e) {
@@ -705,11 +707,6 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
     SRV_INF("lcp_disk: lookup incoming=%zu entries=%zu min=%zu max=%zu\n", tokens.size(), entries.size(), n_prefix_min, n_tokens_max);
 
     for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (it->n_tokens == 0) {
-            SRV_INF("lcp_disk: '%s' stored=0 - inert, the header was not read (incompatible config or older format)\n", it->name.c_str());
-            continue;
-        }
-
         if (it->n_tokens > n_tokens_max) {
             SRV_INF("lcp_disk: '%s' stored=%zu - longer than the slot context (%zu), rejected\n", it->name.c_str(), it->n_tokens, n_tokens_max);
             continue;
@@ -718,20 +715,22 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
         // only the hashes are known here, so this is a lower bound
         const size_t n_prefix_cur = tokens.get_common_prefix_lower(it->hashes);
 
+        const char * tag = it->foreign ? " (foreign key)" : "";
+
         // don't trash large prompts
         if (n_prefix_cur < 0.25f * it->n_tokens) {
-            SRV_INF("lcp_disk: '%s' stored=%zu matched>=%zu (%.1f%% of stored, below the 25%% guard), rejected\n",
-                    it->name.c_str(), it->n_tokens, n_prefix_cur, 100.0 * n_prefix_cur / it->n_tokens);
+            SRV_INF("lcp_disk: '%s' stored=%zu matched>=%zu (%.1f%% of stored, below the 25%% guard), rejected%s\n",
+                    it->name.c_str(), it->n_tokens, n_prefix_cur, 100.0 * n_prefix_cur / it->n_tokens, tag);
             continue;
         }
 
         if (n_prefix_cur > n_prefix_best) {
-            SRV_INF("lcp_disk: '%s' stored=%zu matched>=%zu - new best\n", it->name.c_str(), it->n_tokens, n_prefix_cur);
+            SRV_INF("lcp_disk: '%s' stored=%zu matched>=%zu - new best%s\n", it->name.c_str(), it->n_tokens, n_prefix_cur, tag);
             n_prefix_best = n_prefix_cur;
             it_best       = it;
         } else {
-            SRV_INF("lcp_disk: '%s' stored=%zu matched>=%zu - not longer than the current best (>=%zu), skipped\n",
-                    it->name.c_str(), it->n_tokens, n_prefix_cur, n_prefix_best);
+            SRV_INF("lcp_disk: '%s' stored=%zu matched>=%zu - not longer than the current best (>=%zu), skipped%s\n",
+                    it->name.c_str(), it->n_tokens, n_prefix_cur, n_prefix_best, tag);
         }
     }
 
@@ -892,8 +891,8 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
         std::ifstream in(cache_entry_path(dir, *it), std::ios::binary);
 
         server_prompt_cache_disk_entry cur = *it;
-        // under force read the file carries another compat key, validate the name against it
-        const std::string file_compat = force_read ? it->name.substr(0, it->name.find('-')) : compat;
+        // a foreign file is validated against the compat key in its own name
+        const std::string file_compat = it->foreign ? it->name.substr(0, it->name.find('-')) : compat;
         const auto header = read_header(in, file_compat, cur);
 
         read_state_rest(in, header, has_mtmd, *it, state);
