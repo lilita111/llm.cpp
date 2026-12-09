@@ -110,7 +110,7 @@ struct server_prompt_cache_disk {
     // quant: folder level inside the model folder, only the matching one is indexed
     // limit_size: in bytes, 0 = no limit
     server_prompt_cache_disk(const std::string & dir, const std::string & compat, const std::string & quant, size_t limit_size, bool has_mtmd,
-                             const std::string & model_id, bool per_model, bool log_startup = false);
+                             const std::string & model_id, bool per_model, bool force_read, bool log_startup = false);
 
     const std::string & get_model_code() const { return model_code; }
 
@@ -156,6 +156,7 @@ private:
     size_t limit_size;
     bool has_mtmd;
     bool per_model;
+    bool force_read;
 
     // oldest first
     entry_list entries;
@@ -204,7 +205,7 @@ struct server_prompt_cache {
     bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
 
     // restore the best match into slot `id_slot`, skipping disk entries longer than `n_ctx_slot`
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot);
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, bool force_read = false, bool * draft_dropped = nullptr);
 
     void update();
 

@@ -129,6 +129,7 @@ class ServerProcess:
     cache_ram: int | None = None
     cache_disk: str | None = None
     save_partial_prefixes: bool = False
+    force_read: bool = False
     cache_disk_max_size: int | None = None
     override_kv: str | None = None
     no_cache_idle_slots: bool = False
@@ -323,6 +324,8 @@ class ServerProcess:
             server_args.extend(["--save-prefixes", "--cache-disk", self.cache_disk])
         if self.save_partial_prefixes:
             server_args.append("--save-partial-prefixes")
+        if self.force_read:
+            server_args.append("--cache-force-read")
         if self.cache_disk_max_size is not None:
             server_args.extend(["--cache-disk-max-size", self.cache_disk_max_size])
         if self.override_kv:
