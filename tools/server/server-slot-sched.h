@@ -78,6 +78,9 @@ struct server_prompt_cache_state {
     // non-empty when the state was restored from a disk entry: saving replaces that entry
     std::string disk_from;
 
+    // human-readable config the state was saved with, empty for older files
+    std::string saved_config;
+
     size_t size() const {
         size_t res = data.size();
 
@@ -113,9 +116,13 @@ struct server_prompt_cache_disk {
     // quant: folder level inside the model folder, only the matching one is indexed
     // limit_size: in bytes, 0 = no limit
     server_prompt_cache_disk(const std::string & dir, const std::string & compat, const std::string & quant, size_t limit_size, bool has_mtmd,
-                             const std::string & model_id, bool per_model, bool force_read, bool log_startup = false);
+                             const std::string & model_id, bool per_model, bool force_read, const std::string & config,
+                             const std::vector<std::string> & force_files = {}, bool log_startup = false);
 
     const std::string & get_model_code() const { return model_code; }
+
+    // the config this server was started with, written into new files and shown on restore mismatches
+    const std::string & get_config() const { return config; }
 
     // the files as of the last operation, another server can change them at any time
     const std::list<server_prompt_cache_disk_entry> & get_entries() const { return entries; }
@@ -164,6 +171,8 @@ private:
     std::string model_code;
     std::string compat;
     std::string quant;
+    std::string config;
+    std::vector<std::string> force_files; // loaded on demand, bypassing the index and the guards
     size_t limit_size;
     bool has_mtmd;
     bool per_model;

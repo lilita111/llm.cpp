@@ -172,9 +172,10 @@ static std::string cache_entry_key(const server_prompt_cache_disk_entry & entry)
     return entry.model_code + "/" + entry.quant + "/" + entry.name;
 }
 
-struct server_cache_disk_header {
+// version 1 layout, kept for reading files saved by older builds
+struct server_cache_disk_header_v1 {
     uint32_t magic   = 0x48434143; // "CACH"
-    uint32_t version = 1; // to be increased when the file format changes
+    uint32_t version = 1;
 
     uint64_t n_tokens      = 0;
     uint64_t n_hashes      = 0;
@@ -188,7 +189,28 @@ struct server_cache_disk_header {
 
     server_tokens::prefix_hash hash = {};
 };
-static_assert(sizeof(server_cache_disk_header) == 96, "unexpected header size");
+static_assert(sizeof(server_cache_disk_header_v1) == 96, "unexpected header size");
+
+struct server_cache_disk_header {
+    uint32_t magic   = 0x48434143; // "CACH"
+    uint32_t version = 2; // to be increased when the file format changes
+
+    uint64_t n_tokens      = 0;
+    uint64_t n_hashes      = 0;
+    uint64_t n_checkpoints = 0;
+
+    // in bytes
+    uint64_t size_tokens      = 0; // server_tokens::serialize()
+    uint64_t size_main        = 0;
+    uint64_t size_drft        = 0;
+    uint64_t size_checkpoints = 0; // headers included
+
+    // human-readable config that produced the state, empty in version 1 files
+    uint64_t size_config = 0;
+
+    server_tokens::prefix_hash hash = {};
+};
+static_assert(sizeof(server_cache_disk_header) == 104, "unexpected header size");
 
 struct server_cache_disk_checkpoint {
     int64_t n_tokens = 0;
@@ -232,14 +254,25 @@ static void write_bytes(std::ofstream & out, const void * data, size_t size) {
 // reads the header and the hash chain, the stream is left at the start of the tokens
 static server_cache_disk_header read_header(std::ifstream & in, const std::string & compat, server_prompt_cache_disk_entry & entry) {
     server_cache_disk_header header;
-    read_bytes(in, &header, sizeof(header));
 
-    if (header.magic != server_cache_disk_header().magic || header.version != server_cache_disk_header().version) {
-        throw std::runtime_error("unsupported file version");
+    // peek the version first, the header layout depends on it
+    {
+        uint32_t magic = 0;
+        uint32_t version = 0;
+        read_bytes(in, &magic, sizeof(magic));
+        read_bytes(in, &version, sizeof(version));
+        if (magic != server_cache_disk_header().magic || version < 1 || version > server_cache_disk_header().version) {
+            throw std::runtime_error("unsupported file version");
+        }
+        header.magic   = magic;
+        header.version = version;
     }
 
+    const size_t size_header = header.version == 1 ? sizeof(server_cache_disk_header_v1) : sizeof(server_cache_disk_header);
+    read_bytes(in, reinterpret_cast<char *>(&header) + 8, size_header - 8);
+
     const uint64_t size_hashes = header.n_hashes * sizeof(server_tokens::prefix_hash);
-    const uint64_t size_file   = sizeof(header) + size_hashes + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints;
+    const uint64_t size_file   = size_header + size_hashes + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints + header.size_config;
 
     if (header.n_hashes != header.n_tokens / server_tokens::hash_block_size ||
             header.size_tokens % sizeof(llama_token) != 0 ||
@@ -259,9 +292,9 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
 }
 
 server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, const std::string & compat, const std::string & quant, size_t limit_size, bool has_mtmd,
-                                                   const std::string & model_id, bool per_model, bool force_read, bool log_startup)
+                                                   const std::string & model_id, bool per_model, bool force_read, const std::string & config, bool log_startup)
         : dir(dir), model_code("model-" + hash_sha256_hex(model_id.data(), model_id.size()).substr(0, 32)),
-          compat(compat), quant(quant), limit_size(limit_size), has_mtmd(has_mtmd), per_model(per_model), force_read(force_read), lock((this->dir / ".lock").string()) {
+          compat(compat), quant(quant), config(config), limit_size(limit_size), has_mtmd(has_mtmd), per_model(per_model), force_read(force_read), lock((this->dir / ".lock").string()) {
     server_cache_disk_lock guard(lock);
     if (guard.acquired) {
         refresh();
@@ -467,13 +500,14 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
     header.size_tokens   = tokens_data.size();
     header.size_main     = state.data.main.size();
     header.size_drft     = state.data.drft.size();
+    header.size_config   = config.size();
 
     for (const auto & ckpt : state.prompt.checkpoints) {
         header.size_checkpoints += sizeof(server_cache_disk_checkpoint) + ckpt->data_tgt.size() + ckpt->data_dft.size() + ckpt->data_spec.size();
     }
 
     const size_t size_hashes = hashes.size() * sizeof(server_tokens::prefix_hash);
-    const size_t size_file   = sizeof(header) + size_hashes + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints;
+    const size_t size_file   = sizeof(header) + size_hashes + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints + header.size_config;
 
     if (limit_size > 0 && size_file > limit_size) {
         SRV_WRN(" - prompt size %.3f MiB exceeds disk cache size limit %.3f MiB, skipping\n",
@@ -551,6 +585,8 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
             write_bytes(out, ckpt->data_dft.data(), ckpt->data_dft.size());
             write_bytes(out, ckpt->data_spec.data(), ckpt->data_spec.size());
         }
+
+        write_bytes(out, config.data(), config.size());
 
         out.flush();
         if (!out.good()) {
@@ -645,13 +681,13 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
 
     SRV_INF("LCP DEBUG: entires=%zu, incoming=%zu, min=%zu, max=%zu\n", entries.size(), tokens.size(), n_prefix_min, n_tokens_max);
     for (auto it = entries.begin(); it != entries.end(); ++it) {
-    SRV_INF("LCP candidate: stored=%zu, hashes=%zu\n", it->n_tokens, it->hashes.size());
         if (it->n_tokens == 0 || it->n_tokens > n_tokens_max) {
             continue;
         }
 
         // only the hashes are known here, so this is a lower bound
         const size_t n_prefix_cur = tokens.get_common_prefix_lower(it->hashes);
+        SRV_INF("LCP candidate: stored=%zu, matched=%zu, hashes=%zu\n", it->n_tokens, n_prefix_cur, it->hashes.size());
 
         // don't trash large prompts
         if (n_prefix_cur < 0.25f * it->n_tokens) {
@@ -765,6 +801,12 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
             read_bytes(in, ckpt->data_spec.data(), ckpt_header.size_spec);
 
             res.prompt.checkpoints.push_back(std::move(ckpt));
+        }
+
+        // the human-readable config that produced the state, files from older versions have none
+        if (header.version >= 2 && header.size_config > 0) {
+            res.saved_config.resize(header.size_config);
+            read_bytes(in, res.saved_config.data(), header.size_config);
         }
     } catch (const std::bad_alloc & e) {
         SRV_ERR("failed to allocate memory for '%s': %s\n", it->name.c_str(), e.what());
@@ -1160,7 +1202,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             const size_t size = data.size();
             const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
             if (n != size) {
-                SRV_ERR("failed to restore state with size %zu\n", size);
+                SRV_ERR("failed to restore state with size %zu - the prefix does not match this server's config\n", size);
+                SRV_ERR("current config: %s\n", disk->get_config().c_str());
+                if (it_best->saved_config.empty()) {
+                    SRV_ERR("%s", "prefix config: unknown (saved by an older version)\n");
+                } else {
+                    SRV_ERR("prefix config: %s\n", it_best->saved_config.c_str());
+                }
 
                 return false;
             }
@@ -1174,7 +1222,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
                 if (n != size) {
                     if (!force_read) {
-                        SRV_WRN("failed to restore state with size %zu\n", size);
+                        SRV_WRN("failed to restore draft state with size %zu\n", size);
                         return false;
                     }
                     // the draft state is incompatible (e.g. saved with another draft model)

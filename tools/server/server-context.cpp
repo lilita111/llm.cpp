@@ -1728,9 +1728,17 @@ private:
                     ? server_prompt_cache_disk_compat(params_base)
                     : server_prompt_cache_disk_compat_shared(model_tgt, params_base);
 
+                const std::string disk_config = string_format(
+                        "model=%s quant=%s slots=%d n_ctx=%d kv_unified=%s cache_k=%s cache_v=%s%s%s",
+                        model_name.c_str(), cache_quant.c_str(),
+                        params_base.n_parallel, n_ctx, params_base.kv_unified ? "true" : "false",
+                        ggml_type_name(params_base.cache_type_k), ggml_type_name(params_base.cache_type_v),
+                        params_base.speculative.draft.mparams.path.empty() ? "" : " draft=",
+                        params_base.speculative.draft.mparams.path.empty() ? "" : params_base.speculative.draft.mparams.path.c_str());
+
                 prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
                         params_base.cache_disk_path, disk_compat, cache_quant, limit_size,
-                        mctx != nullptr, model_name, params_base.cache_disk_per_model, params_base.cache_disk_force_read, !is_resume);
+                        mctx != nullptr, model_name, params_base.cache_disk_per_model, params_base.cache_disk_force_read, disk_config, !is_resume);
             }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
