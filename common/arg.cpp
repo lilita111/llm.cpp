@@ -1720,6 +1720,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_SAVE_PREFIXES").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--doc-prefix"},
+        "detect leading <document> blocks in prompts and warm their prefix before the task (default: disabled, implies --save-partial-prefixes)",
+        [](common_params & params) {
+            params.doc_prefix = true;
+            params.save_partial_prefixes = true;
+        }
+    ).set_env("LLAMA_ARG_DOC_PREFIX").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--save-partial-prefixes"},
         "save the processed prefix of a prompt that is interrupted mid-prefill (default: disabled, used with --index-prefixes)",
         [](common_params & params) {

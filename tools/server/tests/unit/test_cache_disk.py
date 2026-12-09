@@ -366,3 +366,22 @@ def test_cache_disk_persist_after_generation():
     server.start()
     timings = process_prompt(PROMPT_A)
     assert TAG_DISK_LOAD in read_log()
+
+
+def test_cache_disk_doc_prefix_warm():
+    # a leading <document> block is warmed on first use and restored from disk by later servers
+    server.n_ctx = 4096
+    server.save_partial_prefixes = True
+    server.doc_prefix = True
+    server.start()
+    doc = "<document path=\"a.c\">\n" + ("int f() { return 1; } " * 40) + "\n</document>"
+    res = server.make_request("POST", "/completion", data={"prompt": doc + "\nq1", "n_predict": 1})
+    assert res.status_code == 200
+    assert len(cache_files()) >= 1  # persisted without a clean stop
+
+    server.stop()
+    server.start()
+    res = server.make_request("POST", "/completion", data={"prompt": doc + "\nq2", "n_predict": 1})
+    assert res.status_code == 200
+    assert TAG_DISK_LOAD in read_log()
+    assert res.body["timings"]["cache_n"] > 500

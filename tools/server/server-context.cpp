@@ -3146,6 +3146,37 @@ private:
                         }
                     }
 
+                    // warm the prefix of a leading <document> block before the main task runs,
+                    // so the document is prefilled and saved once, and this and later tasks restore it
+                    if (params_base.doc_prefix && prompt_cache && !task.params.warm_prefix &&
+                            task.type == SERVER_TASK_TYPE_COMPLETION && task.tokens.size() >= server_tokens::hash_block_size) {
+                        const std::string text = task.tokens.detokenize(ctx_tgt, true);
+                        if (string_starts_with(text, "<document")) {
+                            const auto end = text.find("</document>");
+                            if (end != std::string::npos) {
+                                const std::string block = text.substr(0, end + std::string("</document>").size());
+                                server_tokens doc_tokens(common_tokenize(vocab, block, false, true), false);
+                                int lcp = 0;
+                                server_prompt probe;
+                                probe.tokens = doc_tokens.clone();
+                                prompt_cache->find_better(probe, doc_tokens, get_task_lora(task), lcp);
+                                if (lcp < (int) doc_tokens.size()) {
+                                    server_task warm(SERVER_TASK_TYPE_COMPLETION);
+                                    warm.params            = task.params; // copy sampling and formatting
+                                    warm.params.n_predict  = 0;
+                                    warm.params.stream     = false;
+                                    warm.params.warm_prefix = true;
+                                    warm.cli               = true; // tokenized by the context, like a CLI input
+                                    warm.cli_prompt        = block;
+                                    queue_tasks.post(std::move(warm), /* front = */ true);
+                                    SRV_INF(" - warming a document prefix (%zu tokens) before task %d\n", doc_tokens.size(), id_task);
+                                    queue_tasks.defer(std::move(task));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
                     // the task is not deferred past this point
                     if (plan.update_cache && prompt_cache) {
                         update_prompt_cache(*slot, task);
