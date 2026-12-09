@@ -667,6 +667,17 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
     return it_best;
 }
 
+bool server_prompt_cache_disk::has_better(const server_tokens & tokens, size_t n_prefix_min) const {
+    // entries without hashes are incompatible, they can never match
+    for (const auto & entry : entries) {
+        if (entry.n_tokens > 0 && tokens.get_common_prefix_lower(entry.hashes) > n_prefix_min) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state,
                                     std::string * size_on_disk, std::string * src_key) {
     if (src_key) {
@@ -1084,7 +1095,12 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
 bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const {
     int lcp = 0;
 
-    return find_better(prompt, tokens_new, lora_new, lcp) != states.cend();
+    if (find_better(prompt, tokens_new, lora_new, lcp) != states.cend()) {
+        return true;
+    }
+
+    // the disk index may hold a better start than the slot and the RAM states
+    return disk && are_lora_equal(lora_new, disk_lora) && disk->has_better(tokens_new, lcp);
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, bool force_read, bool * draft_dropped, std::string * src_key) {
@@ -1338,6 +1354,12 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
             // if we are about to lose a large portion of the existing context - save it in the prompt cache
             if (f_keep < 0.5f) {
+                update_cache = true;
+            }
+
+            // a partial match is not guaranteed to be reusable (e.g. hybrid memory cannot
+            // rewind across a divergence), consult the cache before committing to it
+            if (f_sim_best < 1.0f) {
                 update_cache = true;
             }
         }

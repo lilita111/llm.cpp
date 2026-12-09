@@ -135,6 +135,9 @@ struct server_prompt_cache_disk {
     bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state,
               std::string * size_on_disk = nullptr, std::string * src_key = nullptr);
 
+    // hash-only check against the last index state: does any entry match more than n_prefix_min tokens
+    bool has_better(const server_tokens & tokens, size_t n_prefix_min) const;
+
 private:
     using entry_list = std::list<server_prompt_cache_disk_entry>;
 
