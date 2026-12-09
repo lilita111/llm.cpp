@@ -53,6 +53,16 @@ acceptance spec).
   `__TEST_TAG_PROMPT_CACHE_DISK_LOAD__` (DEBUG), `selected disk prefix` (INFO)
 - Metrics: `llamacpp:prompt_cache_disk_{loads_total,load_bytes_total,saves_total,save_bytes_total,files,bytes}`
 
+## Lineage tracking (update in place)
+
+A generation that restores from a disk prefix replaces that entry on its next
+save (write new content under its proper hash name, remove the source file).
+A generation with no restore source saves a new file. Each save also removes
+block-aligned entries fully covered by the new state. Effect: ~one file per
+conversation lineage. Note: a divergent branch consumes its source file, and
+the 25% content guard still rejects loading a much larger state for a short
+request.
+
 ## Stage banners
 
 With -v the server prints colored stage banners with per-stage timings:

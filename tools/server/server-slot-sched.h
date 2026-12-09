@@ -75,6 +75,9 @@ struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
 
+    // non-empty when the state was restored from a disk entry: saving replaces that entry
+    std::string disk_from;
+
     size_t size() const {
         size_t res = data.size();
 
@@ -122,18 +125,23 @@ struct server_prompt_cache_disk {
     server_prompt_cache_disk_stats get_stats() const;
 
     // keeps the saved prompts that are a prefix of this one, removes the oldest files if over the limit
-    bool save(const server_prompt_cache_state & state);
+    // written_key (optional): key of the entry the state was written to, for lineage tracking
+    bool save(const server_prompt_cache_state & state, std::string * written_key = nullptr);
 
     // loads the saved prompt that shares the longest prefix with the tokens
     // n_prefix_min: the saved prompt must share more tokens than this
     // n_tokens_max: longer saved prompts are skipped
+    // src_key (optional): key of the entry the state was read from, for lineage tracking
     bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state,
-              std::string * size_on_disk = nullptr);
+              std::string * size_on_disk = nullptr, std::string * src_key = nullptr);
 
 private:
     using entry_list = std::list<server_prompt_cache_disk_entry>;
 
     void lcp_index(const std::string & model_id) const;
+
+    // removes the entry with this key, the file included; used to replace restored prefixes in place
+    bool remove_by_key(const std::string & key);
 
     // reads the directory again, the lock must be held
     void refresh();
@@ -205,7 +213,7 @@ struct server_prompt_cache {
     bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
 
     // restore the best match into slot `id_slot`, skipping disk entries longer than `n_ctx_slot`
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, bool force_read = false, bool * draft_dropped = nullptr);
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, bool force_read = false, bool * draft_dropped = nullptr, std::string * src_key = nullptr);
 
     void update();
 
@@ -213,7 +221,7 @@ struct server_prompt_cache {
     void flush_to_disk();
 
     // persist a transient state on disk without keeping it in the RAM cache
-    bool spill_to_disk(const server_prompt_cache_state & state) {
+    bool spill_to_disk(server_prompt_cache_state & state) {
         if (!disk) {
             return false;
         }
@@ -222,7 +230,7 @@ struct server_prompt_cache {
     }
 
 private:
-    void save_to_disk(const server_prompt_cache_state & state);
+    void save_to_disk(server_prompt_cache_state & state);
 
     void pop_oldest();
 };
