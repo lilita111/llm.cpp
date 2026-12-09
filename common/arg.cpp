@@ -1754,6 +1754,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_DISK_PER_MODEL").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-force-read"},
+        "read disk prefixes saved under another compatibility key (e.g. a different draft model); if the draft state does not apply, restore the main state and disable speculative decoding (default: disabled, used with --index-prefixes)",
+        [](common_params & params) {
+            params.cache_disk_force_read = true;
+        }
+    ).set_env("LLAMA_ARG_CACHE_FORCE_READ").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",

@@ -395,8 +395,8 @@ struct server_slot {
         return true;
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx);
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, bool force_read = false, bool * draft_dropped = nullptr) {
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx, force_read, draft_dropped);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -1724,7 +1724,7 @@ private:
 
                 prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
                         params_base.cache_disk_path, disk_compat, cache_quant, limit_size,
-                        mctx != nullptr, model_name, params_base.cache_disk_per_model, !is_resume);
+                        mctx != nullptr, model_name, params_base.cache_disk_per_model, params_base.cache_disk_force_read, !is_resume);
             }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
@@ -1958,7 +1958,8 @@ private:
 
         const auto lora = get_task_lora(task);
 
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+        bool draft_dropped = false;
+        if (!slot.prompt_load(*prompt_cache, task.tokens, lora, params_base.cache_disk_force_read, &draft_dropped)) {
             slot.prompt_clear();
 
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
@@ -1968,10 +1969,16 @@ private:
 
                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
 
-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                if (!slot.prompt_load(*prompt_cache, task.tokens, lora, params_base.cache_disk_force_read, &draft_dropped)) {
                     slot.prompt_clear();
                 }
             }
+        }
+
+        if (draft_dropped && spec) {
+            SRV_WRN("%s", "draft state is incompatible with the forced prefix - disabling speculative decoding\n");
+            spec.reset();
+            srv_stages().banner("33", "MAIN LOOP : FORCED PREFIX - SPECULATIVE DECODING DISABLED");
         }
 
         prompt_cache->update();

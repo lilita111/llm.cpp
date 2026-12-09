@@ -254,9 +254,9 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
 }
 
 server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, const std::string & compat, const std::string & quant, size_t limit_size, bool has_mtmd,
-                                                   const std::string & model_id, bool per_model, bool log_startup)
+                                                   const std::string & model_id, bool per_model, bool force_read, bool log_startup)
         : dir(dir), model_code("model-" + hash_sha256_hex(model_id.data(), model_id.size()).substr(0, 32)),
-          compat(compat), quant(quant), limit_size(limit_size), has_mtmd(has_mtmd), per_model(per_model), lock((this->dir / ".lock").string()) {
+          compat(compat), quant(quant), limit_size(limit_size), has_mtmd(has_mtmd), per_model(per_model), force_read(force_read), lock((this->dir / ".lock").string()) {
     server_cache_disk_lock guard(lock);
     if (guard.acquired) {
         refresh();
@@ -334,7 +334,7 @@ void server_prompt_cache_disk::refresh() {
             return;
         }
 
-        if ((!per_model || code.empty() || code == model_code) && string_starts_with(name, compat + "-")) {
+        if ((!per_model || code.empty() || code == model_code) && (force_read || string_starts_with(name, compat + "-"))) {
             const auto it = known_files.find(fs::path(code) / quant_dir / name);
             if (it != known_files.end() && it->second->size == entry.size && it->second->t_used == entry.t_used) {
                 entry.n_tokens = it->second->n_tokens;
@@ -342,8 +342,10 @@ void server_prompt_cache_disk::refresh() {
                 entry.hashes   = std::move(it->second->hashes);
             } else {
                 try {
+                    // under force read the file carries another compat key, validate the name against it
+                    const std::string file_compat = force_read ? name.substr(0, name.find('-')) : compat;
                     std::ifstream in(file.path(), std::ios::binary);
-                    read_header(in, compat, entry);
+                    read_header(in, file_compat, entry);
                 } catch (const std::exception & e) {
                     SRV_WRN("removing '%s': %s\n", name.c_str(), e.what());
                     fs::remove(file.path(), ec);
@@ -644,7 +646,9 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
         server_prompt_cache_disk_entry cur;
         cur.name = it->name;
         cur.size = it->size;
-        const auto header = read_header(in, compat, cur);
+        // under force read the file carries another compat key, validate the name against it
+        const std::string file_compat = force_read ? it->name.substr(0, it->name.find('-')) : compat;
+        const auto header = read_header(in, file_compat, cur);
 
         llama_tokens tokens_data(header.size_tokens / sizeof(llama_token));
         read_bytes(in, tokens_data.data(), header.size_tokens);
@@ -1011,7 +1015,11 @@ bool server_prompt_cache::has_better(const server_prompt & prompt, const server_
     return find_better(prompt, tokens_new, lora_new, lcp) != states.cend();
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot) {
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, bool force_read, bool * draft_dropped) {
+    if (draft_dropped) {
+        *draft_dropped = false;
+    }
+
     int lcp_best = 0;
 
     auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
@@ -1033,9 +1041,18 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
     if (it_best != states.end()) {
         if (it_best->data.drft.empty() != (ctx_dft == nullptr)) {
-            SRV_WRN("%s", "cached prompt state does not match the active draft context\n");
-            states.erase(it_best);
-            return false;
+            if (force_read) {
+                // the draft does not match this state, keep the main state and drop the draft part
+                SRV_WRN("%s", "forced prefix: draft state does not match the active draft context, dropping it\n");
+                it_best->data.drft.clear();
+                if (draft_dropped) {
+                    *draft_dropped = true;
+                }
+            } else {
+                SRV_WRN("%s", "cached prompt state does not match the active draft context\n");
+                states.erase(it_best);
+                return false;
+            }
         }
 
         const int64_t t_start = ggml_time_us();
@@ -1059,9 +1076,15 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 const size_t size = data.size();
                 const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
                 if (n != size) {
-                    SRV_WRN("failed to restore state with size %zu\n", size);
-
-                    return false;
+                    if (!force_read) {
+                        SRV_WRN("failed to restore state with size %zu\n", size);
+                        return false;
+                    }
+                    // the draft state is incompatible (e.g. saved with another draft model)
+                    SRV_WRN("forced prefix: failed to restore draft state with size %zu, dropping it\n", size);
+                    if (draft_dropped) {
+                        *draft_dropped = true;
+                    }
                 }
             }
         }

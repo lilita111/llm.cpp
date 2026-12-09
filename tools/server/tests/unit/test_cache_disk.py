@@ -387,3 +387,55 @@ def test_cache_disk_shared_quant():
     timings = process_prompt(PROMPT_A)
     assert TAG_DISK_LOAD in read_log()
     assert timings["cache_n"] == len(PROMPT_A) - 1
+
+
+def _rename_compat(path):
+    base = os.path.basename(path)
+    new_compat = "0000000000000000" if not base.startswith("0000000000000000") else "ffffffffffffffff"
+    renamed = os.path.join(os.path.dirname(path), new_compat + base[16:])
+    os.rename(path, renamed)
+    return renamed
+
+
+def test_cache_disk_force_read():
+    # a prefix saved under another compat key (e.g. another draft model) is read
+    # on demand; the main state of the same base model is valid
+    server.start()
+    process_prompt(PROMPT_A)
+    server.stop()
+    files = cache_files()
+    assert len(files) == 1
+    _rename_compat(files[0])
+
+    # without the flag the foreign key is not indexed
+    server.start()
+    process_prompt(PROMPT_A)
+    assert TAG_DISK_LOAD not in read_log()
+    server.stop()
+
+    # with the flag the prefix restores
+    server.force_read = True
+    server.start()
+    timings = process_prompt(PROMPT_A)
+    assert TAG_DISK_LOAD in read_log()
+    assert timings["cache_n"] == len(PROMPT_A) - 1
+
+
+def test_cache_disk_force_read_invalid():
+    # a forced prefix whose state is genuinely incompatible is rejected safely
+    server.start()
+    process_prompt(PROMPT_A)
+    server.stop()
+    files = cache_files()
+    assert len(files) == 1
+    renamed = _rename_compat(files[0])
+    with open(renamed, "r+b") as f:
+        f.seek(0)
+        f.write(b"\x00" * 4)  # break the magic
+
+    server.force_read = True
+    server.start()
+    timings = process_prompt(PROMPT_A)
+    assert TAG_DISK_LOAD not in read_log()
+    assert timings["cache_n"] == 0
+    assert renamed not in cache_files()  # the invalid file is removed
