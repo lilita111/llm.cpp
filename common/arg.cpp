@@ -1738,7 +1738,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_CACHE_DISK").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--cache-disk-max-size"}, "N",
-        string_format("set the maximum size of the disk prompt cache directory in MiB, the oldest files are removed first (default: %d, -1 - no limit)", params.cache_disk_max_size_mib),
+        string_format("set the maximum size of the disk prompt cache directory in MiB, new prefixes are not saved past the limit (default: %d, -1 - no limit)", params.cache_disk_max_size_mib),
         [](common_params & params, int value) {
             if (value == 0 || value < -1) {
                 throw std::invalid_argument("cache-disk-max-size must be positive or -1 (no limit)");

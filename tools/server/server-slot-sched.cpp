@@ -503,17 +503,11 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
         return false;
     }
 
-    if (limit_size > 0) {
-        size_t size_disk = size();
-        while (!entries.empty() && size_disk > limit_size - size_file) {
-            SRV_TRC(" - making room on disk, removing oldest file '%s' (size = %.3f MiB)\n",
-                    entries.front().name.c_str(), entries.front().size / (1024.0 * 1024.0));
-            size_disk -= entries.front().size;
-            if (!remove(entries.begin())) {
-                return false;
-            }
-            stats.n_evictions++;
-        }
+    // over the limit: keep the existing prefixes, skip the new save
+    if (limit_size > 0 && size() + size_file > limit_size) {
+        SRV_WRN(" - prompt size %.3f MiB does not fit the disk cache limit %.3f MiB (used %.3f MiB), not saving - free space manually or raise --cache-disk-max-size\n",
+                size_file / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0), size() / (1024.0 * 1024.0));
+        return false;
     }
 
     const int64_t t_start = ggml_time_us();

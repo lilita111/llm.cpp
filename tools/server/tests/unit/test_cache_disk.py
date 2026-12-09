@@ -439,3 +439,23 @@ def test_cache_disk_force_read_invalid():
     assert TAG_DISK_LOAD not in read_log()
     assert timings["cache_n"] == 0
     assert renamed not in cache_files()  # the invalid file is removed
+
+
+def test_cache_disk_max_size_keeps_old():
+    # past the disk limit the new prefix is skipped and logged, the old files stay
+    server.n_ctx = 2048
+    server.cache_disk_max_size = 2
+    server.start()
+    process_prompt(PROMPT_A * 10)  # ~1.6 MB state, fits the 2 MiB limit
+    assert len(cache_files()) == 1
+
+    process_prompt(PROMPT_B * 10)  # a second file would exceed the limit
+    files = cache_files()
+    assert len(files) == 1
+    assert "not saving" in read_log()
+
+    server.stop()
+    server.start()
+    timings = process_prompt(PROMPT_A * 10)
+    assert TAG_DISK_LOAD in read_log()
+    assert timings["cache_n"] >= 1900
