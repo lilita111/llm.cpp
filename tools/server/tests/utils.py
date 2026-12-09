@@ -133,6 +133,7 @@ class ServerProcess:
     force_load: list | None = None
     cache_disk_max_size: int | None = None
     override_kv: str | None = None
+    yarn_ext_factor: float | None = None
     no_cache_idle_slots: bool = False
     log_path: str | None = None
     ui_mcp_proxy: bool = False
@@ -334,6 +335,8 @@ class ServerProcess:
             server_args.extend(["--cache-disk-max-size", self.cache_disk_max_size])
         if self.override_kv:
             server_args.extend(["--override-kv", self.override_kv])
+        if self.yarn_ext_factor is not None:
+            server_args.extend(["--yarn-ext-factor", self.yarn_ext_factor])
         if self.no_cache_idle_slots:
             server_args.append("--no-cache-idle-slots")
         if self.ui_mcp_proxy:

@@ -550,3 +550,53 @@ def test_cache_disk_v1_backward_compat():
     assert TAG_DISK_LOAD in read_log()
     assert timings["cache_n"] == len(PROMPT_A) - 1
     assert len(cache_files()) == 1  # the v1 file was not removed as invalid
+
+
+def test_cache_disk_foreign_config_restore():
+    # a prefix saved under a different config key (e.g. spec/rope flags changed
+    # between saves and boots) is still selected and restored when the state
+    # layout is compatible - the MTP on/off migration case
+    server.start()
+    process_prompt(PROMPT_A)
+    server.stop()
+    assert len(cache_files()) == 1
+
+    server.yarn_ext_factor = 0.5
+    server.start()
+    timings = process_prompt(PROMPT_A)
+    assert TAG_DISK_LOAD in read_log()
+    assert timings["cache_n"] == len(PROMPT_A) - 1
+
+
+def test_cache_disk_spec_toggle_both_ways():
+    # prefixes saved with a spec/draft config must load without it and vice versa:
+    # the compat key changes with the spec block, the main state does not
+    cache = os.environ.get("LLAMA_CACHE", os.path.expanduser("~/.cache/huggingface/hub"))
+    draft = glob.glob(os.path.join(cache, "models--ggml-org-dev--stories15M_MOE", "snapshots", "*", "*.gguf"))[0]
+
+    # save with the spec config, load without it
+    server.model_draft = draft
+    server.start()
+    process_prompt(PROMPT_A)
+    server.stop()
+    assert len(cache_files()) == 1
+
+    server.model_draft = None
+    server.start()
+    timings = process_prompt(PROMPT_A)
+    assert TAG_DISK_LOAD in read_log()
+    assert timings["cache_n"] == len(PROMPT_A) - 1
+    server.stop()
+
+    # save without the spec config, load with it (the draft part is dropped)
+    server.start()
+    process_prompt(PROMPT_A)
+    server.stop()
+    assert len(cache_files()) == 1
+
+    server.model_draft = draft
+    server.force_read = True
+    server.start()
+    timings = process_prompt(PROMPT_A)
+    assert TAG_DISK_LOAD in read_log()
+    assert timings["cache_n"] == len(PROMPT_A) - 1
