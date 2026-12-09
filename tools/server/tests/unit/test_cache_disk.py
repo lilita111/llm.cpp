@@ -487,3 +487,27 @@ def test_cache_disk_update_in_place():
     timings = process_prompt(PROMPT_A + PROMPT_B[:50])
     assert TAG_DISK_LOAD in read_log()
     assert timings["cache_n"] >= 240
+
+
+def test_cache_disk_file_has_config():
+    # new files carry the server config (version 2), older version 1 files still load
+    server.start()
+    process_prompt(PROMPT_A)
+    server.stop()
+
+    files = cache_files()
+    assert len(files) == 1
+    with open(files[0], "rb") as f:
+        magic = f.read(4)
+        version = int.from_bytes(f.read(4), "little")
+    assert magic == b"CACH"
+    assert version == 2
+    with open(files[0], "rb") as f:
+        content = f.read()
+    assert b"slots=1" in content
+    assert b"n_ctx=" in content
+
+    server.start()
+    timings = process_prompt(PROMPT_A)
+    assert TAG_DISK_LOAD in read_log()
+    assert timings["cache_n"] == len(PROMPT_A) - 1
