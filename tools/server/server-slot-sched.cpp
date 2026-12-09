@@ -272,9 +272,26 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
         header.version = version;
     }
 
-    const size_t size_header = header.version == 1 ? sizeof(server_cache_disk_header_v1) : sizeof(server_cache_disk_header);
-    read_bytes(in, reinterpret_cast<char *>(&header) + 8, size_header - 8);
+    // the layouts differ past size_checkpoints, read into the matching struct and convert
+    if (header.version == 1) {
+        server_cache_disk_header_v1 header_v1;
+        memcpy(&header_v1, &header, 8);
+        read_bytes(in, reinterpret_cast<char *>(&header_v1) + 8, sizeof(header_v1) - 8);
 
+        header.n_tokens           = header_v1.n_tokens;
+        header.n_hashes           = header_v1.n_hashes;
+        header.n_checkpoints      = header_v1.n_checkpoints;
+        header.size_tokens        = header_v1.size_tokens;
+        header.size_main          = header_v1.size_main;
+        header.size_drft          = header_v1.size_drft;
+        header.size_checkpoints   = header_v1.size_checkpoints;
+        header.size_config        = 0;
+        header.hash               = header_v1.hash;
+    } else {
+        read_bytes(in, reinterpret_cast<char *>(&header) + 8, sizeof(header) - 8);
+    }
+
+    const size_t size_header = header.version == 1 ? sizeof(server_cache_disk_header_v1) : sizeof(server_cache_disk_header);
     const uint64_t size_hashes = header.n_hashes * sizeof(server_tokens::prefix_hash);
     const uint64_t size_file   = size_header + size_hashes + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints + header.size_config;
 
@@ -685,25 +702,43 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
     auto   it_best       = entries.end();
     size_t n_prefix_best = n_prefix_min;
 
-    SRV_INF("LCP DEBUG: entires=%zu, incoming=%zu, min=%zu, max=%zu\n", entries.size(), tokens.size(), n_prefix_min, n_tokens_max);
+    SRV_INF("lcp_disk: lookup incoming=%zu entries=%zu min=%zu max=%zu\n", tokens.size(), entries.size(), n_prefix_min, n_tokens_max);
+
     for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (it->n_tokens == 0 || it->n_tokens > n_tokens_max) {
+        if (it->n_tokens == 0) {
+            SRV_INF("lcp_disk: '%s' stored=0 - inert, the header was not read (incompatible config or older format)\n", it->name.c_str());
+            continue;
+        }
+
+        if (it->n_tokens > n_tokens_max) {
+            SRV_INF("lcp_disk: '%s' stored=%zu - longer than the slot context (%zu), rejected\n", it->name.c_str(), it->n_tokens, n_tokens_max);
             continue;
         }
 
         // only the hashes are known here, so this is a lower bound
         const size_t n_prefix_cur = tokens.get_common_prefix_lower(it->hashes);
-        SRV_INF("LCP candidate: stored=%zu, matched=%zu, hashes=%zu\n", it->n_tokens, n_prefix_cur, it->hashes.size());
 
         // don't trash large prompts
         if (n_prefix_cur < 0.25f * it->n_tokens) {
+            SRV_INF("lcp_disk: '%s' stored=%zu matched>=%zu (%.1f%% of stored, below the 25%% guard), rejected\n",
+                    it->name.c_str(), it->n_tokens, n_prefix_cur, 100.0 * n_prefix_cur / it->n_tokens);
             continue;
         }
 
         if (n_prefix_cur > n_prefix_best) {
+            SRV_INF("lcp_disk: '%s' stored=%zu matched>=%zu - new best\n", it->name.c_str(), it->n_tokens, n_prefix_cur);
             n_prefix_best = n_prefix_cur;
             it_best       = it;
+        } else {
+            SRV_INF("lcp_disk: '%s' stored=%zu matched>=%zu - not longer than the current best (>=%zu), skipped\n",
+                    it->name.c_str(), it->n_tokens, n_prefix_cur, n_prefix_best);
         }
+    }
+
+    if (it_best != entries.end()) {
+        SRV_INF("lcp_disk: selected '%s' stored=%zu matched>=%zu\n", it_best->name.c_str(), it_best->n_tokens, n_prefix_best);
+    } else {
+        SRV_INF("%s", "lcp_disk: no eligible prefix, cold start\n");
     }
 
     return it_best;

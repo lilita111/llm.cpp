@@ -528,3 +528,33 @@ def test_cache_disk_force_load():
     assert "force load" in read_log()
     assert TAG_DISK_LOAD in read_log()
     assert timings["cache_n"] == len(PROMPT_A) - 1
+
+
+def test_cache_disk_v1_backward_compat():
+    # files written by older builds (header version 1) must still load, not be removed
+    import struct
+
+    server.start()
+    process_prompt(PROMPT_A)
+    server.stop()
+
+    files = cache_files()
+    assert len(files) == 1
+    path = files[0]
+    with open(path, "rb") as fh:
+        data = fh.read()
+
+    magic, version, n_tokens, n_hashes, n_ckpt, size_tokens, size_main, size_drft, size_ck, size_config = struct.unpack_from("<II7QQ", data, 0)
+    assert version == 2
+    hash_bytes = data[72:104]
+
+    v1_header = struct.pack("<II7Q", magic, 1, n_tokens, n_hashes, n_ckpt, size_tokens, size_main, size_drft, size_ck) + hash_bytes
+    body = data[104:len(data) - size_config]
+    with open(path, "wb") as fh:
+        fh.write(v1_header + body)
+
+    server.start()
+    timings = process_prompt(PROMPT_A)
+    assert TAG_DISK_LOAD in read_log()
+    assert timings["cache_n"] == len(PROMPT_A) - 1
+    assert len(cache_files()) == 1  # the v1 file was not removed as invalid
