@@ -853,6 +853,8 @@ static int server_run_instance(common_params & params, server_role & role, commo
     // this call blocks the main thread until queue_tasks.terminate() is called
     ctx_server.start_loop();
 
+    SRV_INF("%s", "main loop exited, saving the prompt cache to disk...\n");
+
     clean_up();
     ctx_http.join();
     if (monitor_thread.joinable()) {

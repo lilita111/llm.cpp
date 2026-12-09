@@ -352,7 +352,7 @@ struct server_slot {
 
     server_prompt prompt;
 
-    bool prompt_save(server_prompt_cache & prompt_cache) const {
+    bool prompt_save(server_prompt_cache & prompt_cache, bool persist = false) const {
         if (prompt.tokens.size() == 0) {
             return false;
         }
@@ -385,6 +385,9 @@ struct server_slot {
             prompt_cache.spill_to_disk(*cur);
             prompt_cache.states.pop_back();
             srv_stages().banner("33", "MAIN LOOP : PREFIX EXCEEDS RAM CACHE - SAVED TO DISK");
+        } else if (persist) {
+            // write-through, the prefix must survive without a clean shutdown
+            prompt_cache.spill_to_disk(*cur);
         }
 
         SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
@@ -1619,13 +1622,14 @@ private:
             slot.callback_on_release = [this](const server_slot & slot) {
                 queue_tasks.pop_deferred_task(slot.id);
 
-                // keep the processed prefix of a prompt that was interrupted mid-prefill
+                // persist the prefix of the finished or interrupted task, do not wait for a clean shutdown
                 if (params_base.save_partial_prefixes && prompt_cache &&
-                        slot.task_prev && slot.prompt.tokens.size() < (size_t) slot.task_prev->n_tokens() &&
                         slot.prompt.tokens.size() >= server_tokens::hash_block_size &&
-                        slot.prompt_save(*prompt_cache)) {
+                        slot.prompt_save(*prompt_cache, /* persist = */ true)) {
                     prompt_cache->update();
-                    srv_stages().banner("33", "MAIN LOOP : PARTIAL PREFIX SAVED (INTERRUPTED PREFILL)");
+                    const bool partial = slot.task_prev && slot.prompt.tokens.size() < (size_t) slot.task_prev->n_tokens();
+                    srv_stages().banner("33", partial ? "MAIN LOOP : PARTIAL PREFIX SAVED (INTERRUPTED PREFILL)"
+                                                      : "MAIN LOOP : RESPONSE DONE - PREFIX SAVED");
                 }
             };
 
@@ -4935,7 +4939,7 @@ private:
                 // the prompt is fully processed - keep the prefix even if the generation is interrupted
                 if (params_base.save_partial_prefixes && prompt_cache &&
                         slot.prompt.tokens.size() >= server_tokens::hash_block_size &&
-                        slot.prompt_save(*prompt_cache)) {
+                        slot.prompt_save(*prompt_cache, /* persist = */ true)) {
                     prompt_cache->update();
                     srv_stages().banner("33", "MAIN LOOP : PROMPT COMPLETE - PREFIX SAVED");
                 }

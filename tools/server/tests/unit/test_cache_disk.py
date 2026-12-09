@@ -324,3 +324,22 @@ def test_cache_disk_unsorted_still_indexed():
     timings = process_prompt(PROMPT_A)
     assert TAG_DISK_LOAD in read_log()
     assert timings["cache_n"] == len(PROMPT_A) - 1
+
+
+def test_cache_disk_persist_after_response():
+    # with --save-partial-prefixes the prefix reaches disk right after the response, no shutdown needed
+    server.save_partial_prefixes = True
+    server.start()
+    process_prompt(PROMPT_A)
+
+    for _ in range(50):
+        if cache_files():
+            break
+        time.sleep(0.1)
+    assert len(cache_files()) == 1
+
+    server.stop()
+    server.start()
+    timings = process_prompt(PROMPT_A)
+    assert TAG_DISK_LOAD in read_log()
+    assert timings["cache_n"] == len(PROMPT_A) - 1
