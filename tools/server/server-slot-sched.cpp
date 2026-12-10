@@ -1292,17 +1292,15 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             *src_key = it_best->disk_from;
         }
         if (it_best->data.drft.empty() != (ctx_dft == nullptr)) {
-            if (force_read) {
-                // the draft does not match this state, keep the main state and drop the draft part
-                SRV_WRN("%s", "forced prefix: draft state does not match the active draft context, dropping it\n");
+            // the draft state is an optimization, it must never block the main state
+            if (ctx_dft == nullptr) {
+                SRV_WRN("%s", "prefix has a draft state but no draft is active, dropping the draft part\n");
                 it_best->data.drft.clear();
                 if (draft_dropped) {
                     *draft_dropped = true;
                 }
             } else {
-                SRV_WRN("%s", "cached prompt state does not match the active draft context\n");
-                states.erase(it_best);
-                return false;
+                SRV_WRN("%s", "prefix has no draft state, the draft starts cold and catches up during generation\n");
             }
         }
 
