@@ -1758,10 +1758,11 @@ private:
                 llama_model_desc(model_tgt, model_desc, sizeof(model_desc));
 
                 const std::string disk_config = string_format(
-                        "model=%s arch=%s quant=%s slots=%d n_ctx=%d kv_unified=%s cache_k=%s cache_v=%s%s%s",
+                        "model=%s arch=%s quant=%s slots=%d n_ctx=%d kv_unified=%s cache_k=%s cache_v=%s rs_seq=%u%s%s",
                         model_name.c_str(), model_desc, cache_quant.c_str(),
                         params_base.n_parallel, n_ctx, params_base.kv_unified ? "true" : "false",
                         ggml_type_name(params_base.cache_type_k), ggml_type_name(params_base.cache_type_v),
+                        params_base.speculative.need_n_rs_seq(),
                         params_base.speculative.draft.mparams.path.empty() ? "" : " draft=",
                         params_base.speculative.draft.mparams.path.empty() ? "" : params_base.speculative.draft.mparams.path.c_str());
 

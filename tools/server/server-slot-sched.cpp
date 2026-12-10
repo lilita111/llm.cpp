@@ -211,6 +211,11 @@ static bool config_compatible(const std::string & saved, const std::string & cur
         return false;
     }
 
+    const std::string rs_seq = config_field(saved, "rs_seq=");
+    if (!rs_seq.empty() && rs_seq != config_field(current, "rs_seq=")) {
+        return false;
+    }
+
     return config_field(saved, "slots=")      == config_field(current, "slots=") &&
            config_field(saved, "n_ctx=")      == config_field(current, "n_ctx=") &&
            config_field(saved, "kv_unified=") == config_field(current, "kv_unified=") &&
