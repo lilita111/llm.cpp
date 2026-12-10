@@ -185,6 +185,10 @@ static void cache_dontneed(const std::filesystem::path & path) {
 #endif
 }
 
+static std::string config_marker_id(const std::string & config) {
+    return hash_sha256_hex(config.data(), config.size()).substr(0, 16);
+}
+
 // extract "key=value" from the stored config line
 static std::string config_field(const std::string & config, const char * key) {
     const size_t pos = config.find(key);
@@ -415,6 +419,13 @@ void server_prompt_cache_disk::lcp_index(const std::string & model_id) const {
         }
     }
     SRV_DBG("lcp_disk: eligible=%zu incompatible=%zu foreign=%zu listed=%zu\n", n_eligible, n_incompatible, n_foreign, entries.size());
+    for (const auto & entry : entries) {
+        if (entry.incompatible) {
+            const fs::path rel = entry.quant.empty() ? entry.model_code / entry.name : entry.model_code / entry.quant / entry.name;
+            SRV_DBG("lcp_disk: invalid for this config: '%s' (saved: %s)\n", rel.string().c_str(),
+                    entry.saved_config.empty() ? "unknown - older format" : entry.saved_config.c_str());
+        }
+    }
     SRV_DBG("total: %zu prefixes, %s\n", n_prefixes, total.describe().c_str());
 }
 
@@ -459,6 +470,13 @@ void server_prompt_cache_disk::refresh() {
         if (!per_model || code.empty() || code == model_code) {
             // backwards compat: every snapshot is indexed, also the ones saved under another compat key
             entry.foreign = !string_starts_with(name, compat + "-");
+
+            std::error_code mec;
+            if (fs::exists(file.path().parent_path() / (name + ".skip-" + config_marker_id(config)), mec)) {
+                entry.incompatible = true;
+                entries.push_back(std::move(entry));
+                return;
+            }
             const auto it = known_files.find(fs::path(code) / quant_dir / name);
             if (it != known_files.end() && it->second->size == entry.size && it->second->t_used == entry.t_used) {
                 entry.n_tokens = it->second->n_tokens;
@@ -763,6 +781,11 @@ void server_prompt_cache_disk::quarantine(const std::string & key) {
         if (entry.model_code == code && entry.quant == q && entry.name == name) {
             entry.n_tokens = 0;
             entry.hashes.clear();
+
+            // remember on disk so future boots skip this blob for this config without reading it
+            std::error_code mec;
+            const fs::path blob = q.empty() ? dir / code / name : dir / code / q / name;
+            std::ofstream marker(blob.string() + ".skip-" + config_marker_id(config));
             return;
         }
     }
@@ -800,7 +823,8 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
 
     for (auto it = entries.begin(); it != entries.end(); ++it) {
         if (it->incompatible) {
-            SRV_INF("lcp_disk: '%s' stored under an incompatible config, skipped\n", it->name.c_str());
+            SRV_INF("lcp_disk: '%s' incompatible for this config (%s), skipped\n", it->name.c_str(),
+                    it->saved_config.empty() ? "marked skipped or older format" : it->saved_config.c_str());
             continue;
         }
 
