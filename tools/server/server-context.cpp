@@ -4991,10 +4991,9 @@ private:
                 slot.state = SLOT_STATE_GENERATING;
 
                 // the prompt is fully processed - keep the prefix even if the generation is interrupted
-                // RAM only: the release path persists it once, the durable write is not duplicated here
                 if (params_base.save_partial_prefixes && prompt_cache &&
                         slot.prompt.tokens.size() >= server_tokens::hash_block_size &&
-                        slot.prompt_save(*prompt_cache, /* persist = */ false)) {
+                        slot.prompt_save(*prompt_cache, /* persist = */ true)) {
                     prompt_cache->update();
                     srv_stages().banner("33", "MAIN LOOP : PROMPT COMPLETE - PREFIX SAVED");
                 }
