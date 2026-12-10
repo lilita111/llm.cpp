@@ -356,6 +356,9 @@ struct server_slot {
     // mutable: prompt_save is const, the lineage key still advances with every save
     mutable std::string disk_src;
 
+    // set before prompt cache update, used for the TTFT profile line
+    int64_t t_task_recv = 0;
+
     bool prompt_save(server_prompt_cache & prompt_cache, bool persist = false) const {
         if (prompt.tokens.size() == 0) {
             return false;
@@ -3219,6 +3222,7 @@ private:
                     }
 
                     // the task is not deferred past this point
+                    slot->t_task_recv = ggml_time_us();
                     if (plan.update_cache && prompt_cache) {
                         update_prompt_cache(*slot, task);
                     }
@@ -5059,6 +5063,9 @@ private:
                 slot.stats.update_prompt_last();
                 slot.t_print_last = t_now;
                 slot.n_gen_last = 0;
+                SLT_INF(slot, "TTFT: %.2f ms total (cache+prefill+sample), %.2f ms prefill-only | prompt=%d cached=%" PRIu64 " processed=%" PRIu64 "\n",
+                        (t_now - slot.t_task_recv) / 1000.0, slot.stats.t_prompt_ms(),
+                        slot.task->n_tokens(), slot.stats.n_prompt_cached, slot.stats.n_prompt_processed);
             }
 
             slot.stats.update_gen_last();
