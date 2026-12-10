@@ -92,13 +92,14 @@ struct server_prompt_cache_state {
     }
 };
 
-// model-{id hash}/{quant}/{compat}-{prompt hash}.cache, unsorted entries from older versions have no {quant} level
+// model-{id hash}/{quant}/{config}/{compat}-{prompt hash}.cache, unsorted entries from older versions have no {quant}/{config} levels
 // file: header | hash chain | tokens | state | draft state | checkpoints
 // the directory can be shared by many servers, every operation holds a lock on it
 
 struct server_prompt_cache_disk_entry {
     std::string model_code; // empty for a legacy file in the root
     std::string quant;      // empty for an unsorted file directly under the model folder
+    std::string config_dir; // per-config subfolder under quant, empty for an unsorted file
     std::string name;
 
     // the file was saved under another compat key, used only as a fallback
@@ -129,10 +130,17 @@ struct server_prompt_cache_disk_entry {
     std::vector<server_tokens::prefix_hash> hashes;
 
     std::string rel_path() const {
-        if (model_code.empty()) {
-            return name;
+        std::string p;
+        if (!model_code.empty()) {
+            p += model_code + "/";
         }
-        return quant.empty() ? model_code + "/" + name : model_code + "/" + quant + "/" + name;
+        if (!quant.empty()) {
+            p += quant + "/";
+        }
+        if (!config_dir.empty()) {
+            p += config_dir + "/";
+        }
+        return p + name;
     }
 };
 
@@ -206,6 +214,7 @@ private:
     std::string compat;
     std::string quant;
     std::string config;
+    std::string config_dir;
     std::vector<std::string> force_files; // loaded on demand, bypassing the index and the guards
     size_t limit_size;
     bool has_mtmd;

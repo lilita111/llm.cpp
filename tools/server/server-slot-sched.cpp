@@ -164,9 +164,19 @@ struct server_cache_disk_lock {
     }
 };
 
-// on-disk location of a cache entry, unsorted entries have no quant folder
+// on-disk location of a cache entry, unsorted entries have no quant or config folder
 static fs::path cache_entry_path(const fs::path & dir, const server_prompt_cache_disk_entry & entry) {
-    return entry.quant.empty() ? dir / entry.model_code / entry.name : dir / entry.model_code / entry.quant / entry.name;
+    fs::path p = dir;
+    if (!entry.model_code.empty()) {
+        p /= entry.model_code;
+    }
+    if (!entry.quant.empty()) {
+        p /= entry.quant;
+    }
+    if (!entry.config_dir.empty()) {
+        p /= entry.config_dir;
+    }
+    return p / entry.name;
 }
 
 #if defined(__linux__)
@@ -221,9 +231,66 @@ static bool config_compatible(const std::string & saved, const std::string & cur
     return true;
 }
 
+// hash only the fields checked by config_compatible() so optional parts like draft= do not split folders
+static std::string config_folder_name(const std::string & config) {
+    if (config.empty()) {
+        return "unknown";
+    }
+    std::string key;
+    for (const char * field : {"arch=", "slots=", "n_ctx=", "kv_unified=", "cache_k=", "cache_v=", "rs_seq="}) {
+        key += field;
+        key += config_field(config, field);
+        key += ' ';
+    }
+    return string_format("np%s-ctx%s-k%s-v%s-rs%s-%s",
+            config_field(config, "slots=").c_str(),
+            config_field(config, "n_ctx=").c_str(),
+            config_field(config, "cache_k=").c_str(),
+            config_field(config, "cache_v=").c_str(),
+            config_field(config, "rs_seq=").c_str(),
+            config_marker_id(key).substr(0, 8).c_str());
+}
+
+// folders of other configs are skipped without opening their blobs
+static bool config_folder_matches(const std::string & folder, const std::string & current, bool force_mtp_off) {
+    if (folder == config_folder_name(current)) {
+        return true;
+    }
+    if (force_mtp_off && config_field(current, "rs_seq=") == "0") {
+        const std::string prefix = string_format("np%s-ctx%s-k%s-v%s-rs",
+                config_field(current, "slots=").c_str(),
+                config_field(current, "n_ctx=").c_str(),
+                config_field(current, "cache_k=").c_str(),
+                config_field(current, "cache_v=").c_str());
+        if (string_starts_with(folder, prefix) && !string_starts_with(folder, prefix + "0-")) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // stable identity of an entry, used for lineage tracking
 static std::string cache_entry_key(const server_prompt_cache_disk_entry & entry) {
-    return entry.model_code + "/" + entry.quant + "/" + entry.name;
+    return entry.model_code + "/" + entry.quant + "/" + entry.config_dir + "/" + entry.name;
+}
+
+static bool split_entry_key(const std::string & key, std::string & code, std::string & quant, std::string & cfg, std::string & name) {
+    const auto p1 = key.find('/');
+    const auto p2 = key.find('/', p1 + 1);
+    const auto p3 = key.find('/', p2 + 1);
+    if (p1 == std::string::npos || p2 == std::string::npos) {
+        return false;
+    }
+    code  = key.substr(0, p1);
+    quant = key.substr(p1 + 1, p2 - p1 - 1);
+    if (p3 == std::string::npos) {
+        cfg  = {};
+        name = key.substr(p2 + 1);
+    } else {
+        cfg  = key.substr(p2 + 1, p3 - p2 - 1);
+        name = key.substr(p3 + 1);
+    }
+    return true;
 }
 
 // version 1 layout, kept for reading files saved by older builds
@@ -379,7 +446,7 @@ server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, cons
                                                    const std::string & model_id, bool per_model, bool force_read, const std::string & config,
                                                    const std::vector<std::string> & force_files, bool log_startup, bool force_mtp_off)
         : dir(dir), model_code("model-" + hash_sha256_hex(model_id.data(), model_id.size()).substr(0, 32)),
-          compat(compat), quant(quant), config(config), force_files(force_files),
+          compat(compat), quant(quant), config(config), config_dir(config_folder_name(config)), force_files(force_files),
           limit_size(limit_size), has_mtmd(has_mtmd), per_model(per_model), force_read(force_read), force_mtp_off(force_mtp_off),
           lock((this->dir / ".lock").string()) {
     server_cache_disk_lock guard(lock);
@@ -399,11 +466,8 @@ void server_prompt_cache_disk::lcp_index(const std::string & model_id) const {
     std::map<std::string, model_usage> models;
     for (const auto & entry : entries) {
         const size_t split = entry.name.find('-');
-        auto code = entry.model_code.empty() ? "legacy-" + entry.name.substr(0, split) : entry.model_code;
-        if (!entry.quant.empty()) {
-            code += "/" + entry.quant;
-        }
-        auto & model = models[code];
+        const auto code = entry.rel_path().substr(0, entry.rel_path().size() - entry.name.size() - 1);
+        auto & model = models[code.empty() ? "legacy-" + entry.name.substr(0, split) : code];
         model.storage.add(entry.size, cache_allocated_bytes(cache_entry_path(dir, entry)));
         // Compatibility variants have the same prefix hash in the file name.
         model.prefixes.insert(std::string_view(entry.name).substr(split + 1, entry.name.rfind('.') - split - 1));
@@ -413,8 +477,8 @@ void server_prompt_cache_disk::lcp_index(const std::string & model_id) const {
     server_cache_disk_storage total;
     size_t n_prefixes = 0;
     for (const auto & [code, model] : models) {
-        const auto name = code == model_code ? model_id + " (" + code + ")" : code;
-        SRV_DBG("%s: %zu prefixes, %s\n", name.c_str(), model.prefixes.size(), model.storage.describe().c_str());
+        const auto name = string_starts_with(code, model_code) ? model_id + " (" + code + ")" : code;
+        SRV_DBG("lcp_disk: config '%s': %zu prefixes, %s\n", name.c_str(), model.prefixes.size(), model.storage.describe().c_str());
         n_prefixes += model.prefixes.size();
         total.add(model.storage.logical, model.storage.allocated);
     }
@@ -437,6 +501,7 @@ void server_prompt_cache_disk::lcp_index(const std::string & model_id) const {
         if (entry.incompatible) {
             SRV_DBG("lcp_disk: invalid for this config: '%s' stored=%zu size=%.1f MiB reason=%s (saved: %s)\n",
                     entry.rel_path().c_str(), entry.n_tokens, entry.size / 1048576.0,
+                    entry.config_dir != config_dir && !entry.saved_config.empty() ? "other config folder" :
                     entry.has_skip_marker ? "skip marker" : "config mismatch",
                     entry.saved_config.empty() ? "unknown - older format" : entry.saved_config.c_str());
         }
@@ -451,10 +516,45 @@ void server_prompt_cache_disk::refresh() {
     std::unordered_map<fs::path, server_prompt_cache_disk_entry *> known_files;
     known_files.reserve(known.size());
     for (auto & entry : known) {
-        known_files.emplace(fs::path(entry.model_code) / entry.quant / entry.name, &entry);
+        known_files.emplace(fs::path(entry.model_code) / entry.quant / entry.config_dir / entry.name, &entry);
     }
 
-    auto scan_file = [&](const fs::directory_entry & file, const std::string & code, const std::string & quant_dir) {
+    auto move_to_config = [&](server_prompt_cache_disk_entry & entry, const fs::path & src) {
+        if (entry.saved_config.empty()) {
+            return;
+        }
+        // compatible blobs live in this server's folder; incompatible ones are labelled with their own config
+        const bool compat = config_compatible(entry.saved_config, config, force_mtp_off);
+        const std::string own_cfg = config_folder_name(entry.saved_config);
+        const std::string target_cfg = compat && own_cfg != config_dir && config_field(entry.saved_config, "rs_seq=") == config_field(config, "rs_seq=")
+            ? config_dir
+            : own_cfg;
+        if (entry.config_dir == target_cfg && !entry.quant.empty()) {
+            return;
+        }
+
+        std::error_code ec;
+        const std::string target_quant = entry.quant.empty() ? quant : entry.quant;
+        const fs::path dst_dir = dir / entry.model_code / target_quant / target_cfg;
+        fs::create_directories(dst_dir, ec);
+        const fs::path dst = dst_dir / entry.name;
+        if (!ec && fs::symlink_status(dst, ec).type() == fs::file_type::not_found) {
+            ec.clear();
+            fs::rename(src, dst, ec);
+        }
+        if (ec) {
+            SRV_WRN("failed to sort '%s' into '%s': %s\n", entry.name.c_str(), target_cfg.c_str(), ec.message().c_str());
+            return;
+        }
+
+        SRV_INF("lcp_disk: sorted '%s' into config folder '%s/%s'\n", entry.name.c_str(), target_quant.c_str(), target_cfg.c_str());
+        entry.quant      = target_quant;
+        entry.config_dir = target_cfg;
+        entry.incompatible = !compat;
+    };
+
+    auto scan_file = [&](const fs::directory_entry & file, const std::string & code, const std::string & quant_dir,
+                         const std::string & cfg_dir, bool other_config) {
         const std::string name = file.path().filename().string();
         const bool is_snapshot = std::regex_match(name, re_file_name);
         if ((!is_snapshot && !std::regex_match(name, re_file_name_tmp)) ||
@@ -472,6 +572,7 @@ void server_prompt_cache_disk::refresh() {
         server_prompt_cache_disk_entry entry;
         entry.model_code = code;
         entry.quant      = quant_dir;
+        entry.config_dir = cfg_dir;
         entry.name       = name;
         entry.size       = file.file_size(ec);
         if (ec) {
@@ -486,10 +587,17 @@ void server_prompt_cache_disk::refresh() {
         }
 
         if (!per_model || code.empty() || code == model_code) {
+            if (other_config) {
+                // another config's folder: account for its size without opening the blob
+                entry.incompatible = true;
+                entries.push_back(std::move(entry));
+                return;
+            }
+
             // backwards compat: every snapshot is indexed, also the ones saved under another compat key
             entry.foreign = !string_starts_with(name, compat + "-");
 
-            const auto it = known_files.find(fs::path(code) / quant_dir / name);
+            const auto it = known_files.find(fs::path(code) / quant_dir / cfg_dir / name);
             const bool unchanged = it != known_files.end() && it->second->size == entry.size && it->second->t_used == entry.t_used;
             if (unchanged) {
                 entry.n_tokens         = it->second->n_tokens;
@@ -539,6 +647,15 @@ void server_prompt_cache_disk::refresh() {
                     return;
                 }
             }
+
+            if (!entry.saved_config.empty()) {
+                move_to_config(entry, file.path());
+                if (!config_folder_matches(entry.config_dir, config, force_mtp_off)) {
+                    entry.incompatible = true;
+                    entry.n_tokens     = 0;
+                    entry.hashes.clear();
+                }
+            }
         }
 
         entries.push_back(std::move(entry));
@@ -562,15 +679,25 @@ void server_prompt_cache_disk::refresh() {
                         continue;
                     }
                     for (const auto & qf : fs::directory_iterator(child.path(), qec)) {
-                        scan_file(qf, code, q);
+                        if (is_cache_path(qf.path(), fs::file_type::directory)) {
+                            const std::string cfg = qf.path().filename().string();
+                            const bool other = !force_read && !config_folder_matches(cfg, config, force_mtp_off);
+                            std::error_code cec;
+                            for (const auto & cf : fs::directory_iterator(qf.path(), cec)) {
+                                scan_file(cf, code, q, cfg, other);
+                            }
+                        } else {
+                            // an unsorted file directly under the quant folder, sorted by its config trailer
+                            scan_file(qf, code, q, "", false);
+                        }
                     }
                 } else {
                     // an unsorted file directly under the model folder, the compat check decides
-                    scan_file(child, code, "");
+                    scan_file(child, code, "", "", false);
                 }
             }
         } else if (!is_cache_path(file.path(), fs::file_type::directory)) {
-            scan_file(file, "", "");
+            scan_file(file, "", "", "", false);
         }
     }
 
@@ -669,7 +796,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
         return false;
     }
 
-    const fs::path model_dir = dir / model_code / quant;
+    const fs::path model_dir = dir / model_code / quant / config_dir;
     std::error_code ec;
     fs::create_directories(model_dir, ec);
     if (ec || !is_cache_path(model_dir, fs::file_type::directory)) {
@@ -677,10 +804,26 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
         return false;
     }
 
+    // fast path: an unchanged state already indexed in this config folder needs no directory rescan
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if (it->model_code == model_code && it->quant == quant && it->config_dir == config_dir && it->name == name &&
+                fs::is_regular_file(model_dir / name, ec)) {
+            SRV_TRC(" - prompt is already on disk, '%s'\n", name.c_str());
+            touch(it);
+            if (!state.disk_from.empty() && state.disk_from != cache_entry_key(*it)) {
+                remove_by_key(state.disk_from);
+            }
+            if (written_key) {
+                *written_key = cache_entry_key(*it);
+            }
+            return true;
+        }
+    }
+
     refresh();
 
     for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (it->model_code == model_code && it->name == name) {
+        if (it->model_code == model_code && it->quant == quant && it->name == name) {
             SRV_TRC(" - prompt is already on disk, '%s'\n", name.c_str());
             touch(it);
             if (!state.disk_from.empty() && state.disk_from != cache_entry_key(*it)) {
@@ -759,6 +902,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
     server_prompt_cache_disk_entry entry;
     entry.model_code       = model_code;
     entry.quant            = quant;
+    entry.config_dir       = config_dir;
     entry.name             = name;
     entry.size             = size_file;
     entry.t_used           = fs::last_write_time(path, ec);
@@ -792,7 +936,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
     // drop block-aligned entries fully contained in the new state, they are superseded
     // (entries with a partial tail are kept: their uncovered tokens may diverge)
     for (auto it = entries.begin(); it != entries.end();) {
-        const bool superseded = it->name != name &&
+        const bool superseded = it->name != name && it->quant == quant && !it->incompatible &&
                 it->n_tokens > 0 && it->n_tokens % server_tokens::hash_block_size == 0 &&
                 it->n_tokens < tokens.size() && it->hashes.size() <= hashes.size() &&
                 std::equal(it->hashes.begin(), it->hashes.end(), hashes.begin());
@@ -815,53 +959,74 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
 }
 
 void server_prompt_cache_disk::quarantine(const std::string & key) {
-    const auto p1 = key.find('/');
-    const auto p2 = key.find('/', p1 + 1);
-    if (p1 == std::string::npos || p2 == std::string::npos) {
+    std::string code, q, cfg, name;
+    if (!split_entry_key(key, code, q, cfg, name)) {
         return;
     }
-    const std::string code = key.substr(0, p1);
-    const std::string q    = key.substr(p1 + 1, p2 - p1 - 1);
-    const std::string name = key.substr(p2 + 1);
 
     for (auto & entry : entries) {
-        if (entry.model_code == code && entry.quant == q && entry.name == name) {
-            entry.n_tokens        = 0;
-            entry.incompatible    = true;
-            entry.has_skip_marker = true;
+        if (entry.model_code == code && entry.quant == q && entry.config_dir == cfg && entry.name == name) {
+            entry.n_tokens     = 0;
+            entry.incompatible = true;
             entry.hashes.clear();
 
-            // remember on disk so future boots skip this blob for this config without reading it
-            const fs::path blob = q.empty() ? dir / code / name : dir / code / q / name;
-            std::ofstream marker(blob.string() + ".skip-" + config_marker_id(config));
-            if (!marker.good()) {
-                SRV_WRN("failed to write skip marker for '%s'\n", blob.string().c_str());
+            const fs::path old_blob = cache_entry_path(dir, entry);
+
+            // a known foreign config is sorted into its own folder so future scans skip the folder entirely
+            std::string target_cfg = !entry.saved_config.empty() ? config_folder_name(entry.saved_config) : std::string("unknown");
+            if (target_cfg == cfg) {
+                target_cfg = cfg;
             }
+
+            std::error_code ec;
+            const fs::path dst_dir = dir / code / q / target_cfg;
+            fs::create_directories(dst_dir, ec);
+            const fs::path blob = dst_dir / name;
+            if (!ec && target_cfg != cfg && fs::symlink_status(blob, ec).type() == fs::file_type::not_found) {
+                ec.clear();
+                fs::rename(old_blob, blob, ec);
+            }
+            if (ec) {
+                SRV_WRN("failed to move quarantined '%s': %s\n", name.c_str(), ec.message().c_str());
+                std::ofstream marker(old_blob.string() + ".skip-" + config_marker_id(config));
+                return;
+            }
+
+            entry.config_dir = target_cfg;
+            if (entry.saved_config.empty()) {
+                // unknown-config blob: remember per config so other configs can still try it
+                entry.has_skip_marker = true;
+                std::ofstream marker(blob.string() + ".skip-" + config_marker_id(config));
+                if (!marker.good()) {
+                    SRV_WRN("failed to write skip marker for '%s'\n", blob.string().c_str());
+                }
+            }
+            SRV_INF("lcp_disk: quarantined '%s' into '%s'\n", name.c_str(), target_cfg.c_str());
             return;
         }
     }
 }
 
 bool server_prompt_cache_disk::remove_by_key(const std::string & key) {
-    const auto p1 = key.find('/');
-    const auto p2 = key.find('/', p1 + 1);
-    if (p1 == std::string::npos || p2 == std::string::npos) {
+    std::string code, q, cfg, name;
+    if (!split_entry_key(key, code, q, cfg, name)) {
         return false;
     }
-    const std::string code = key.substr(0, p1);
-    const std::string q    = key.substr(p1 + 1, p2 - p1 - 1);
-    const std::string name = key.substr(p2 + 1);
 
     for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (it->model_code == code && it->quant == q && it->name == name) {
+        if (it->model_code == code && it->quant == q && it->config_dir == cfg && it->name == name) {
             return remove(it);
         }
     }
 
     // the entry is not tracked here (e.g. removed by another server), drop the file anyway
     std::error_code ec;
-    const fs::path path = q.empty() ? dir / code / name : dir / code / q / name;
-    fs::remove(path, ec);
+    server_prompt_cache_disk_entry entry;
+    entry.model_code = code;
+    entry.quant      = q;
+    entry.config_dir = cfg;
+    entry.name       = name;
+    fs::remove(cache_entry_path(dir, entry), ec);
 
     return !ec;
 }
@@ -1468,7 +1633,9 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
             continue;
         }
 
-        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
+        // a fully preserved slot can be extended by a longer fully preserved prompt
+        const bool keep_ok = f_keep_best < f_keep_cur || (f_keep_best >= 1.0f && f_keep_cur >= 1.0f);
+        if (keep_ok && f_sim_best < f_sim_cur) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
             lcp         = lcp_cur;
@@ -1528,6 +1695,11 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
     // an empty erase gives a mutable iterator to the same entry, its prompt is moved out below
     const auto it_best = states.erase(it_found, it_found);
+
+    if (it_disk != states.end() && it_best != it_disk) {
+        // a disk candidate that was not selected must not stay in the RAM cache
+        states.erase(it_disk);
+    }
 
     if (it_best != states.end()) {
         if (src_key) {
