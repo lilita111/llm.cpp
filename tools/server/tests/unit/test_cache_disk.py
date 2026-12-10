@@ -601,6 +601,28 @@ def test_cache_disk_spec_toggle_both_ways():
     assert timings["cache_n"] == len(PROMPT_A) - 1
 
 
+def test_cache_disk_lookup_diagnostics_and_draft_skip():
+    cache = os.environ.get("LLAMA_CACHE", os.path.expanduser("~/.cache/huggingface/hub"))
+    draft = glob.glob(os.path.join(cache, "models--ggml-org-dev--stories15M_MOE", "snapshots", "*", "*.gguf"))[0]
+
+    server.model_draft = draft
+    server.start()
+    process_prompt(PROMPT_A)
+    server.stop()
+    assert len(cache_files()) == 1
+
+    server.model_draft = None
+    server.start()
+    timings = process_prompt(PROMPT_A)
+    log = read_log()
+    assert TAG_DISK_LOAD in log
+    assert timings["cache_n"] == len(PROMPT_A) - 1
+    assert "lcp_disk: lookup summary:" in log
+    assert "cfg=[" in log
+    assert "-> new best" in log
+    assert "drft=0.00 MiB (skipped" in log
+
+
 def test_cache_disk_update_chain_within_run():
     # every save in a run replaces the previous file of the lineage, not just the first
     server.save_partial_prefixes = True

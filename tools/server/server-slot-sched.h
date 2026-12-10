@@ -110,6 +110,15 @@ struct server_prompt_cache_disk_entry {
     // config line of version 2 files, read from the file trailer at scan time
     std::string saved_config;
 
+    // section sizes from the header, read at scan time for diagnostics
+    uint32_t version = 0;
+    uint64_t n_checkpoints = 0;
+    uint64_t size_main = 0;
+    uint64_t size_drft = 0;
+    uint64_t size_checkpoints = 0;
+    uintmax_t size_allocated = 0;
+    bool has_skip_marker = false;
+
     size_t size = 0; // in bytes
     std::filesystem::file_time_type t_used;
 
@@ -118,6 +127,13 @@ struct server_prompt_cache_disk_entry {
 
     server_tokens::prefix_hash hash = {}; // of the whole prompt
     std::vector<server_tokens::prefix_hash> hashes;
+
+    std::string rel_path() const {
+        if (model_code.empty()) {
+            return name;
+        }
+        return quant.empty() ? model_code + "/" + name : model_code + "/" + quant + "/" + name;
+    }
 };
 
 struct server_prompt_cache_disk {
@@ -148,8 +164,9 @@ struct server_prompt_cache_disk {
     // n_prefix_min: the saved prompt must share more tokens than this
     // n_tokens_max: longer saved prompts are skipped
     // src_key (optional): key of the entry the state was read from, for lineage tracking
+    // load_draft: false skips the draft state and checkpoint draft blobs on disk
     bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state,
-              std::string * size_on_disk = nullptr, std::string * src_key = nullptr);
+              std::string * size_on_disk = nullptr, std::string * src_key = nullptr, bool load_draft = true);
 
     // hash-only check against the last index state: does any entry match more than n_prefix_min tokens
     bool has_better(const server_tokens & tokens, size_t n_prefix_min) const;
@@ -175,7 +192,7 @@ private:
     entry_list::iterator find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max);
 
     // a file that cannot be read is removed
-    bool read(entry_list::iterator it, server_prompt_cache_state & state);
+    bool read(entry_list::iterator it, server_prompt_cache_state & state, bool load_draft);
 
     bool remove(entry_list::iterator it);
 

@@ -6,6 +6,8 @@
 #include "log.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cinttypes>
 #include <fstream>
 #include <map>
 #include <optional>
@@ -200,26 +202,20 @@ static std::string config_field(const std::string & config, const char * key) {
     return config.substr(start, end == std::string::npos ? end : end - start);
 }
 
-// the load-bearing fields must match: pool count, context size, draft presence
+// the load-bearing fields must match: pool count, context size, kv types, recurrent rollback depth
+// draft presence is not checked: unused draft blobs are skipped on read, a missing draft starts cold
 static bool config_compatible(const std::string & saved, const std::string & current) {
     if (saved.empty()) {
         return true; // older files carry no config, the runtime quarantine covers them
     }
     // a field missing in an older config line is a wildcard, it cannot speak to the difference
-    const std::string arch = config_field(saved, "arch=");
-    if (!arch.empty() && arch != config_field(current, "arch=")) {
-        return false;
+    for (const char * field : {"arch=", "slots=", "n_ctx=", "kv_unified=", "cache_k=", "cache_v=", "rs_seq="}) {
+        const std::string val = config_field(saved, field);
+        if (!val.empty() && val != config_field(current, field)) {
+            return false;
+        }
     }
-
-    const std::string rs_seq = config_field(saved, "rs_seq=");
-    if (!rs_seq.empty() && rs_seq != config_field(current, "rs_seq=")) {
-        return false;
-    }
-
-    return config_field(saved, "slots=")      == config_field(current, "slots=") &&
-           config_field(saved, "n_ctx=")      == config_field(current, "n_ctx=") &&
-           config_field(saved, "kv_unified=") == config_field(current, "kv_unified=") &&
-           (config_field(saved, "draft=").empty() == config_field(current, "draft=").empty());
+    return true;
 }
 
 // stable identity of an entry, used for lineage tracking
@@ -306,10 +302,19 @@ static void write_bytes(std::ofstream & out, const void * data, size_t size) {
     out.write((const char *) data, size);
 }
 
+static void skip_bytes(std::ifstream & in, uint64_t size) {
+    if (size > 0) {
+        in.seekg((std::streamoff) size, std::ios::cur);
+        if (!in.good()) {
+            throw std::runtime_error("unexpected end of file");
+        }
+    }
+}
+
 // reads the header and the hash chain, the stream is left at the start of the tokens
 // reads everything after the header: tokens, states, checkpoints and the config trailer
 static void read_state_rest(std::ifstream & in, const server_cache_disk_header & header, bool has_mtmd,
-                            const server_prompt_cache_disk_entry & entry, server_prompt_cache_state & res);
+                            const server_prompt_cache_disk_entry & entry, server_prompt_cache_state & res, bool load_draft);
 
 static server_cache_disk_header read_header(std::ifstream & in, const std::string & compat, server_prompt_cache_disk_entry & entry) {
     server_cache_disk_header header;
@@ -330,7 +335,7 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
     // the layouts differ past size_checkpoints, read into the matching struct and convert
     if (header.version == 1) {
         server_cache_disk_header_v1 header_v1;
-        memcpy(&header_v1, &header, 8);
+        memcpy(&header_v1.magic, &header.magic, 8);
         read_bytes(in, reinterpret_cast<char *>(&header_v1) + 8, sizeof(header_v1) - 8);
 
         header.n_tokens           = header_v1.n_tokens;
@@ -426,12 +431,9 @@ void server_prompt_cache_disk::lcp_index(const std::string & model_id) const {
     SRV_DBG("lcp_disk: eligible=%zu incompatible=%zu foreign=%zu listed=%zu\n", n_eligible, n_incompatible, n_foreign, entries.size());
     for (const auto & entry : entries) {
         if (entry.incompatible) {
-            fs::path rel(entry.model_code);
-            if (!entry.quant.empty()) {
-                rel /= entry.quant;
-            }
-            rel /= entry.name;
-            SRV_DBG("lcp_disk: invalid for this config: '%s' (saved: %s)\n", rel.string().c_str(),
+            SRV_DBG("lcp_disk: invalid for this config: '%s' stored=%zu size=%.1f MiB reason=%s (saved: %s)\n",
+                    entry.rel_path().c_str(), entry.n_tokens, entry.size / 1048576.0,
+                    entry.has_skip_marker ? "skip marker" : "config mismatch",
                     entry.saved_config.empty() ? "unknown - older format" : entry.saved_config.c_str());
         }
     }
@@ -475,28 +477,50 @@ void server_prompt_cache_disk::refresh() {
         if (ec) {
             return;
         }
+        if (const auto alloc = cache_allocated_bytes(file.path())) {
+            entry.size_allocated = *alloc;
+        }
 
         if (!per_model || code.empty() || code == model_code) {
             // backwards compat: every snapshot is indexed, also the ones saved under another compat key
             entry.foreign = !string_starts_with(name, compat + "-");
 
+            const auto it = known_files.find(fs::path(code) / quant_dir / name);
+            const bool unchanged = it != known_files.end() && it->second->size == entry.size && it->second->t_used == entry.t_used;
+            if (unchanged) {
+                entry.n_tokens         = it->second->n_tokens;
+                entry.hash             = it->second->hash;
+                entry.saved_config     = it->second->saved_config;
+                entry.incompatible     = it->second->incompatible;
+                entry.has_skip_marker  = it->second->has_skip_marker;
+                entry.version          = it->second->version;
+                entry.n_checkpoints    = it->second->n_checkpoints;
+                entry.size_main        = it->second->size_main;
+                entry.size_drft        = it->second->size_drft;
+                entry.size_checkpoints = it->second->size_checkpoints;
+            }
+
             std::error_code mec;
             if (fs::exists(file.path().parent_path() / (name + ".skip-" + config_marker_id(config)), mec)) {
-                entry.incompatible = true;
+                entry.incompatible    = true;
+                entry.has_skip_marker = true;
                 entries.push_back(std::move(entry));
                 return;
             }
-            const auto it = known_files.find(fs::path(code) / quant_dir / name);
-            if (it != known_files.end() && it->second->size == entry.size && it->second->t_used == entry.t_used) {
-                entry.n_tokens = it->second->n_tokens;
-                entry.hash     = it->second->hash;
-                entry.hashes   = std::move(it->second->hashes);
+            if (unchanged) {
+                entry.hashes = std::move(it->second->hashes);
             } else {
                 try {
                     // a foreign file is validated against the compat key in its own name
                     const std::string file_compat = entry.foreign ? name.substr(0, name.find('-')) : compat;
                     std::ifstream in(file.path(), std::ios::binary);
                     const auto header = read_header(in, file_compat, entry);
+
+                    entry.version         = header.version;
+                    entry.n_checkpoints   = header.n_checkpoints;
+                    entry.size_main       = header.size_main;
+                    entry.size_drft       = header.size_drft;
+                    entry.size_checkpoints = header.size_checkpoints;
 
                     // the config trailer of version 2 files tells us upfront if the state can apply here
                     if (header.version >= 2 && header.size_config > 0 && header.size_config + 4096 < entry.size) {
@@ -729,14 +753,22 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
     cache_dontneed(path);
 
     server_prompt_cache_disk_entry entry;
-    entry.model_code = model_code;
-    entry.quant      = quant;
-    entry.name       = name;
-    entry.size       = size_file;
-    entry.t_used     = fs::last_write_time(path, ec);
-    entry.n_tokens   = tokens.size();
-    entry.hash       = header.hash;
-    entry.hashes     = hashes;
+    entry.model_code       = model_code;
+    entry.quant            = quant;
+    entry.name             = name;
+    entry.size             = size_file;
+    entry.t_used           = fs::last_write_time(path, ec);
+    entry.n_tokens         = tokens.size();
+    entry.hash             = header.hash;
+    entry.hashes           = hashes;
+    entry.version          = header.version;
+    entry.n_checkpoints    = header.n_checkpoints;
+    entry.size_main        = header.size_main;
+    entry.size_drft        = header.size_drft;
+    entry.size_checkpoints = header.size_checkpoints;
+    if (const auto alloc = cache_allocated_bytes(path)) {
+        entry.size_allocated = *alloc;
+    }
     entries.push_back(std::move(entry));
 
     stats.n_saves++;
@@ -769,9 +801,11 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
         }
     }
 
-    SRV_INF("lcp_disk: saved %zu tokens, %.1f MiB in %.2f s (%.1f MiB/s), '%s'\n",
+    SRV_INF("lcp_disk: saved %zu tokens, %.1f MiB in %.2f s (%.1f MiB/s), '%s' (main=%.1f MiB, drft=%.1f MiB, ckpts=%" PRIu64 "/%.1f MiB, cfg=%zu B)\n",
             tokens.size(), size_file / 1048576.0, (ggml_time_us() - t_start) / 1000000.0,
-            size_file / 1048576.0 / ((ggml_time_us() - t_start) / 1000000.0), name.c_str());
+            size_file / 1048576.0 / ((ggml_time_us() - t_start) / 1000000.0), name.c_str(),
+            header.size_main / 1048576.0, header.size_drft / 1048576.0, header.n_checkpoints,
+            header.size_checkpoints / 1048576.0, config.size());
 
     return true;
 }
@@ -788,13 +822,17 @@ void server_prompt_cache_disk::quarantine(const std::string & key) {
 
     for (auto & entry : entries) {
         if (entry.model_code == code && entry.quant == q && entry.name == name) {
-            entry.n_tokens = 0;
+            entry.n_tokens        = 0;
+            entry.incompatible    = true;
+            entry.has_skip_marker = true;
             entry.hashes.clear();
 
             // remember on disk so future boots skip this blob for this config without reading it
-            std::error_code mec;
             const fs::path blob = q.empty() ? dir / code / name : dir / code / q / name;
             std::ofstream marker(blob.string() + ".skip-" + config_marker_id(config));
+            if (!marker.good()) {
+                SRV_WRN("failed to write skip marker for '%s'\n", blob.string().c_str());
+            }
             return;
         }
     }
@@ -828,47 +866,90 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
     auto   it_best       = entries.end();
     size_t n_prefix_best = n_prefix_min;
 
-    SRV_INF("lcp_disk: lookup incoming=%zu entries=%zu min=%zu max=%zu\n", tokens.size(), entries.size(), n_prefix_min, n_tokens_max);
+    SRV_INF("lcp_disk: lookup incoming=%zu entries=%zu min=%zu max=%zu config=[%s]\n", tokens.size(), entries.size(), n_prefix_min, n_tokens_max, config.c_str());
+
+    size_t n_incompat_skip = 0, n_incompat_cfg = 0, n_over_ctx = 0, n_guard = 0, n_shorter = 0;
+    uintmax_t bytes_incompat = 0, bytes_eligible = 0;
 
     for (auto it = entries.begin(); it != entries.end(); ++it) {
+        const std::string tag = it->foreign ? " (foreign key)" : "";
+        const char * key_str  = it->foreign ? "foreign" : "match";
+
         if (it->incompatible) {
-            SRV_INF("lcp_disk: '%s' incompatible for this config (%s), skipped\n", it->name.c_str(),
-                    it->saved_config.empty() ? "marked skipped or older format" : it->saved_config.c_str());
+            if (it->has_skip_marker) {
+                n_incompat_skip++;
+            } else {
+                n_incompat_cfg++;
+            }
+            bytes_incompat += it->size;
+            SRV_INF("lcp_disk: '%s' stored=%zu matched>=0 (0.0%% of stored, 0.0%% in) ver=%u key=%s size=%.2f MiB main=%.2f drft=%.2f ckpts=%" PRIu64 "/%.2f cfg=[%s] -> rejected: incompatible (%s)%s\n",
+                    it->name.c_str(), it->n_tokens, it->version, key_str, it->size / 1048576.0,
+                    it->size_main / 1048576.0, it->size_drft / 1048576.0, it->n_checkpoints, it->size_checkpoints / 1048576.0,
+                    it->saved_config.empty() ? "unknown" : it->saved_config.c_str(),
+                    it->has_skip_marker ? "skip marker for this config" : "config mismatch", tag.c_str());
             continue;
         }
 
+        bytes_eligible += it->size;
+
         if (it->n_tokens > n_tokens_max) {
-            SRV_INF("lcp_disk: '%s' stored=%zu - longer than the slot context (%zu), rejected\n", it->name.c_str(), it->n_tokens, n_tokens_max);
+            n_over_ctx++;
+            SRV_INF("lcp_disk: '%s' stored=%zu matched>=0 ver=%u key=%s size=%.2f MiB cfg=[%s] -> rejected: longer than slot context (%zu)%s\n",
+                    it->name.c_str(), it->n_tokens, it->version, key_str, it->size / 1048576.0,
+                    it->saved_config.c_str(), n_tokens_max, tag.c_str());
             continue;
         }
 
         // only the hashes are known here, so this is a lower bound
         const size_t n_prefix_cur = tokens.get_common_prefix_lower(it->hashes);
-
-        const char * tag = it->foreign ? " (foreign key)" : "";
+        const double pct_stored   = it->n_tokens > 0 ? 100.0 * n_prefix_cur / it->n_tokens : 0.0;
+        const double pct_in       = tokens.size() > 0 ? 100.0 * n_prefix_cur / tokens.size() : 0.0;
 
         // don't trash large prompts
         if (n_prefix_cur < 0.25f * it->n_tokens) {
-            SRV_INF("lcp_disk: '%s' stored=%zu matched>=%zu (%.1f%% of stored, below the 25%% guard), rejected%s\n",
-                    it->name.c_str(), it->n_tokens, n_prefix_cur, 100.0 * n_prefix_cur / it->n_tokens, tag);
+            n_guard++;
+            SRV_INF("lcp_disk: '%s' stored=%zu matched>=%zu (%.1f%% of stored, %.1f%% in, below the 25%% guard) ver=%u key=%s size=%.2f MiB main=%.2f drft=%.2f ckpts=%" PRIu64 "/%.2f cfg=[%s] -> rejected%s\n",
+                    it->name.c_str(), it->n_tokens, n_prefix_cur, pct_stored, pct_in, it->version, key_str, it->size / 1048576.0,
+                    it->size_main / 1048576.0, it->size_drft / 1048576.0, it->n_checkpoints, it->size_checkpoints / 1048576.0,
+                    it->saved_config.empty() ? "unknown" : it->saved_config.c_str(), tag.c_str());
             continue;
         }
 
         if (n_prefix_cur > n_prefix_best) {
-            SRV_INF("lcp_disk: '%s' stored=%zu matched>=%zu - new best%s\n", it->name.c_str(), it->n_tokens, n_prefix_cur, tag);
+            SRV_INF("lcp_disk: '%s' stored=%zu matched>=%zu (%.1f%% of stored, %.1f%% in) ver=%u key=%s size=%.2f MiB (alloc=%.2f MiB) main=%.2f drft=%.2f ckpts=%" PRIu64 "/%.2f cfg=[%s] -> new best%s\n",
+                    it->name.c_str(), it->n_tokens, n_prefix_cur, pct_stored, pct_in, it->version, key_str,
+                    it->size / 1048576.0, it->size_allocated / 1048576.0,
+                    it->size_main / 1048576.0, it->size_drft / 1048576.0, it->n_checkpoints, it->size_checkpoints / 1048576.0,
+                    it->saved_config.empty() ? "unknown" : it->saved_config.c_str(), tag.c_str());
             n_prefix_best = n_prefix_cur;
             it_best       = it;
         } else {
-            SRV_INF("lcp_disk: '%s' stored=%zu matched>=%zu - not longer than the current best (>=%zu), skipped%s\n",
-                    it->name.c_str(), it->n_tokens, n_prefix_cur, n_prefix_best, tag);
+            n_shorter++;
+            SRV_INF("lcp_disk: '%s' stored=%zu matched>=%zu (%.1f%% of stored, %.1f%% in) ver=%u key=%s size=%.2f MiB main=%.2f drft=%.2f ckpts=%" PRIu64 "/%.2f cfg=[%s] -> not longer than the current best (>=%zu), skipped%s\n",
+                    it->name.c_str(), it->n_tokens, n_prefix_cur, pct_stored, pct_in, it->version, key_str, it->size / 1048576.0,
+                    it->size_main / 1048576.0, it->size_drft / 1048576.0, it->n_checkpoints, it->size_checkpoints / 1048576.0,
+                    it->saved_config.empty() ? "unknown" : it->saved_config.c_str(), n_prefix_best, tag.c_str());
         }
     }
 
     if (it_best != entries.end()) {
-        SRV_INF("lcp_disk: selected '%s' stored=%zu matched>=%zu\n", it_best->name.c_str(), it_best->n_tokens, n_prefix_best);
+        server_cache_disk_storage storage;
+        storage.add(it_best->size, it_best->size_allocated > 0 ? std::optional<uintmax_t>(it_best->size_allocated) : std::nullopt);
+        const auto used_sec = std::chrono::duration_cast<std::chrono::seconds>(it_best->t_used.time_since_epoch()).count();
+        SRV_INF("lcp_disk: selected '%s' stored=%zu matched>=%zu | ver=%u key=%s size=[%s] main=%.2f MiB drft=%.2f MiB ckpts=%" PRIu64 "/%.2f MiB cfg=[%s] used_unix=%lld\n",
+                it_best->rel_path().c_str(), it_best->n_tokens, n_prefix_best, it_best->version,
+                it_best->foreign ? "foreign" : "match", storage.describe().c_str(),
+                it_best->size_main / 1048576.0, it_best->size_drft / 1048576.0,
+                it_best->n_checkpoints, it_best->size_checkpoints / 1048576.0,
+                it_best->saved_config.empty() ? "unknown" : it_best->saved_config.c_str(), (long long) used_sec);
     } else {
         SRV_INF("%s", "lcp_disk: no eligible prefix, cold start\n");
     }
+
+    SRV_INF("lcp_disk: lookup summary: listed=%zu selected=%d rejected{incompatible=%zu (skip=%zu cfg=%zu), over_ctx=%zu, guard=%zu, shorter=%zu} MiB{eligible=%.1f, incompatible=%.1f}\n",
+            entries.size(), it_best != entries.end() ? 1 : 0,
+            n_incompat_skip + n_incompat_cfg, n_incompat_skip, n_incompat_cfg, n_over_ctx, n_guard, n_shorter,
+            bytes_eligible / 1048576.0, bytes_incompat / 1048576.0);
 
     return it_best;
 }
@@ -901,7 +982,7 @@ bool server_prompt_cache_disk::has_exact(const server_tokens & tokens, std::stri
 }
 
 bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state,
-                                    std::string * size_on_disk, std::string * src_key) {
+                                    std::string * size_on_disk, std::string * src_key, bool load_draft) {
     if (src_key) {
         src_key->clear();
     }
@@ -938,7 +1019,7 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
             SRV_INF("force load: '%s' matches %zu tokens, loading\n", file.c_str(), n_prefix);
             srv_stages().banner("32", "MAIN LOOP : CACHE RESTORED FROM DISK");
 
-            read_state_rest(in, header, has_mtmd, cur, state);
+            read_state_rest(in, header, has_mtmd, cur, state, load_draft);
 
             if (src_key) {
                 *src_key = "force:" + file;
@@ -968,7 +1049,7 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
     SRV_TRC(" - found better prompt on disk with length %zu\n", it->n_tokens);
     srv_stages().banner("32", "MAIN LOOP : CACHE RESTORED FROM DISK");
 
-    if (!read(it, state)) {
+    if (!read(it, state, load_draft)) {
         return false;
     }
     if (src_key) {
@@ -984,7 +1065,9 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
 
 // reads everything after the header: tokens, states, checkpoints and the config trailer
 static void read_state_rest(std::ifstream & in, const server_cache_disk_header & header, bool has_mtmd,
-                            const server_prompt_cache_disk_entry & entry, server_prompt_cache_state & res) {
+                            const server_prompt_cache_disk_entry & entry, server_prompt_cache_state & res, bool load_draft) {
+    const int64_t t_start = ggml_time_us();
+
     llama_tokens tokens_data(header.size_tokens / sizeof(llama_token));
     read_bytes(in, tokens_data.data(), header.size_tokens);
 
@@ -993,13 +1076,22 @@ static void read_state_rest(std::ifstream & in, const server_cache_disk_header &
     if (res.prompt.tokens.size() != entry.n_tokens || res.prompt.tokens.get_hash(entry.n_tokens) != entry.hash) {
         throw std::runtime_error("the tokens do not match the hash");
     }
+    const int64_t t_tokens = ggml_time_us();
 
     res.data.main.resize(header.size_main);
-    res.data.drft.resize(header.size_drft);
     read_bytes(in, res.data.main.data(), header.size_main);
-    read_bytes(in, res.data.drft.data(), header.size_drft);
+    const int64_t t_main = ggml_time_us();
+
+    if (load_draft) {
+        res.data.drft.resize(header.size_drft);
+        read_bytes(in, res.data.drft.data(), header.size_drft);
+    } else {
+        skip_bytes(in, header.size_drft);
+    }
+    const int64_t t_drft = ggml_time_us();
 
     uint64_t size_checkpoints = 0;
+    uint64_t size_dft_skipped = load_draft ? 0 : header.size_drft;
     for (uint64_t i = 0; i < header.n_checkpoints; i++) {
         server_cache_disk_checkpoint ckpt_header;
         read_bytes(in, &ckpt_header, sizeof(ckpt_header));
@@ -1014,23 +1106,37 @@ static void read_state_rest(std::ifstream & in, const server_cache_disk_header &
         ckpt->pos_min  = ckpt_header.pos_min;
         ckpt->pos_max  = ckpt_header.pos_max;
         ckpt->data_tgt.resize(ckpt_header.size_tgt);
-        ckpt->data_dft.resize(ckpt_header.size_dft);
-        ckpt->data_spec.resize(ckpt_header.size_spec);
         read_bytes(in, ckpt->data_tgt.data(), ckpt_header.size_tgt);
-        read_bytes(in, ckpt->data_dft.data(), ckpt_header.size_dft);
+        if (load_draft) {
+            ckpt->data_dft.resize(ckpt_header.size_dft);
+            read_bytes(in, ckpt->data_dft.data(), ckpt_header.size_dft);
+        } else {
+            skip_bytes(in, ckpt_header.size_dft);
+            size_dft_skipped += ckpt_header.size_dft;
+        }
+        ckpt->data_spec.resize(ckpt_header.size_spec);
         read_bytes(in, ckpt->data_spec.data(), ckpt_header.size_spec);
 
         res.prompt.checkpoints.push_back(std::move(ckpt));
     }
+    const int64_t t_ckpt = ggml_time_us();
 
     // the human-readable config that produced the state, files from older versions have none
     if (header.version >= 2 && header.size_config > 0) {
         res.saved_config.resize(header.size_config);
         read_bytes(in, res.saved_config.data(), header.size_config);
     }
+
+    SRV_INF("lcp_disk: read sections of '%s': tokens=%.2f MiB (%.2f s), main=%.2f MiB (%.2f s), drft=%.2f MiB (%s, %.2f s), ckpts=%.2f MiB/%" PRIu64 " (%.2f s), skipped_draft=%.2f MiB, total=%.2f s\n",
+            entry.name.c_str(),
+            header.size_tokens / 1048576.0, (t_tokens - t_start) / 1000000.0,
+            header.size_main / 1048576.0, (t_main - t_tokens) / 1000000.0,
+            load_draft ? header.size_drft / 1048576.0 : 0.0, load_draft ? "read" : "skipped", (t_drft - t_main) / 1000000.0,
+            (header.size_checkpoints) / 1048576.0, header.n_checkpoints, (t_ckpt - t_drft) / 1000000.0,
+            size_dft_skipped / 1048576.0, (ggml_time_us() - t_start) / 1000000.0);
 }
 
-bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache_state & state) {
+bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache_state & state, bool load_draft) {
     const int64_t t_start = ggml_time_us();
 
     try {
@@ -1041,7 +1147,7 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
         const std::string file_compat = it->foreign ? it->name.substr(0, it->name.find('-')) : compat;
         const auto header = read_header(in, file_compat, cur);
 
-        read_state_rest(in, header, has_mtmd, *it, state);
+        read_state_rest(in, header, has_mtmd, *it, state, load_draft);
 
         in.close();
         cache_dontneed(cache_entry_path(dir, *it));
@@ -1287,11 +1393,13 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     }
 
     states.push_back({
-        /*.prompt =*/ prompt.clone(),
-        /*.data   =*/ {
+        /*.prompt       =*/ prompt.clone(),
+        /*.data         =*/ {
             /*.main =*/ std::move(state_data_tgt),
             /*.drft =*/ std::move(state_data_dft),
         },
+        /*.disk_from    =*/ {},
+        /*.saved_config =*/ {},
     });
 
     return &states.back();
@@ -1384,10 +1492,12 @@ bool server_prompt_cache::has_better(const server_prompt & prompt, const server_
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, bool force_read, bool * draft_dropped, std::string * src_key) {
+    GGML_UNUSED(force_read);
     if (draft_dropped) {
         *draft_dropped = false;
     }
 
+    const int64_t t_start = ggml_time_us();
     int lcp_best = 0;
 
     if (src_key) {
@@ -1400,7 +1510,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     if (disk && are_lora_equal(lora_new, disk_lora)) {
         server_prompt_cache_state state;
         std::string key;
-        if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, &disk_size, &key)) {
+        if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, &disk_size, &key, ctx_dft != nullptr)) {
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
             state.prompt.lora = disk_lora;
             state.disk_from = std::move(key);
@@ -1410,7 +1520,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     }
 
 
-    const int64_t t_read_done = ggml_time_us();
+    const int64_t t_disk_done = ggml_time_us();
 
     // an empty erase gives a mutable iterator to the same entry, its prompt is moved out below
     const auto it_best = states.erase(it_found, it_found);
@@ -1431,9 +1541,6 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 SRV_WRN("%s", "prefix has no draft state, the draft starts cold and catches up during generation\n");
             }
         }
-
-        const int64_t t_start = ggml_time_us();
-        int64_t t_read = t_read_done;
 
         {
             const auto & data = it_best->data.main;
@@ -1475,10 +1582,12 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
 
         SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
-        SRV_INF("lcp_disk: restored %zu tokens, read %.2f s, applied %.2f s\n",
-                it_best->prompt.tokens.size(), (t_read - t_start) / 1000000.0, (ggml_time_us() - t_read) / 1000000.0);
-        if (it_best == it_disk && !disk_size.empty()) {
-            SRV_INF("selected disk prefix: %s\n", disk_size.c_str());
+        if (it_best == it_disk) {
+            SRV_INF("lcp_disk: restored %zu tokens, read %.2f s, applied %.2f s\n",
+                    it_best->prompt.tokens.size(), (t_disk_done - t_start) / 1000000.0, (ggml_time_us() - t_disk_done) / 1000000.0);
+            if (!disk_size.empty()) {
+                SRV_INF("selected disk prefix: %s\n", disk_size.c_str());
+            }
         }
 
         // the whole cached prompt is a prefix of the new one
