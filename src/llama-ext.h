@@ -30,6 +30,20 @@ LLAMA_API std::string llama_arch_kv_name(llm_arch arch, llm_kv key);
 
 LLAMA_API bool llama_arch_supports_sm_tensor(llm_arch arch);
 
+// direct attention: prune or shift attention/indexer cells while keeping recurrent state (hybrid_idx memory only)
+LLAMA_API bool llama_memory_seq_rm_attn (llama_memory_t mem, llama_seq_id seq_id, llama_pos p0, llama_pos p1);
+LLAMA_API bool llama_memory_seq_add_attn(llama_memory_t mem, llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta);
+
+// direct attention restore: keep attention/indexer cells in [p0, p1) at pos + shift, skip the rest, load recurrent state in full
+struct llama_da_span {
+    llama_pos p0;
+    llama_pos p1;
+    llama_pos shift;
+};
+
+LLAMA_API size_t llama_state_seq_set_data_da(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id, const llama_da_span * spans, size_t n_spans);
+LLAMA_API size_t llama_state_seq_read_da_file(llama_context * ctx, const char * filepath, size_t offset, llama_seq_id seq_id, const llama_da_span * spans, size_t n_spans);
+
 LLAMA_API bool llama_arch_supports_mixed_batch(llm_arch arch);
 
 // FIXME temporary function for better error messages

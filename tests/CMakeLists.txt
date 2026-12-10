@@ -230,6 +230,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 endif()
 
 llama_build_and_test(test-force-mtp-off.cpp  LABEL behavior)
+llama_build_and_test(test-direct-attention.cpp  LABEL behavior)
 llama_build(test-llama-archs.cpp)
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)

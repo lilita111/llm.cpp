@@ -617,7 +617,6 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
     }
 
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
-    GGML_ASSERT(hparams.n_pos_per_embd() == 1 && "seq_add() is only supported for n_pos_per_embd() == 1");
 
     auto & cells = v_cells[seq_to_stream[seq_id]];
     auto & head  = v_heads[seq_to_stream[seq_id]];
@@ -641,12 +640,31 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
         return;
     }
 
+    // M-RoPE scalar K-shift is exact for text cells ([p, p, p, 0]), but not for 2D image cells
+    if (hparams.n_pos_per_embd() > 1) {
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (cells.pos_in(i, p0, p1) && cells.seq_has(i, seq_id)) {
+                const auto ext = cells.ext_get(i);
+                if (ext.x != cells.pos_get(i) || ext.y != cells.pos_get(i)) {
+                    LLAMA_LOG_ERROR("%s: cannot shift non-text M-RoPE cell at pos %d\n", __func__, cells.pos_get(i));
+                    return;
+                }
+            }
+        }
+    }
+
     for (uint32_t i = 0; i < cells.size(); ++i) {
         if (!cells.pos_in(i, p0, p1)) {
             continue;
         }
 
         if (cells.seq_has(i, seq_id)) {
+            if (hparams.n_pos_per_embd() > 1) {
+                auto ext = cells.ext_get(i);
+                ext.x += shift;
+                ext.y += shift;
+                cells.ext_set(i, ext);
+            }
             if (cells.pos_add(i, shift)) {
                 if (new_head == cells.size()) {
                     new_head = i;
@@ -1246,9 +1264,7 @@ bool llama_kv_cache::get_can_shift() const {
     if (model.arch == LLM_ARCH_STEP35) {
         return false;
     }
-    if (hparams.n_pos_per_embd() > 1) {
-        return false;
-    }
+    // M-RoPE caches support scalar K-shift on text cells; seq_add() rejects 2D image cells
     return true;
 }
 
@@ -2988,6 +3004,342 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
                 for (const auto & r : runs) {
                     const size_t dst_offset = ((size_t) r.from + j * cells.size()) * v_size_el;
                     io.read_tensor(v, dst_offset, (size_t) (r.to - r.from) * v_size_el);
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
+void llama_kv_cache::state_read_da(
+        llama_io_read_i & io,
+           llama_seq_id   seq_id,
+  llama_state_seq_flags   flags,
+  const std::vector<llama_da_span> & spans,
+        slot_info_vec_t * sinfos_out,
+  const slot_info_vec_t * sinfos_in) {
+    if (other) {
+        return;
+    }
+
+    if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE) {
+        return;
+    }
+
+    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+
+    if (sinfos_out) {
+        sinfos_out->assign(n_stream, slot_info{});
+    }
+
+    if (sinfos_in && sinfos_in->size() != n_stream) {
+        throw std::runtime_error("failed to restore kv cache: mirrored slot layout has the wrong stream count");
+    }
+
+    uint32_t n_stream_cur;
+    io.read(&n_stream_cur, sizeof(n_stream_cur));
+    if (n_stream_cur != n_stream) {
+        throw std::runtime_error("n_stream mismatch");
+    }
+
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        uint32_t cell_count;
+        io.read(&cell_count, sizeof(cell_count));
+
+        if (cell_count == 0) {
+            if (sinfos_in && !(*sinfos_in)[s].empty()) {
+                throw std::runtime_error("failed to restore kv cache: mirrored cache holds cells this one does not");
+            }
+            continue;
+        }
+
+        const uint32_t strm = seq_to_stream[seq_id];
+
+        slot_info sinfo;
+        std::vector<uint32_t> kept_src;
+
+        bool res = state_read_meta_da(io, strm, cell_count, spans, sinfo, kept_src, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
+
+        try {
+            res = res && state_read_data_da(io, strm, cell_count, sinfo, kept_src);
+        } catch (...) {
+            res = false;
+        }
+
+        if (!res) {
+            state_clear(seq_id, strm, sinfo);
+            throw std::runtime_error("failed to restore kv cache (direct attention)");
+        }
+
+        if (sinfos_out) {
+            (*sinfos_out)[s] = sinfo;
+        }
+    }
+}
+
+bool llama_kv_cache::state_read_meta_da(
+        llama_io_read_i & io,
+             uint32_t   strm,
+             uint32_t   cell_count,
+  const std::vector<llama_da_span> & spans,
+             slot_info & sinfo,
+      std::vector<uint32_t> & kept_src,
+           llama_seq_id   dest_seq_id,
+    const slot_info *   sinfo_in) {
+    auto & cells = v_cells[strm];
+    auto & head  = v_heads[strm];
+
+    if (cell_count > cells.size()) {
+        LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);
+        return false;
+    }
+
+    struct da_rec {
+        llama_pos pos = 0;
+        llama_pos shift = 0;
+        llama_kv_cell_ext ext;
+        bool keep = false;
+    };
+    std::vector<da_rec> recs(cell_count);
+
+    for (uint32_t i = 0; i < cell_count; ++i) {
+        uint32_t n_seq_id;
+        io.read(&recs[i].pos, sizeof(llama_pos));
+        io.read(&n_seq_id, sizeof(n_seq_id));
+        if (n_seq_id != 1) {
+            LLAMA_LOG_ERROR("%s: invalid seq_id-agnostic kv cell\n", __func__);
+            return false;
+        }
+        if (has_cell_ext()) {
+            io.read(&recs[i].ext, sizeof(llama_kv_cell_ext));
+        }
+        llama_seq_id sid;
+        io.read(&sid, sizeof(sid));
+
+        if (spans.empty()) {
+            recs[i].keep = true;
+        } else {
+            for (const auto & sp : spans) {
+                if (recs[i].pos >= sp.p0 && recs[i].pos < sp.p1) {
+                    recs[i].keep  = true;
+                    recs[i].shift = sp.shift;
+                    break;
+                }
+            }
+        }
+        if (recs[i].keep) {
+            kept_src.push_back(i);
+        }
+    }
+
+    const uint32_t n_kept = (uint32_t) kept_src.size();
+
+    seq_rm(dest_seq_id, -1, -1);
+
+    sinfo.s0 = strm;
+    sinfo.s1 = strm;
+    sinfo.resize(1);
+    sinfo.strm[0] = strm;
+
+    if (n_kept == 0) {
+        if (sinfo_in && !sinfo_in->empty()) {
+            LLAMA_LOG_ERROR("%s: mirrored cache holds cells this one skipped\n", __func__);
+            return false;
+        }
+        return true;
+    }
+
+    if (sinfo_in) {
+        if (sinfo_in->empty() || sinfo_in->n_stream() != 1 || sinfo_in->idxs[0].size() != n_kept) {
+            LLAMA_LOG_ERROR("%s: mirrored slot layout holds %d cells, this cache keeps %d\n", __func__,
+                    sinfo_in->empty() ? 0 : (int) sinfo_in->idxs[0].size(), n_kept);
+            return false;
+        }
+        sinfo = *sinfo_in;
+        sinfo.s0 = strm;
+        sinfo.s1 = strm;
+        sinfo.strm[0] = strm;
+        for (uint32_t k = 0; k < n_kept; ++k) {
+            if (sinfo.idxs[0][k] >= cells.size() || !cells.is_empty(sinfo.idxs[0][k])) {
+                LLAMA_LOG_ERROR("%s: mirrored cell %u is not free\n", __func__, sinfo.idxs[0][k]);
+                return false;
+            }
+        }
+    } else {
+        llama_batch_allocr balloc(hparams.n_pos_per_embd());
+        llama_ubatch ubatch = balloc.ubatch_reserve(n_kept, 1);
+        ubatch.seq_id_unq[0] = dest_seq_id;
+        for (uint32_t k = 0; k < n_kept; ++k) {
+            const auto & r = recs[kept_src[k]];
+            ubatch.pos[k]      = r.pos;
+            ubatch.n_seq_id[k] = 1;
+            ubatch.seq_id[k]   = &dest_seq_id;
+        }
+        sinfo = find_slot(ubatch, false);
+        if (sinfo.empty()) {
+            LLAMA_LOG_ERROR("%s: failed to find %d available cells in kv cache\n", __func__, n_kept);
+            return false;
+        }
+    }
+
+    // place cells at their source positions first; pending shifts are applied below so build_graph_shift rotates K
+    for (uint32_t k = 0; k < n_kept; ++k) {
+        const uint32_t idx = sinfo.idxs[0][k];
+        const auto & r = recs[kept_src[k]];
+
+        cells.pos_set(idx, r.pos);
+        llama_kv_cell_ext ext = r.ext;
+        if (r.shift != 0 && has_cell_ext()) {
+            ext.x += r.shift;
+            ext.y += r.shift;
+        }
+        cells.ext_set(idx, ext);
+        cells.seq_add(idx, dest_seq_id);
+        if (r.shift != 0) {
+            cells.pos_add(idx, r.shift);
+        }
+    }
+
+    head = sinfo.idxs[0][0];
+    LLAMA_LOG_DEBUG("%s: cell_count = %d, kept = %d, dest_seq_id = %d\n", __func__, cell_count, n_kept, dest_seq_id);
+    return true;
+}
+
+bool llama_kv_cache::state_read_data_da(
+        llama_io_read_i & io,
+             uint32_t   strm,
+             uint32_t   cell_count,
+      const slot_info & sinfo,
+  const std::vector<uint32_t> & kept_src) {
+    auto & cells = v_cells[strm];
+    const auto & idxs = sinfo.idxs[0];
+
+    uint32_t v_trans;
+    uint32_t n_layer;
+    uint32_t n_rot_k_ref;
+    uint32_t n_rot_v_ref;
+
+    io.read(&v_trans, sizeof(v_trans));
+    io.read(&n_layer, sizeof(n_layer));
+    io.read(&n_rot_k_ref, sizeof(n_rot_k_ref));
+    io.read(&n_rot_v_ref, sizeof(n_rot_v_ref));
+
+    if (n_layer != layers.size() || this->v_trans != (bool) v_trans || n_rot_k_ref != n_rot_k || n_rot_v_ref != n_rot_v) {
+        LLAMA_LOG_ERROR("%s: incompatible kv cache header\n", __func__);
+        return false;
+    }
+
+    auto read_runs = [&](ggml_tensor * t, size_t row_size) {
+        size_t prev_src = 0;
+        size_t k = 0;
+        while (k < kept_src.size()) {
+            const size_t src = kept_src[k];
+            if (src > prev_src) {
+                io.skip((src - prev_src) * row_size);
+            }
+            size_t k_end = k + 1;
+            while (k_end < kept_src.size() &&
+                   kept_src[k_end] == kept_src[k_end - 1] + 1 &&
+                   idxs[k_end] == idxs[k_end - 1] + 1) {
+                ++k_end;
+            }
+            io.read_tensor(t, (size_t) idxs[k] * row_size, (k_end - k) * row_size);
+            prev_src = kept_src[k_end - 1] + 1;
+            k = k_end;
+        }
+        if (cell_count > prev_src) {
+            io.skip((cell_count - prev_src) * row_size);
+        }
+    };
+
+    for (const auto & layer : layers) {
+        const uint32_t il = layer.il;
+        auto * k = layer.k_stream[strm];
+
+        int32_t k_type_i_ref;
+        io.read(&k_type_i_ref, sizeof(k_type_i_ref));
+        if ((int32_t) k->type != k_type_i_ref) {
+            LLAMA_LOG_ERROR("%s: mismatched key type, layer %d\n", __func__, il);
+            return false;
+        }
+        uint64_t k_size_row_ref;
+        io.read(&k_size_row_ref, sizeof(k_size_row_ref));
+        const size_t k_size_row = ggml_row_size(k->type, hparams.n_embd_k_gqa(il));
+        if (k_size_row != k_size_row_ref) {
+            LLAMA_LOG_ERROR("%s: mismatched key row size, layer %d\n", __func__, il);
+            return false;
+        }
+        read_runs(k, k_size_row);
+    }
+
+    if (!this->v_trans) {
+        for (const auto & layer : layers) {
+            const uint32_t il = layer.il;
+            auto * v = layer.v_stream[strm];
+            if (!v) {
+                continue;
+            }
+            int32_t v_type_i_ref;
+            io.read(&v_type_i_ref, sizeof(v_type_i_ref));
+            if ((int32_t) v->type != v_type_i_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched value type, layer %d\n", __func__, il);
+                return false;
+            }
+            uint64_t v_size_row_ref;
+            io.read(&v_size_row_ref, sizeof(v_size_row_ref));
+            const size_t v_size_row = ggml_row_size(v->type, hparams.n_embd_v_gqa(il));
+            if (v_size_row != v_size_row_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched value row size, layer %d\n", __func__, il);
+                return false;
+            }
+            read_runs(v, v_size_row);
+        }
+    } else {
+        for (const auto & layer : layers) {
+            const uint32_t il = layer.il;
+            auto * v = layer.v_stream[strm];
+            if (!v) {
+                continue;
+            }
+            const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
+
+            int32_t v_type_i_ref;
+            io.read(&v_type_i_ref, sizeof(v_type_i_ref));
+            if ((int32_t) v->type != v_type_i_ref) {
+                return false;
+            }
+            uint32_t v_size_el_ref;
+            io.read(&v_size_el_ref, sizeof(v_size_el_ref));
+            const size_t v_size_el = ggml_type_size(v->type);
+            if (v_size_el != v_size_el_ref) {
+                return false;
+            }
+            uint32_t n_embd_v_gqa_ref;
+            io.read(&n_embd_v_gqa_ref, sizeof(n_embd_v_gqa_ref));
+            if (n_embd_v_gqa != n_embd_v_gqa_ref) {
+                return false;
+            }
+
+            for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
+                size_t prev_src = 0;
+                size_t k = 0;
+                while (k < kept_src.size()) {
+                    const size_t src = kept_src[k];
+                    if (src > prev_src) {
+                        io.skip((src - prev_src) * v_size_el);
+                    }
+                    size_t k_end = k + 1;
+                    while (k_end < kept_src.size() && kept_src[k_end] == kept_src[k_end - 1] + 1) {
+                        ++k_end;
+                    }
+                    const size_t dst_offset = ((size_t) idxs[k] + j * cells.size()) * v_size_el;
+                    io.read_tensor(v, dst_offset, (k_end - k) * v_size_el);
+                    prev_src = kept_src[k_end - 1] + 1;
+                    k = k_end;
+                }
+                if (cell_count > prev_src) {
+                    io.skip((cell_count - prev_src) * v_size_el);
                 }
             }
         }

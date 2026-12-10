@@ -81,6 +81,9 @@ struct server_prompt_cache_state {
     // human-readable config the state was saved with, empty for older files
     std::string saved_config;
 
+    // the state was already applied to the target context via direct attention
+    bool da_applied = false;
+
     size_t size() const {
         size_t res = data.size();
 
@@ -176,7 +179,14 @@ struct server_prompt_cache_disk {
     // src_key (optional): key of the entry the state was read from, for lineage tracking
     // load_draft: false skips the draft state and checkpoint draft blobs on disk
     bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state,
-              std::string * size_on_disk = nullptr, std::string * src_key = nullptr, bool load_draft = true);
+              std::string * size_on_disk = nullptr, std::string * src_key = nullptr, bool load_draft = true,
+              llama_context * ctx_tgt = nullptr, int32_t id_slot = 0);
+
+    // all eligible entries sharing a prefix with tokens, longest match first
+    std::vector<server_prompt_cache_disk_entry> find_candidates(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max) const;
+
+    // direct attention budget in bytes, derived from available physical RAM
+    size_t get_da_budget_bytes() const;
 
     // hash-only check against the last index state: does any entry match more than n_prefix_min tokens
     bool has_better(const server_tokens & tokens, size_t n_prefix_min) const;
@@ -203,6 +213,10 @@ private:
 
     // a file that cannot be read is removed
     bool read(entry_list::iterator it, server_prompt_cache_state & state, bool load_draft);
+
+    // stream an oversize prefix from disk, keeping only the sink, relevant middle blocks and tail in attention KV
+    bool read_da(entry_list::iterator it, llama_context * ctx_tgt, int32_t id_slot, const server_tokens & tokens_new,
+                 server_prompt_cache_state & state, std::string * size_on_disk);
 
     bool remove(entry_list::iterator it);
 

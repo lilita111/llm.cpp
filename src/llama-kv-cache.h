@@ -1,5 +1,7 @@
 #pragma once
 
+#include "llama-ext.h"
+
 #include "llama-batch.h"
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
@@ -182,6 +184,15 @@ public:
             llama_io_read_i & io,
                llama_seq_id   seq_id,
       llama_state_seq_flags   flags,
+            slot_info_vec_t * sinfos_out,
+      const slot_info_vec_t * sinfos_in);
+
+    // direct attention restore: keep only cells in spans (empty = all), skipping the tensor bytes of dropped cells
+    void state_read_da(
+            llama_io_read_i & io,
+               llama_seq_id   seq_id,
+      llama_state_seq_flags   flags,
+      const std::vector<llama_da_span> & spans,
             slot_info_vec_t * sinfos_out,
       const slot_info_vec_t * sinfos_in);
 
@@ -380,6 +391,9 @@ private:
     // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
     bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr);
     bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo);
+
+    bool state_read_meta_da(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const std::vector<llama_da_span> & spans, slot_info & sinfo, std::vector<uint32_t> & kept_src, llama_seq_id dest_seq_id, const slot_info * sinfo_in);
+    bool state_read_data_da(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo, const std::vector<uint32_t> & kept_src);
 
     void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
 };

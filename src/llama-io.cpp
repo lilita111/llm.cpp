@@ -9,6 +9,15 @@ void llama_io_write_i::write_string(const std::string & str) {
     write(str.data(), str_size);
 }
 
+void llama_io_read_i::skip(size_t size) {
+    uint8_t scratch[65536];
+    while (size > 0) {
+        const size_t n = size < sizeof(scratch) ? size : sizeof(scratch);
+        read(scratch, n);
+        size -= n;
+    }
+}
+
 const uint8_t * llama_io_read_i::peek(size_t size) {
     (void) size;
     return nullptr;

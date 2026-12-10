@@ -59,6 +59,14 @@
 #include <pwd.h>
 #endif
 
+#if defined(__linux__)
+#include <sys/sysinfo.h>
+#endif
+
+#if defined(__APPLE__) && defined(__MACH__)
+#include <mach/mach.h>
+#endif
+
 #if defined(_AIX)
 #include <sys/systemcfg.h>
 #endif
@@ -66,6 +74,52 @@
 #if defined(_MSC_VER)
 #pragma warning(disable: 4244 4267) // possible loss of data
 #endif
+
+uint64_t common_ram_total_bytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status = {};
+    status.dwLength = sizeof(status);
+    return GlobalMemoryStatusEx(&status) ? (uint64_t) status.ullTotalPhys : 0;
+#elif defined(__APPLE__) && defined(__MACH__)
+    uint64_t mem = 0;
+    size_t len = sizeof(mem);
+    return sysctlbyname("hw.memsize", &mem, &len, nullptr, 0) == 0 ? mem : 0;
+#elif defined(__linux__)
+    struct sysinfo si = {};
+    return sysinfo(&si) == 0 ? (uint64_t) si.totalram * si.mem_unit : 0;
+#else
+    return 0;
+#endif
+}
+
+uint64_t common_ram_available_bytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status = {};
+    status.dwLength = sizeof(status);
+    return GlobalMemoryStatusEx(&status) ? (uint64_t) status.ullAvailPhys : 0;
+#elif defined(__linux__)
+    std::ifstream in("/proc/meminfo");
+    std::string key, unit;
+    uint64_t val = 0;
+    while (in >> key >> val >> unit) {
+        if (key == "MemAvailable:") {
+            return val * 1024;
+        }
+    }
+    struct sysinfo si = {};
+    return sysinfo(&si) == 0 ? (uint64_t) (si.freeram + si.bufferram) * si.mem_unit : 0;
+#elif defined(__APPLE__) && defined(__MACH__)
+    vm_statistics64_data_t vm = {};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vm, &count) != KERN_SUCCESS) {
+        return 0;
+    }
+    const uint64_t page = (uint64_t) vm_page_size;
+    return ((uint64_t) vm.free_count + vm.purgeable_count) * page;
+#else
+    return 0;
+#endif
+}
 
 common_time_meas::common_time_meas(int64_t & t_acc, bool disable) : t_start_us(disable ? -1 : ggml_time_us()), t_acc(t_acc) {}
 

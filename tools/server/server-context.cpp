@@ -1730,6 +1730,18 @@ private:
         if (params_base.cache_ram_mib != 0) {
             srv_stages().banner("32", "STAGE 7/9 : PROMPT CACHE (RAM + DISK)");
 
+            if (!params_base.cache_ram_explicit) {
+                const uint64_t avail = common_ram_available_bytes();
+                if (avail > 0) {
+                    const int32_t phys_mib = (int32_t) std::max<uint64_t>(64, (avail / 4) / (1024ull*1024));
+                    if (phys_mib < params_base.cache_ram_mib) {
+                        SRV_INF("default RAM cache capped to %d MiB from physical available RAM (%.2f GiB)\n",
+                                phys_mib, avail / 1073741824.0);
+                        params_base.cache_ram_mib = phys_mib;
+                    }
+                }
+            }
+
             if (params_base.cache_ram_mib < 0) {
                 SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
             } else {

@@ -817,6 +817,10 @@ struct common_params {
 void common_init();
 
 void common_params_print_info(const common_params & params, bool print_devices = true);
+
+// physical RAM in bytes, 0 when unavailable
+uint64_t common_ram_total_bytes();
+uint64_t common_ram_available_bytes();
 std::string common_params_get_system_info(const common_params & params);
 
 bool parse_cpu_range(const std::string & range, bool(&boolmask)[GGML_MAX_N_THREADS]);
