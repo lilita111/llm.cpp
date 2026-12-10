@@ -361,6 +361,15 @@ struct server_slot {
             return false;
         }
 
+        // the identical state is already durable, do not snapshot gigabytes of KV to re-save it
+        {
+            std::string existing;
+            if (prompt_cache.on_disk_exact(prompt, &existing)) {
+                disk_src = std::move(existing);
+                return false;
+            }
+        }
+
         const int64_t t_start = ggml_time_us();
 
         const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
@@ -4982,9 +4991,10 @@ private:
                 slot.state = SLOT_STATE_GENERATING;
 
                 // the prompt is fully processed - keep the prefix even if the generation is interrupted
+                // RAM only: the release path persists it once, the durable write is not duplicated here
                 if (params_base.save_partial_prefixes && prompt_cache &&
                         slot.prompt.tokens.size() >= server_tokens::hash_block_size &&
-                        slot.prompt_save(*prompt_cache, /* persist = */ true)) {
+                        slot.prompt_save(*prompt_cache, /* persist = */ false)) {
                     prompt_cache->update();
                     srv_stages().banner("33", "MAIN LOOP : PROMPT COMPLETE - PREFIX SAVED");
                 }

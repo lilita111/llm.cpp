@@ -148,6 +148,9 @@ struct server_prompt_cache_disk {
     // hash-only check against the last index state: does any entry match more than n_prefix_min tokens
     bool has_better(const server_tokens & tokens, size_t n_prefix_min) const;
 
+    // is the exact state already on disk, key (optional) is the entry it lives under
+    bool has_exact(const server_tokens & tokens, std::string * key = nullptr) const;
+
 private:
     using entry_list = std::list<server_prompt_cache_disk_entry>;
 
@@ -226,6 +229,11 @@ struct server_prompt_cache {
     std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const;
 
     bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
+
+    // is the exact state already durable on disk (lora must match)
+    bool on_disk_exact(const server_prompt & state, std::string * key = nullptr) const {
+        return disk && !state.lora_changed && are_lora_equal(state.lora, disk_lora) && disk->has_exact(state.tokens, key);
+    }
 
     // restore the best match into slot `id_slot`, skipping disk entries longer than `n_ctx_slot`
     bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, bool force_read = false, bool * draft_dropped = nullptr, std::string * src_key = nullptr);

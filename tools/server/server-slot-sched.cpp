@@ -774,6 +774,22 @@ bool server_prompt_cache_disk::has_better(const server_tokens & tokens, size_t n
     return false;
 }
 
+bool server_prompt_cache_disk::has_exact(const server_tokens & tokens, std::string * key) const {
+    if (tokens.size() < server_tokens::hash_block_size) {
+        return false;
+    }
+    const std::string name = make_name(compat, tokens.get_hash(tokens.size()));
+    for (const auto & entry : entries) {
+        if (entry.model_code == model_code && entry.quant == quant && entry.name == name) {
+            if (key) {
+                *key = cache_entry_key(entry);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state,
                                     std::string * size_on_disk, std::string * src_key) {
     if (src_key) {
