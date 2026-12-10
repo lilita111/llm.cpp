@@ -201,7 +201,8 @@ static bool config_compatible(const std::string & saved, const std::string & cur
     if (saved.empty()) {
         return true; // older files carry no config, the runtime quarantine covers them
     }
-    return config_field(saved, "slots=")      == config_field(current, "slots=") &&
+    return config_field(saved, "arch=")       == config_field(current, "arch=") &&
+           config_field(saved, "slots=")      == config_field(current, "slots=") &&
            config_field(saved, "n_ctx=")      == config_field(current, "n_ctx=") &&
            config_field(saved, "kv_unified=") == config_field(current, "kv_unified=") &&
            (config_field(saved, "draft=").empty() == config_field(current, "draft=").empty());
