@@ -167,6 +167,24 @@ static fs::path cache_entry_path(const fs::path & dir, const server_prompt_cache
     return entry.quant.empty() ? dir / entry.model_code / entry.name : dir / entry.model_code / entry.quant / entry.name;
 }
 
+#if defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+// drop the file from the page cache, the multi-GB cache blobs must not evict the model weights
+static void cache_dontneed(const std::filesystem::path & path) {
+#if defined(__linux__)
+    const int fd = open(path.c_str(), O_RDONLY);
+    if (fd >= 0) {
+        posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        close(fd);
+    }
+#else
+    (void) path;
+#endif
+}
+
 // stable identity of an entry, used for lineage tracking
 static std::string cache_entry_key(const server_prompt_cache_disk_entry & entry) {
     return entry.model_code + "/" + entry.quant + "/" + entry.name;
@@ -630,6 +648,8 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
         return false;
     }
 
+    cache_dontneed(path);
+
     server_prompt_cache_disk_entry entry;
     entry.model_code = model_code;
     entry.quant      = quant;
@@ -896,6 +916,9 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
         const auto header = read_header(in, file_compat, cur);
 
         read_state_rest(in, header, has_mtmd, *it, state);
+
+        in.close();
+        cache_dontneed(cache_entry_path(dir, *it));
     } catch (const std::bad_alloc & e) {
         SRV_ERR("failed to allocate memory for '%s': %s\n", it->name.c_str(), e.what());
         return false;
