@@ -335,6 +335,49 @@ llama_kv_cache * llama_memory_hybrid_idx::get_mem_idx() const {
     return mem_idx.get();
 }
 
+bool llama_memory_hybrid_idx::seq_rm_attn(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    if (mem_idx) {
+        const llama_pos stale = mem_idx_stale_pos(seq_id, p0);
+        mem_idx->seq_rm(seq_id, p0, p1);
+        mem_idx_stale_set(seq_id, stale);
+    }
+    return get_mem_attn()->seq_rm(seq_id, p0, p1);
+}
+
+bool llama_memory_hybrid_idx::seq_add_attn(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+    if (!get_mem_attn()->get_can_shift()) {
+        return false;
+    }
+    get_mem_attn()->seq_add(seq_id, p0, p1, shift);
+    if (mem_idx) {
+        const llama_pos stale = mem_idx_stale_pos(seq_id, shift < 0 ? p0 + shift : p0);
+        mem_idx->seq_add(seq_id, p0, p1, shift);
+        mem_idx_stale_set(seq_id, stale);
+    }
+    return true;
+}
+
+void llama_memory_hybrid_idx::state_read_da(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, const std::vector<llama_da_span> & spans) {
+    restore_rewind = 0;
+    llama_kv_cache::slot_info_vec_t sinfos_attn;
+
+    try {
+        get_mem_attn()->state_read_da(io, seq_id, flags, spans, mem_idx ? &sinfos_attn : nullptr, nullptr);
+
+        get_mem_recr()->state_read(io, seq_id, flags);
+
+        if (mem_idx) {
+            mem_idx->state_read_da(io, seq_id, flags, spans, nullptr, &sinfos_attn);
+            if (!sinfos_attn.empty()) {
+                mem_idx_stale_set(seq_id, 0);
+            }
+        }
+    } catch (...) {
+        state_drop(seq_id);
+        throw;
+    }
+}
+
 //
 // llama_memory_hybrid_idx_context
 //

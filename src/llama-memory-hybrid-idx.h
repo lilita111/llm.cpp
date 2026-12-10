@@ -82,6 +82,12 @@ public:
 
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
 
+    // direct attention: edit attention and indexer cells while keeping the recurrent state intact
+    bool seq_rm_attn (llama_seq_id seq_id, llama_pos p0, llama_pos p1);
+    bool seq_add_attn(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift);
+
+    void state_read_da(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, const std::vector<llama_da_span> & spans);
+
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
 

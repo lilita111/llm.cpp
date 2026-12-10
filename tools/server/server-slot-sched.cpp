@@ -4,6 +4,7 @@
 #include "hash/hash.h"
 #include "llama.h"
 #include "log.h"
+#include "../../src/llama-ext.h"
 
 #include <algorithm>
 #include <chrono>
@@ -1150,8 +1151,154 @@ bool server_prompt_cache_disk::has_exact(const server_tokens & tokens, std::stri
     return false;
 }
 
+size_t server_prompt_cache_disk::get_da_budget_bytes() const {
+    uint64_t avail = common_ram_available_bytes();
+    if (avail == 0) {
+        const uint64_t total = common_ram_total_bytes();
+        avail = total > 0 ? total / 4 : 1024ull*1024*1024;
+    }
+    return (size_t) std::max<uint64_t>(256ull*1024*1024, avail / 2);
+}
+
+std::vector<server_prompt_cache_disk_entry> server_prompt_cache_disk::find_candidates(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max) const {
+    std::vector<server_prompt_cache_disk_entry> res;
+    for (const auto & entry : entries) {
+        if (entry.incompatible || entry.n_tokens == 0 || entry.n_tokens > n_tokens_max) {
+            continue;
+        }
+        const size_t lcp = tokens.get_common_prefix_lower(entry.hashes);
+        if (lcp > n_prefix_min && lcp >= entry.n_tokens / 4) {
+            res.push_back(entry);
+        }
+    }
+    std::sort(res.begin(), res.end(), [&](const auto & a, const auto & b) {
+        return tokens.get_common_prefix_lower(a.hashes) > tokens.get_common_prefix_lower(b.hashes);
+    });
+    return res;
+}
+
+bool server_prompt_cache_disk::read_da(entry_list::iterator it, llama_context * ctx_tgt, int32_t id_slot, const server_tokens & tokens_new,
+                                       server_prompt_cache_state & state, std::string * size_on_disk) {
+    const int64_t t_start = ggml_time_us();
+    const fs::path path = cache_entry_path(dir, *it);
+
+    try {
+        std::ifstream in(path, std::ios::binary);
+        const std::string file_compat = it->foreign ? it->name.substr(0, it->name.find('-')) : compat;
+        const auto header = read_header(in, file_compat, *it);
+
+        llama_tokens tokens_data(header.size_tokens / sizeof(llama_token));
+        read_bytes(in, tokens_data.data(), header.size_tokens);
+        state.prompt.tokens = server_tokens::deserialize(tokens_data, has_mtmd);
+        if (state.prompt.tokens.size() != it->n_tokens || state.prompt.tokens.get_hash(it->n_tokens) != it->hash) {
+            throw std::runtime_error("the tokens do not match the hash");
+        }
+
+        const size_t n_tok  = state.prompt.tokens.size();
+        const size_t n_blk  = (n_tok + server_tokens::hash_block_size - 1) / server_tokens::hash_block_size;
+        const double per_blk = (double) std::max<uint64_t>(1, header.size_main) / std::max<size_t>(1, n_blk);
+        const size_t budget  = get_da_budget_bytes();
+        const size_t blk_cap = std::min(n_blk, (size_t) (budget / std::max(1.0, per_blk)));
+
+        if (blk_cap < 2) {
+            SRV_WRN("lcp_disk: DA budget %.2f GiB too small for even 2 blocks of '%s', skipping\n", budget / 1073741824.0, it->name.c_str());
+            return false;
+        }
+
+        std::vector<bool> keep(n_blk, false);
+        keep[0] = true; // attention sink / BOS block
+        const size_t tail_blks = std::max<size_t>(1, blk_cap / 2);
+        for (size_t b = n_blk - tail_blks; b < n_blk; ++b) {
+            keep[b] = true;
+        }
+
+        // rank middle blocks by token overlap with the uncached suffix of the incoming prompt
+        std::unordered_set<llama_token> suffix_toks;
+        const size_t n_lcp = tokens_new.get_common_prefix_lower(it->hashes);
+        for (size_t i = n_lcp; i < tokens_new.size(); ++i) {
+            suffix_toks.insert(tokens_new[i]);
+        }
+
+        std::vector<std::pair<int, size_t>> scored;
+        for (size_t b = 1; b + tail_blks < n_blk; ++b) {
+            int score = 0;
+            const size_t i0 = b * server_tokens::hash_block_size;
+            const size_t i1 = std::min(n_tok, i0 + server_tokens::hash_block_size);
+            for (size_t i = i0; i < i1; ++i) {
+                if (suffix_toks.count(state.prompt.tokens[i])) {
+                    ++score;
+                }
+            }
+            scored.push_back({score, b});
+        }
+        std::sort(scored.begin(), scored.end(), [](const auto & a, const auto & b) {
+            return a.first > b.first;
+        });
+
+        size_t n_kept_blks = 1 + tail_blks;
+        for (const auto & [score, b] : scored) {
+            if (n_kept_blks >= blk_cap) {
+                break;
+            }
+            if (score > 0) {
+                keep[b] = true;
+                ++n_kept_blks;
+            }
+        }
+
+        std::vector<llama_da_span> spans;
+        for (size_t b = 0; b < n_blk; ) {
+            if (!keep[b]) {
+                ++b;
+                continue;
+            }
+            const size_t p0 = b * server_tokens::hash_block_size;
+            while (b < n_blk && keep[b]) {
+                ++b;
+            }
+            const size_t p1 = std::min(n_tok, b * server_tokens::hash_block_size);
+            spans.push_back({(llama_pos) p0, (llama_pos) p1, 0});
+        }
+
+        const size_t hdr_sz = header.version == 1 ? sizeof(server_cache_disk_header_v1) : sizeof(server_cache_disk_header);
+        const size_t main_offset = hdr_sz + header.n_hashes * sizeof(server_tokens::prefix_hash) + header.size_tokens;
+
+        const size_t n_read = llama_state_seq_read_da_file(ctx_tgt, path.string().c_str(), main_offset, id_slot, spans.data(), spans.size());
+        if (n_read == 0) {
+            SRV_WRN("lcp_disk: direct attention restore failed for '%s'\n", it->name.c_str());
+            return false;
+        }
+
+        if (header.version >= 2 && header.size_config > 0) {
+            in.seekg((std::streamoff) it->size - (std::streamoff) header.size_config);
+            state.saved_config.resize(header.size_config);
+            read_bytes(in, state.saved_config.data(), header.size_config);
+        }
+
+        state.da_applied = true;
+        state.disk_from  = cache_entry_key(*it);
+        touch(it);
+        cache_dontneed(path);
+
+        SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
+        SRV_INF("lcp_disk: direct attention restored %zu/%zu blocks (%zu spans) of '%s' in %.2f s (budget %.2f GiB)\n",
+                n_kept_blks, n_blk, spans.size(), it->name.c_str(), (ggml_time_us() - t_start) / 1000000.0, budget / 1073741824.0);
+
+        if (size_on_disk && common_log_get_verbosity_thold() >= LOG_LEVEL_INFO) {
+            server_cache_disk_storage storage;
+            storage.add(it->size, cache_allocated_bytes(path));
+            *size_on_disk = storage.describe();
+        }
+        return true;
+    } catch (const std::exception & e) {
+        SRV_WRN("lcp_disk: DA read of '%s' failed: %s\n", it->name.c_str(), e.what());
+        return false;
+    }
+}
+
 bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state,
-                                    std::string * size_on_disk, std::string * src_key, bool load_draft) {
+                                    std::string * size_on_disk, std::string * src_key, bool load_draft,
+                                    llama_context * ctx_tgt, int32_t id_slot) {
     if (src_key) {
         src_key->clear();
     }
@@ -1217,6 +1364,11 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
 
     SRV_TRC(" - found better prompt on disk with length %zu\n", it->n_tokens);
     srv_stages().banner("32", "MAIN LOOP : CACHE RESTORED FROM DISK");
+
+    if (ctx_tgt != nullptr && it->size_main > get_da_budget_bytes() &&
+            config_field(it->saved_config, "rs_seq=") == string_format("%u", llama_n_rs_seq(ctx_tgt))) {
+        return read_da(it, ctx_tgt, id_slot, tokens, state, size_on_disk);
+    }
 
     if (!read(it, state, load_draft)) {
         return false;
@@ -1681,7 +1833,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     if (disk && are_lora_equal(lora_new, disk_lora)) {
         server_prompt_cache_state state;
         std::string key;
-        if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, &disk_size, &key, ctx_dft != nullptr)) {
+        if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, &disk_size, &key, ctx_dft != nullptr, ctx_tgt, id_slot)) {
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
             state.prompt.lora = disk_lora;
             state.disk_from = std::move(key);
@@ -1705,6 +1857,22 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         if (src_key) {
             *src_key = it_best->disk_from;
         }
+
+        if (it_best->da_applied) {
+            SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
+            SRV_INF("lcp_disk: direct attention applied %zu tokens, read %.2f s\n",
+                    it_best->prompt.tokens.size(), (t_disk_done - t_start) / 1000000.0);
+            if (!disk_size.empty()) {
+                SRV_INF("selected disk prefix: %s\n", disk_size.c_str());
+            }
+            if (lcp_best == (int) it_best->prompt.tokens.size()) {
+                SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
+            }
+            prompt = std::move(it_best->prompt);
+            states.erase(it_best);
+            return true;
+        }
+
         if (it_best->data.drft.empty() != (ctx_dft == nullptr)) {
             // the draft state is an optimization, it must never block the main state
             if (ctx_dft == nullptr) {

@@ -7,6 +7,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -3466,6 +3467,15 @@ public:
         buf_size -= size;
     }
 
+    void skip(size_t size) override {
+        if (size > buf_size) {
+            throw std::runtime_error("unexpectedly reached end of buffer");
+        }
+        ptr += size;
+        size_read += size;
+        buf_size -= size;
+    }
+
     void discard() override {
         rinfos.clear();
     }
@@ -3524,6 +3534,11 @@ public:
 
     void read(void * dst, size_t size) override {
         file->read_raw(dst, size);
+        size_read += size;
+    }
+
+    void skip(size_t size) override {
+        file->seek(size, SEEK_CUR);
         size_read += size;
     }
 
@@ -4957,6 +4972,25 @@ bool llama_memory_seq_rm(
     return mem->seq_rm(seq_id, p0, p1);
 }
 
+bool llama_memory_seq_rm_attn(
+        llama_memory_t mem,
+          llama_seq_id seq_id,
+             llama_pos p0,
+             llama_pos p1) {
+    auto * hyb = dynamic_cast<llama_memory_hybrid_idx *>(mem);
+    return hyb && hyb->seq_rm_attn(seq_id, p0, p1);
+}
+
+bool llama_memory_seq_add_attn(
+        llama_memory_t mem,
+          llama_seq_id seq_id,
+             llama_pos p0,
+             llama_pos p1,
+             llama_pos delta) {
+    auto * hyb = dynamic_cast<llama_memory_hybrid_idx *>(mem);
+    return hyb && hyb->seq_add_attn(seq_id, p0, p1, delta);
+}
+
 void llama_memory_seq_cp(
         llama_memory_t mem,
           llama_seq_id seq_id_src,
@@ -5102,6 +5136,70 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
     ctx->synchronize();
 
     return ctx->state_seq_set_data(seq_id, src, size, flags);
+}
+
+size_t llama_state_seq_set_data_da(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id, const llama_da_span * spans, size_t n_spans) {
+    ctx->synchronize();
+
+    auto * hyb = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx));
+    if (!hyb || !src || size < 8) {
+        return 0;
+    }
+
+    llama_io_read_host io(src, size);
+    try {
+        uint32_t magic_read;
+        io.read(&magic_read, sizeof(magic_read));
+        if (io_magic != magic_read) {
+            throw std::runtime_error("wrong sequence state magic");
+        }
+        llama_seq_id seq_id_read;
+        io.read(&seq_id_read, sizeof(seq_id_read));
+
+        std::vector<llama_da_span> span_vec;
+        if (n_spans > 0) {
+            span_vec.assign(spans, spans + n_spans);
+        }
+        hyb->state_read_da(io, seq_id, 0, span_vec);
+        return io.n_bytes();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error loading direct-attention state: %s\n", __func__, err.what());
+        io.discard();
+        return 0;
+    }
+}
+
+size_t llama_state_seq_read_da_file(llama_context * ctx, const char * filepath, size_t offset, llama_seq_id seq_id, const llama_da_span * spans, size_t n_spans) {
+    ctx->synchronize();
+
+    auto * hyb = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx));
+    if (!hyb) {
+        return 0;
+    }
+
+    try {
+        llama_file file(filepath, "rb");
+        file.seek(offset, SEEK_SET);
+        llama_io_read_file io(&file);
+
+        uint32_t magic_read;
+        io.read(&magic_read, sizeof(magic_read));
+        if (io_magic != magic_read) {
+            throw std::runtime_error("wrong sequence state magic");
+        }
+        llama_seq_id seq_id_read;
+        io.read(&seq_id_read, sizeof(seq_id_read));
+
+        std::vector<llama_da_span> span_vec;
+        if (n_spans > 0) {
+            span_vec.assign(spans, spans + n_spans);
+        }
+        hyb->state_read_da(io, seq_id, 0, span_vec);
+        return io.n_bytes();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error loading direct-attention file state: %s\n", __func__, err.what());
+        return 0;
+    }
 }
 
 size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {
