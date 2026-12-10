@@ -151,6 +151,9 @@ struct server_prompt_cache_disk {
     // is the exact state already on disk, key (optional) is the entry it lives under
     bool has_exact(const server_tokens & tokens, std::string * key = nullptr) const;
 
+    // marks the entry as unusable for this process, the file stays on disk
+    void quarantine(const std::string & key);
+
 private:
     using entry_list = std::list<server_prompt_cache_disk_entry>;
 
@@ -158,9 +161,6 @@ private:
 
     // removes the entry with this key, the file included; used to replace restored prefixes in place
     bool remove_by_key(const std::string & key);
-
-    // marks the entry as unusable for this process, the file stays on disk
-    void quarantine(const std::string & key);
 
     // reads the directory again, the lock must be held
     void refresh();

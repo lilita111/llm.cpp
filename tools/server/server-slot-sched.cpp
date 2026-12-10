@@ -1355,7 +1355,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                     SRV_ERR("prefix config: %s\n", it_best->saved_config.c_str());
                 }
                 if (!it_best->disk_from.empty()) {
-                    SRV_WRN("excluding this prefix for the rest of the session, the next best match will be used\n");
+                    SRV_WRN("%s", "excluding this prefix for the rest of the session, the next best match will be used\n");
                     disk->quarantine(it_best->disk_from);
                 }
 
