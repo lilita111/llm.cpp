@@ -1,4 +1,6 @@
-#include "server-slot-sched.h"
+#include "server-slot-sched.h"#include "server-slot-sched.h"
+#include "bench-prof.h"
+
 
 #include "common.h"
 #include "hash/hash.h"
@@ -866,7 +868,8 @@ bool server_prompt_cache_disk::remove_by_key(const std::string & key) {
     return !ec;
 }
 
-server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max) {
+server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max) {	    BPROF_SCOPE("cache.find", entries.size());
+
     auto   it_best       = entries.end();
     size_t n_prefix_best = n_prefix_min;
 
@@ -1415,7 +1418,12 @@ void server_prompt_cache::save_to_disk(server_prompt_cache_state & state, std::s
     }
 
     std::string key;
-    if (disk->save(state, &key)) {
+    bool bprof_saved = false;
+	    {
+	        BPROF_SCOPE("cache.disk_write", state.size());
+	        bprof_saved = disk->save(state, &key);
+	    }
+	    if (bprof_saved) {
         // the lineage now lives under this key, later saves replace it in place
         state.disk_from = key;
         if (written_key) {
@@ -1436,7 +1444,8 @@ void server_prompt_cache::pop_oldest() {
     states.pop_front();
 }
 
-std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const {
+std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const {	    BPROF_SCOPE("cache.find_ram", states.size());
+
     // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
 
@@ -1514,7 +1523,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     if (disk && are_lora_equal(lora_new, disk_lora)) {
         server_prompt_cache_state state;
         std::string key;
-        if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, &disk_size, &key, ctx_dft != nullptr)) {
+        	        BPROF_SCOPE("cache.disk_find_read", 0);
+if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, &disk_size, &key, ctx_dft != nullptr)) {
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
             state.prompt.lora = disk_lora;
             state.disk_from = std::move(key);
@@ -1550,7 +1560,11 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             const auto & data = it_best->data.main;
 
             const size_t size = data.size();
-            const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
+            size_t n = 0;
+	            {
+	                BPROF_SCOPE("cache.apply", size);
+	                n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
+	            }
             if (n != size) {
                 SRV_ERR("failed to restore state with size %zu - the prefix does not match this server's config\n", size);
                 SRV_ERR("current config: %s\n", disk->get_config().c_str());
