@@ -353,7 +353,8 @@ struct server_slot {
     server_prompt prompt;
 
     // key of the disk prefix this prompt was restored from, saves replace it in place
-    std::string disk_src;
+    // mutable: prompt_save is const, the lineage key still advances with every save
+    mutable std::string disk_src;
 
     bool prompt_save(server_prompt_cache & prompt_cache, bool persist = false) const {
         if (prompt.tokens.size() == 0) {
@@ -388,12 +389,22 @@ struct server_slot {
 
         // too large for the RAM cache - persist it on disk, do not keep it in RAM
         if (prompt_cache.limit_size > 0 && cur_size > prompt_cache.limit_size) {
-            prompt_cache.spill_to_disk(*cur);
+            std::string key;
+            prompt_cache.spill_to_disk(*cur, &key);
+            if (!key.empty()) {
+                // the lineage continues under this key, the next save replaces it
+                disk_src = std::move(key);
+            }
             prompt_cache.states.pop_back();
             srv_stages().banner("33", "MAIN LOOP : PREFIX EXCEEDS RAM CACHE - SAVED TO DISK");
         } else if (persist) {
             // write-through, the prefix must survive without a clean shutdown
-            prompt_cache.spill_to_disk(*cur);
+            std::string key;
+            prompt_cache.spill_to_disk(*cur, &key);
+            if (!key.empty()) {
+                // the lineage continues under this key, the next save replaces it
+                disk_src = std::move(key);
+            }
         }
 
         SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
@@ -412,6 +423,8 @@ struct server_slot {
 
     void prompt_clear() {
         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
+
+        disk_src.clear();
 
         mem.seq_rm(id, -1, -1);
 
@@ -1973,8 +1986,7 @@ private:
 
         const auto lora = get_task_lora(task);
 
-        slot.disk_src.clear();
-
+        // the lineage key carries over across turns, only a restore replaces it
         bool draft_dropped = false;
         std::string src_key;
         if (!slot.prompt_load(*prompt_cache, task.tokens, lora, params_base.cache_disk_force_read, &draft_dropped, &src_key)) {
@@ -1992,7 +2004,9 @@ private:
                 }
             }
         }
-        slot.disk_src = std::move(src_key);
+        if (!src_key.empty()) {
+            slot.disk_src = std::move(src_key);
+        }
 
         if (draft_dropped) {
             // the draft works with an empty context, it catches up within a few generated tokens

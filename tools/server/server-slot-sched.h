@@ -236,16 +236,17 @@ struct server_prompt_cache {
     void flush_to_disk();
 
     // persist a transient state on disk without keeping it in the RAM cache
-    bool spill_to_disk(server_prompt_cache_state & state) {
+    // written_key (optional): key the state was written to, for lineage tracking
+    bool spill_to_disk(server_prompt_cache_state & state, std::string * written_key = nullptr) {
         if (!disk) {
             return false;
         }
-        save_to_disk(state);
+        save_to_disk(state, written_key);
         return true;
     }
 
 private:
-    void save_to_disk(server_prompt_cache_state & state);
+    void save_to_disk(server_prompt_cache_state & state, std::string * written_key = nullptr);
 
     void pop_oldest();
 };

@@ -599,3 +599,21 @@ def test_cache_disk_spec_toggle_both_ways():
     timings = process_prompt(PROMPT_A)
     assert TAG_DISK_LOAD in read_log()
     assert timings["cache_n"] == len(PROMPT_A) - 1
+
+
+def test_cache_disk_update_chain_within_run():
+    # every save in a run replaces the previous file of the lineage, not just the first
+    server.save_partial_prefixes = True
+    server.start()
+    process_prompt(PROMPT_A)
+    server.stop()
+    assert len(cache_files()) == 1
+
+    server.start()
+    process_prompt(PROMPT_A + PROMPT_B[:50])
+    assert len(cache_files()) == 1
+    process_prompt(PROMPT_A + PROMPT_B[:80])
+    files = cache_files()
+    assert len(files) == 1, files
+    assert read_log().count("replaced restored prefix") >= 2
+    server.stop()

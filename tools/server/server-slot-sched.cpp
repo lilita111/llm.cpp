@@ -1148,7 +1148,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     return &states.back();
 }
 
-void server_prompt_cache::save_to_disk(server_prompt_cache_state & state) {
+void server_prompt_cache::save_to_disk(server_prompt_cache_state & state, std::string * written_key) {
     if (!disk || state.prompt.lora_changed || !are_lora_equal(state.prompt.lora, disk_lora)) {
         return;
     }
@@ -1156,7 +1156,10 @@ void server_prompt_cache::save_to_disk(server_prompt_cache_state & state) {
     std::string key;
     if (disk->save(state, &key)) {
         // the lineage now lives under this key, later saves replace it in place
-        state.disk_from = std::move(key);
+        state.disk_from = key;
+        if (written_key) {
+            *written_key = std::move(key);
+        }
     }
 }
 
