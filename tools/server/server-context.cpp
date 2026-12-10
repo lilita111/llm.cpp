@@ -1,4 +1,6 @@
-#include "server-context.h"
+#include "server-context.h"#include "server-context.h"
+#include "bench-prof.h"
+
 #include <atomic>
 #include <thread>
 #include "base64.hpp"
@@ -352,7 +354,8 @@ struct server_slot {
 
     server_prompt prompt;
 
-    bool prompt_save(server_prompt_cache & prompt_cache, bool persist = false) const {
+    bool prompt_save(server_prompt_cache & prompt_cache, bool persist = false) const {	        BPROF_SCOPE("cache.prompt_save", prompt.tokens.size());
+
         if (prompt.tokens.size() == 0) {
             return false;
         }
@@ -396,7 +399,8 @@ struct server_slot {
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx);
+        	        BPROF_SCOPE("cache.prompt_load", tokens.size());
+bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -791,7 +795,8 @@ struct server_slot {
                 (int) stats.n_prompt_processed, f_progress, t_prompt_total / 1e3, n_prompt_second);
     }
 
-    void print_timings() const {
+    void print_timings() const {	        bench_prof_dump("request_end", id, task ? task->id : -1);
+
         const double t_prompt_total = stats.t_prompt_ms();
         const double t_gen_total    = stats.t_gen_ms();
 
@@ -1943,7 +1948,8 @@ private:
     }
 
     // call only when the task is sure to launch on the slot
-    void update_prompt_cache(server_slot & slot, const server_task & task) {
+    void update_prompt_cache(server_slot & slot, const server_task & task) {	        BPROF_SCOPE("cache.update", 1);
+
         SRV_TRC("%s", "updating prompt cache\n");
 
         const int64_t t_start = ggml_time_us();
@@ -4770,7 +4776,8 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            	            BPROF_SCOPE("engine.decode", batch.view.size());
+ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
@@ -4961,7 +4968,8 @@ private:
             llama_token id;
             {
                 scoped_timer timer(t_sampl, n_sampl);
-                id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+                	                BPROF_SCOPE("engine.sample", 0);
+id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
 
             slot.i_batch = -1;
