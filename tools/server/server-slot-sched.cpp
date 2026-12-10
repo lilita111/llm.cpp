@@ -691,7 +691,9 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
         }
     }
 
-    SRV_DBG("saved prompt with %zu tokens to disk, %.3f MiB, '%s'\n", tokens.size(), size_file / (1024.0 * 1024.0), name.c_str());
+    SRV_INF("lcp_disk: saved %zu tokens, %.1f MiB in %.2f s (%.1f MiB/s), '%s'\n",
+            tokens.size(), size_file / 1048576.0, (ggml_time_us() - t_start) / 1000000.0,
+            size_file / 1048576.0 / ((ggml_time_us() - t_start) / 1000000.0), name.c_str());
 
     return true;
 }
@@ -1319,6 +1321,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     }
 
 
+    const int64_t t_read_done = ggml_time_us();
+
     // an empty erase gives a mutable iterator to the same entry, its prompt is moved out below
     const auto it_best = states.erase(it_found, it_found);
 
@@ -1340,6 +1344,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
 
         const int64_t t_start = ggml_time_us();
+        int64_t t_read = t_read_done;
 
         {
             const auto & data = it_best->data.main;
@@ -1358,6 +1363,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                     SRV_WRN("%s", "excluding this prefix for the rest of the session, the next best match will be used\n");
                     disk->quarantine(it_best->disk_from);
                 }
+                states.erase(it_best);
 
                 return false;
             }
@@ -1380,6 +1386,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
 
         SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
+        SRV_INF("lcp_disk: restored %zu tokens, read %.2f s, applied %.2f s\n",
+                it_best->prompt.tokens.size(), (t_read - t_start) / 1000000.0, (ggml_time_us() - t_read) / 1000000.0);
         if (it_best == it_disk && !disk_size.empty()) {
             SRV_INF("selected disk prefix: %s\n", disk_size.c_str());
         }

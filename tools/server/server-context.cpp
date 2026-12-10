@@ -388,8 +388,10 @@ struct server_slot {
         // saving replaces the disk prefix this prompt was restored from
         cur->disk_from = disk_src;
 
+        const int64_t t_ser = ggml_time_us();
         const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        SRV_INF("serialized prompt state, %.1f MiB in %.2f s\n", cur_size / 1048576.0, (ggml_time_us() - t_ser) / 1000000.0);
         if (n_tgt != cur_size_tgt || n_dft != cur_size_dft) {
             SLT_ERR(*this, "%s", "failed to save complete prompt state\n");
             prompt_cache.states.pop_back();
@@ -1213,6 +1215,7 @@ private:
         }
 
         srv_stages().banner("31", "MAIN LOOP : SHUTDOWN - CACHE FLUSH TO DISK");
+        const int64_t t_flush = ggml_time_us();
 
         for (auto & slot : slots) {
             if (!slot.is_processing()) {
@@ -1226,6 +1229,7 @@ private:
         }
 
         prompt_cache->flush_to_disk();
+        SRV_INF("cache flush to disk took %.2f s\n", (ggml_time_us() - t_flush) / 1000000.0);
     }
 
     void destroy() {
@@ -1992,13 +1996,15 @@ private:
         const int64_t t_start = ggml_time_us();
 
         slot.prompt_save(*prompt_cache);
+        const int64_t t_save = ggml_time_us();
 
         const auto lora = get_task_lora(task);
 
         // the lineage key carries over across turns, only a restore replaces it
         bool draft_dropped = false;
         std::string src_key;
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora, params_base.cache_disk_force_read, &draft_dropped, &src_key)) {
+        bool loaded = slot.prompt_load(*prompt_cache, task.tokens, lora, params_base.cache_disk_force_read, &draft_dropped, &src_key);
+        if (!loaded) {
             slot.prompt_clear();
 
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
@@ -2008,9 +2014,14 @@ private:
 
                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
 
-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora, params_base.cache_disk_force_read, &draft_dropped, &src_key)) {
-                    slot.prompt_clear();
-                }
+                loaded = slot.prompt_load(*prompt_cache, task.tokens, lora, params_base.cache_disk_force_read, &draft_dropped, &src_key);
+            }
+        }
+        if (!loaded) {
+            // a failed candidate was quarantined or dropped, the next best match can still apply
+            SLT_INF(slot, "%s", "retrying prompt restore with the next best match\n");
+            if (!slot.prompt_load(*prompt_cache, task.tokens, lora, params_base.cache_disk_force_read, &draft_dropped, &src_key)) {
+                slot.prompt_clear();
             }
         }
         if (!src_key.empty()) {
@@ -2021,10 +2032,11 @@ private:
             // the draft works with an empty context, it catches up within a few generated tokens
             SRV_INF("%s", "draft state dropped, speculative decoding continues with a cold draft\n");
         }
+        SRV_INF("prompt cache update: save %.2f ms, load %.2f ms\n", (t_save - t_start) / 1000.0, (ggml_time_us() - t_save) / 1000.0);
 
         prompt_cache->update();
 
-        SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+        SRV_TRC("prompt cache update took %.2f ms total\n", (ggml_time_us() - t_start) / 1000.0);
     }
 
     // return true if at least one slot has been cleared
@@ -4485,7 +4497,17 @@ private:
                     // truncate any tokens that are beyond n_past for this slot
                     const llama_pos p0 = slot.prompt.tokens.pos_next();
 
-                    SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
+                    {
+                        static thread_local int64_t t_prev_chunk = 0;
+                        static thread_local int   n_prev_tokens  = 0;
+                        const int64_t t_now = ggml_time_us();
+                        const int dt  = t_prev_chunk > 0 ? int((t_now - t_prev_chunk) / 1000) : 0;
+                        const int inc = slot.prompt.n_tokens() - n_prev_tokens;
+                        SLT_INF(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)%s\n", slot.prompt.n_tokens(), p0,
+                                dt > 0 ? string_format(" (+%d tok in %d ms, %d tok/s)", inc, dt, inc * 1000 / dt).c_str() : "");
+                        t_prev_chunk = t_now;
+                        n_prev_tokens  = slot.prompt.n_tokens();
+                    }
 
                     slot.mem.seq_rm(slot.id, p0, -1);
 
