@@ -2020,10 +2020,12 @@ private:
                 loaded = slot.prompt_load(*prompt_cache, task.tokens, lora, params_base.cache_disk_force_read, &draft_dropped, &src_key);
             }
         }
-        if (!loaded) {
-            // a failed candidate was quarantined or dropped, the next best match can still apply
+        // every failed candidate is quarantined, keep walking the list until a valid prefix applies
+        int attempts_left = prompt_cache->disk ? int(prompt_cache->disk->get_entries().size()) : 0;
+        while (!loaded && attempts_left-- > 0) {
             SLT_INF(slot, "%s", "retrying prompt restore with the next best match\n");
-            if (!slot.prompt_load(*prompt_cache, task.tokens, lora, params_base.cache_disk_force_read, &draft_dropped, &src_key)) {
+            loaded = slot.prompt_load(*prompt_cache, task.tokens, lora, params_base.cache_disk_force_read, &draft_dropped, &src_key);
+            if (!loaded) {
                 slot.prompt_clear();
             }
         }
@@ -4507,7 +4509,7 @@ private:
                         const int dt  = t_prev_chunk > 0 ? int((t_now - t_prev_chunk) / 1000) : 0;
                         const int inc = slot.prompt.n_tokens() - n_prev_tokens;
                         SLT_INF(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)%s\n", slot.prompt.n_tokens(), p0,
-                                dt > 0 ? string_format(" (+%d tok in %d ms, %d tok/s)", inc, dt, inc * 1000 / dt).c_str() : "");
+                                dt > 0 && inc > 0 ? string_format(" (+%d tok in %d ms, %d tok/s)", inc, dt, inc * 1000 / dt).c_str() : "");
                         t_prev_chunk = t_now;
                         n_prev_tokens  = slot.prompt.n_tokens();
                     }
