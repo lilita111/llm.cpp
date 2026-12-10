@@ -39,14 +39,15 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
-    const layer_filter_cb & filter_idx) :
+    const layer_filter_cb & filter_idx,
+                     bool   force_mtp_off) :
     llama_memory_hybrid(
         model,
         no_alloc,
         type_k, type_v, v_trans, kv_size, n_swa, swa_type,
         type_r, type_s, rs_size,
         n_seq_max, n_rs_seq, rs_replay, offload, unified,
-        filter_attn, filter_recr),
+        filter_attn, filter_recr, force_mtp_off),
     hparams_idx(model.hparams),
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
         // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
@@ -267,6 +268,7 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
     // [TAG_HYBRID_IDX_SINFO]
     // the indexer restore adopts the attention cache's layout instead of searching for cells of its own
     // two find_slot calls agree only while both caches see the same occupancy, which a restore cannot promise
+    restore_rewind = 0;
     llama_kv_cache::slot_info_vec_t sinfos_attn;
 
     try {
@@ -284,6 +286,25 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
             }
         }
 
+        restore_rewind = get_mem_recr()->get_restore_rewind();
+        if (restore_rewind > 0) {
+            rewind_attention(*get_mem_attn(), seq_id);
+            if (mem_idx) {
+                if (seq_id >= 0) {
+                    const llama_pos p0 = get_mem_recr()->seq_pos_max(seq_id) + 1;
+                    mem_idx->seq_rm(seq_id, p0, -1);
+                    mem_idx_stale_set(seq_id, p0);
+                } else {
+                    const auto & pos = get_mem_recr()->get_restore_rewind_pos();
+                    for (size_t s = 0; s < pos.size(); ++s) {
+                        if (pos[s] >= 0) {
+                            mem_idx->seq_rm((llama_seq_id) s, pos[s] + 1, -1);
+                            mem_idx_stale_set((llama_seq_id) s, pos[s] + 1);
+                        }
+                    }
+                }
+            }
+        }
     } catch (...) {
         // a half-restored context is the one state the indexer cannot fix by itself: attention holds new cells, the indexer old ones
         // drop what was being restored from all of them, which is a state they do agree on.

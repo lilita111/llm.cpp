@@ -356,6 +356,9 @@ struct server_slot {
     // mutable: prompt_save is const, the lineage key still advances with every save
     mutable std::string disk_src;
 
+    // set before prompt cache update, used for the TTFT profile line
+    int64_t t_task_recv = 0;
+
     bool prompt_save(server_prompt_cache & prompt_cache, bool persist = false) const {
         if (prompt.tokens.size() == 0) {
             return false;
@@ -1769,7 +1772,11 @@ private:
                 prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
                         params_base.cache_disk_path, disk_compat, cache_quant, limit_size,
                         mctx != nullptr, model_name, params_base.cache_disk_per_model, params_base.cache_disk_force_read, disk_config,
-                        params_base.cache_force_load, !is_resume);
+                        params_base.cache_force_load, !is_resume, params_base.force_mtp_off);
+
+                if (params_base.force_mtp_off && params_base.speculative.need_n_rs_seq() == 0) {
+                    SRV_INF("%s", "--force-mtp-off enabled: rs_replay disk prefixes will be converted on load\n");
+                }
             }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
@@ -3219,6 +3226,7 @@ private:
                     }
 
                     // the task is not deferred past this point
+                    slot->t_task_recv = ggml_time_us();
                     if (plan.update_cache && prompt_cache) {
                         update_prompt_cache(*slot, task);
                     }
@@ -5059,6 +5067,9 @@ private:
                 slot.stats.update_prompt_last();
                 slot.t_print_last = t_now;
                 slot.n_gen_last = 0;
+                SLT_INF(slot, "TTFT: %.2f ms total (cache+prefill+sample), %.2f ms prefill-only | prompt=%d cached=%" PRIu64 " processed=%" PRIu64 "\n",
+                        (t_now - slot.t_task_recv) / 1000.0, slot.stats.t_prompt_ms(),
+                        slot.task->n_tokens(), slot.stats.n_prompt_cached, slot.stats.n_prompt_processed);
             }
 
             slot.stats.update_gen_last();

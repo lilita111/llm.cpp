@@ -40,7 +40,8 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+                     bool   force_mtp_off = false);
 
     ~llama_memory_hybrid() = default;
 
@@ -77,6 +78,8 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
 
+    uint32_t get_restore_rewind() const override { return restore_rewind; }
+
     //
     // llama_memory_hybrid specific API
     //
@@ -89,6 +92,11 @@ private:
 
     const std::unique_ptr<llama_kv_cache> mem_attn;
     const std::unique_ptr<llama_memory_recurrent> mem_recr;
+
+protected:
+    void rewind_attention(llama_kv_cache & attn, llama_seq_id seq_id);
+
+    uint32_t restore_rewind = 0;
 };
 
 class llama_memory_hybrid_context : public llama_memory_context_i {

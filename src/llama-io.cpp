@@ -9,6 +9,11 @@ void llama_io_write_i::write_string(const std::string & str) {
     write(str.data(), str_size);
 }
 
+const uint8_t * llama_io_read_i::peek(size_t size) {
+    (void) size;
+    return nullptr;
+}
+
 void llama_io_read_i::read_string(std::string & str) {
     uint32_t str_size;
     read(&str_size, sizeof(str_size));

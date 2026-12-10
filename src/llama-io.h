@@ -34,5 +34,8 @@ public:
     // bytes read so far
     virtual size_t n_bytes() = 0;
 
+    // view upcoming bytes without consuming them, nullptr when the reader cannot peek
+    virtual const uint8_t * peek(size_t size);
+
     void read_string(std::string & str);
 };

@@ -1761,6 +1761,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_FORCE_READ").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--force-mtp-off"},
+        "convert disk prefixes saved with MTP (rs_replay) on load into a non-MTP context; trailing uncommitted tokens are re-evaluated (default: disabled)",
+        [](common_params & params) {
+            params.force_mtp_off = true;
+        }
+    ).set_env("LLAMA_ARG_FORCE_MTP_OFF").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-force-load"}, "FILE",
         "load this .cache file on demand, bypassing the index, the compat key and the match guards (repeatable, used with --index-prefixes)",
         [](common_params & params, const std::string & value) {

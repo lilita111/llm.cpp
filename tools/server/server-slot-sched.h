@@ -142,12 +142,14 @@ struct server_prompt_cache_disk {
     // limit_size: in bytes, 0 = no limit
     server_prompt_cache_disk(const std::string & dir, const std::string & compat, const std::string & quant, size_t limit_size, bool has_mtmd,
                              const std::string & model_id, bool per_model, bool force_read, const std::string & config,
-                             const std::vector<std::string> & force_files = {}, bool log_startup = false);
+                             const std::vector<std::string> & force_files = {}, bool log_startup = false, bool force_mtp_off = false);
 
     const std::string & get_model_code() const { return model_code; }
 
     // the config this server was started with, written into new files and shown on restore mismatches
     const std::string & get_config() const { return config; }
+
+    bool get_force_mtp_off() const { return force_mtp_off; }
 
     // the files as of the last operation, another server can change them at any time
     const std::list<server_prompt_cache_disk_entry> & get_entries() const { return entries; }
@@ -209,6 +211,7 @@ private:
     bool has_mtmd;
     bool per_model;
     bool force_read;
+    bool force_mtp_off = false;
 
     // oldest first
     entry_list entries;

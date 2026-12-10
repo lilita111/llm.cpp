@@ -3228,7 +3228,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     /* unified           */ cparams.kv_unified,
                     /* filter_attn       */ std::move(filter_attn),
                     /* filter_recr       */ std::move(filter_recr),
-                    /* filter_idx        */ std::move(filter_idx));
+                    /* filter_idx        */ std::move(filter_idx),
+                    /* force_mtp_off     */ cparams.force_mtp_off);
             } break;
         case LLM_ARCH_MOSHI:
             {
@@ -3538,7 +3539,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
-                            /* filter_idx        */ std::move(filter_idx));
+                            /* filter_idx        */ std::move(filter_idx),
+                            /* force_mtp_off     */ cparams.force_mtp_off);
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,
@@ -3558,7 +3560,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* offload           */ cparams.offload_kqv,
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
-                            /* filter_recr       */ std::move(filter_recr));
+                            /* filter_recr       */ std::move(filter_recr),
+                            /* force_mtp_off     */ cparams.force_mtp_off);
                     }
                 } else {
                     llama_kv_cache::layer_filter_cb filter = nullptr;

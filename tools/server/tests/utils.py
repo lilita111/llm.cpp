@@ -130,6 +130,7 @@ class ServerProcess:
     cache_disk: str | None = None
     save_partial_prefixes: bool = False
     force_read: bool = False
+    force_mtp_off: bool = False
     force_load: list | None = None
     cache_disk_max_size: int | None = None
     override_kv: str | None = None
@@ -328,6 +329,8 @@ class ServerProcess:
             server_args.append("--save-partial-prefixes")
         if self.force_read:
             server_args.append("--cache-force-read")
+        if self.force_mtp_off:
+            server_args.append("--force-mtp-off")
         if self.force_load:
             for f in self.force_load:
                 server_args.extend(["--cache-force-load", f])
