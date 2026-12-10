@@ -623,6 +623,42 @@ def test_cache_disk_lookup_diagnostics_and_draft_skip():
     assert "drft=0.00 MiB (skipped" in log
 
 
+def test_cache_disk_force_mtp_off_rs_seq_mismatch():
+    # a prefix saved with recurrent rollback (rs_seq > 0, e.g. MTP on) is pre-filtered
+    # out on a non-MTP boot unless --force-mtp-off is passed
+    import struct
+
+    server.start()
+    process_prompt(PROMPT_A)
+    server.stop()
+
+    files = cache_files()
+    assert len(files) == 1
+    path = files[0]
+    with open(path, "rb") as fh:
+        data = fh.read()
+
+    size_config = struct.unpack_from("<Q", data, 64)[0]
+    assert size_config > 0
+    config = data[len(data) - size_config:].decode()
+    assert " rs_seq=0" in config
+    config = config.replace(" rs_seq=0", " rs_seq=4")
+    with open(path, "wb") as fh:
+        fh.write(data[:len(data) - size_config] + config.encode())
+
+    # without the flag the rs_seq mismatch marks the entry incompatible
+    server.start()
+    process_prompt(PROMPT_A)
+    assert TAG_DISK_LOAD not in read_log()
+    server.stop()
+
+    server.force_mtp_off = True
+    server.start()
+    timings = process_prompt(PROMPT_A)
+    assert TAG_DISK_LOAD in read_log()
+    assert timings["cache_n"] == len(PROMPT_A) - 1
+
+
 def test_cache_disk_update_chain_within_run():
     # every save in a run replaces the previous file of the lineage, not just the first
     server.save_partial_prefixes = True

@@ -204,12 +204,15 @@ static std::string config_field(const std::string & config, const char * key) {
 
 // the load-bearing fields must match: pool count, context size, kv types, recurrent rollback depth
 // draft presence is not checked: unused draft blobs are skipped on read, a missing draft starts cold
-static bool config_compatible(const std::string & saved, const std::string & current) {
+static bool config_compatible(const std::string & saved, const std::string & current, bool force_mtp_off = false) {
     if (saved.empty()) {
         return true; // older files carry no config, the runtime quarantine covers them
     }
     // a field missing in an older config line is a wildcard, it cannot speak to the difference
     for (const char * field : {"arch=", "slots=", "n_ctx=", "kv_unified=", "cache_k=", "cache_v=", "rs_seq="}) {
+        if (force_mtp_off && strcmp(field, "rs_seq=") == 0 && config_field(current, field) == "0") {
+            continue; // rs_replay blobs are converted on load into the non-MTP context
+        }
         const std::string val = config_field(saved, field);
         if (!val.empty() && val != config_field(current, field)) {
             return false;
@@ -374,10 +377,11 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
 
 server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, const std::string & compat, const std::string & quant, size_t limit_size, bool has_mtmd,
                                                    const std::string & model_id, bool per_model, bool force_read, const std::string & config,
-                                                   const std::vector<std::string> & force_files, bool log_startup)
+                                                   const std::vector<std::string> & force_files, bool log_startup, bool force_mtp_off)
         : dir(dir), model_code("model-" + hash_sha256_hex(model_id.data(), model_id.size()).substr(0, 32)),
           compat(compat), quant(quant), config(config), force_files(force_files),
-          limit_size(limit_size), has_mtmd(has_mtmd), per_model(per_model), force_read(force_read), lock((this->dir / ".lock").string()) {
+          limit_size(limit_size), has_mtmd(has_mtmd), per_model(per_model), force_read(force_read), force_mtp_off(force_mtp_off),
+          lock((this->dir / ".lock").string()) {
     server_cache_disk_lock guard(lock);
     if (guard.acquired) {
         refresh();
@@ -527,7 +531,7 @@ void server_prompt_cache_disk::refresh() {
                         in.seekg((std::streamoff) entry.size - (std::streamoff) header.size_config);
                         entry.saved_config.resize(header.size_config);
                         read_bytes(in, entry.saved_config.data(), header.size_config);
-                        entry.incompatible = !config_compatible(entry.saved_config, config);
+                        entry.incompatible = !config_compatible(entry.saved_config, config, force_mtp_off);
                     }
                 } catch (const std::exception & e) {
                     SRV_WRN("removing '%s': %s\n", name.c_str(), e.what());
@@ -1562,6 +1566,26 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 states.erase(it_best);
 
                 return false;
+            }
+
+            const uint32_t rewound = llama_context_get_restore_rewind(ctx_tgt);
+            if (rewound > 0) {
+                size_t n_keep = rewound < it_best->prompt.tokens.size() ? it_best->prompt.tokens.size() - rewound : 0;
+                if (it_best->prompt.tokens.has_mtmd) {
+                    // keep_first rejects a cut inside a media chunk; rewind to its start instead
+                    const auto & toks = it_best->prompt.tokens.get_tokens();
+                    while (n_keep > 0 && n_keep < toks.size() && toks[n_keep - 1] == LLAMA_TOKEN_NULL && toks[n_keep] == LLAMA_TOKEN_NULL) {
+                        --n_keep;
+                    }
+                }
+                SRV_INF("--force-mtp-off: rewound %u uncommitted pending tokens, re-evaluating from token %zu\n", rewound, n_keep);
+                it_best->prompt.tokens.keep_first(n_keep);
+                lcp_best = std::min<int>(lcp_best, (int) n_keep);
+            }
+            if (llama_n_rs_seq(ctx_tgt) == 0 && disk && disk->get_force_mtp_off() &&
+                    config_field(it_best->saved_config, "rs_seq=") != "0" && !it_best->prompt.checkpoints.empty()) {
+                SRV_INF("--force-mtp-off: dropping %zu checkpoints in the old rs_replay format\n", it_best->prompt.checkpoints.size());
+                it_best->prompt.checkpoints.clear();
             }
         }
 

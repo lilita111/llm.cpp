@@ -156,6 +156,9 @@ struct llama_memory_i {
 
     virtual void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const = 0;
     virtual void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) = 0;
+
+    // trailing tokens dropped by the last state_read() when converting an rs_replay state
+    virtual uint32_t get_restore_rewind() const { return 0; }
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;
