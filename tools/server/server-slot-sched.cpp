@@ -421,7 +421,11 @@ void server_prompt_cache_disk::lcp_index(const std::string & model_id) const {
     SRV_DBG("lcp_disk: eligible=%zu incompatible=%zu foreign=%zu listed=%zu\n", n_eligible, n_incompatible, n_foreign, entries.size());
     for (const auto & entry : entries) {
         if (entry.incompatible) {
-            const fs::path rel = entry.quant.empty() ? entry.model_code / entry.name : entry.model_code / entry.quant / entry.name;
+            fs::path rel(entry.model_code);
+            if (!entry.quant.empty()) {
+                rel /= entry.quant;
+            }
+            rel /= entry.name;
             SRV_DBG("lcp_disk: invalid for this config: '%s' (saved: %s)\n", rel.string().c_str(),
                     entry.saved_config.empty() ? "unknown - older format" : entry.saved_config.c_str());
         }
