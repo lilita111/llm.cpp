@@ -159,6 +159,9 @@ private:
     // removes the entry with this key, the file included; used to replace restored prefixes in place
     bool remove_by_key(const std::string & key);
 
+    // marks the entry as unusable for this process, the file stays on disk
+    void quarantine(const std::string & key);
+
     // reads the directory again, the lock must be held
     void refresh();
 

@@ -696,6 +696,25 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
     return true;
 }
 
+void server_prompt_cache_disk::quarantine(const std::string & key) {
+    const auto p1 = key.find('/');
+    const auto p2 = key.find('/', p1 + 1);
+    if (p1 == std::string::npos || p2 == std::string::npos) {
+        return;
+    }
+    const std::string code = key.substr(0, p1);
+    const std::string q    = key.substr(p1 + 1, p2 - p1 - 1);
+    const std::string name = key.substr(p2 + 1);
+
+    for (auto & entry : entries) {
+        if (entry.model_code == code && entry.quant == q && entry.name == name) {
+            entry.n_tokens = 0;
+            entry.hashes.clear();
+            return;
+        }
+    }
+}
+
 bool server_prompt_cache_disk::remove_by_key(const std::string & key) {
     const auto p1 = key.find('/');
     const auto p2 = key.find('/', p1 + 1);
@@ -1334,6 +1353,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                     SRV_ERR("%s", "prefix config: unknown (saved by an older version)\n");
                 } else {
                     SRV_ERR("prefix config: %s\n", it_best->saved_config.c_str());
+                }
+                if (!it_best->disk_from.empty()) {
+                    SRV_WRN("excluding this prefix for the rest of the session, the next best match will be used\n");
+                    disk->quarantine(it_best->disk_from);
                 }
 
                 return false;
