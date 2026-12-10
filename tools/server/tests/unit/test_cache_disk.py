@@ -290,7 +290,7 @@ def test_cache_disk_oversize_state():
 
 
 def test_cache_disk_sorted_layout():
-    # new saves are sorted into model-<hash>/<quant>/
+    # new saves are sorted into model-<hash>/<quant>/<config>/
     server.start()
     process_prompt(PROMPT_A)
     server.stop()
@@ -298,9 +298,10 @@ def test_cache_disk_sorted_layout():
     assert len(files) == 1
     rel = os.path.relpath(files[0], cache_dir)
     parts = rel.split(os.sep)
-    assert len(parts) == 3, rel
+    assert len(parts) == 4, rel
     assert parts[0].startswith("model-"), rel
-    assert parts[2].endswith(".cache"), rel
+    assert parts[2].startswith("np1-ctx512-"), rel
+    assert parts[3].endswith(".cache"), rel
 
     # and they restore on the next start
     server.start()
@@ -310,7 +311,7 @@ def test_cache_disk_sorted_layout():
 
 
 def test_cache_disk_unsorted_still_indexed():
-    # a prefix stored without the quant folder (older versions) is still indexed
+    # a prefix stored without the quant and config folders (older versions) is still indexed and sorted
     server.start()
     process_prompt(PROMPT_A)
     server.stop()
@@ -318,15 +319,88 @@ def test_cache_disk_unsorted_still_indexed():
     files = cache_files()
     assert len(files) == 1
     sorted_path = files[0]
-    unsorted_dir = os.path.dirname(os.path.dirname(sorted_path))
-    unsorted_path = os.path.join(unsorted_dir, os.path.basename(sorted_path))
+    model_dir = os.path.dirname(os.path.dirname(os.path.dirname(sorted_path)))
+    unsorted_path = os.path.join(model_dir, os.path.basename(sorted_path))
     shutil.move(sorted_path, unsorted_path)
-    shutil.rmtree(os.path.dirname(sorted_path), ignore_errors=True)
+    shutil.rmtree(os.path.dirname(os.path.dirname(sorted_path)), ignore_errors=True)
 
     server.start()
     timings = process_prompt(PROMPT_A)
     assert TAG_DISK_LOAD in read_log()
     assert timings["cache_n"] == len(PROMPT_A) - 1
+    assert len(cache_files()) == 1
+    assert os.path.dirname(cache_files()[0]) != model_dir
+
+
+def test_cache_disk_invalid_config_sorted_into_folder():
+    # an unsorted prefix whose trailer belongs to another config is moved into that config's folder
+    # and skipped on later scans without reading it, until a matching boot (or --force-mtp-off)
+    import struct
+
+    server.start()
+    process_prompt(PROMPT_A)
+    server.stop()
+
+    sorted_path = cache_files()[0]
+    with open(sorted_path, "rb") as fh:
+        data = fh.read()
+    size_config = struct.unpack_from("<Q", data, 64)[0]
+    config = data[len(data) - size_config:].decode().replace(" rs_seq=0", " rs_seq=4")
+    with open(sorted_path, "wb") as fh:
+        fh.write(data[:len(data) - size_config] + config.encode())
+
+    quant_dir = os.path.dirname(os.path.dirname(sorted_path))
+    shutil.move(sorted_path, os.path.join(quant_dir, os.path.basename(sorted_path)))
+    shutil.rmtree(os.path.dirname(sorted_path), ignore_errors=True)
+
+    server.start()
+    process_prompt(PROMPT_A)
+    log = read_log()
+    assert TAG_DISK_LOAD not in log
+    assert "/np1-ctx512-kf16-vf16-rs4-" in log
+    assert "lcp_disk: config '" in log
+    assert len(cache_files()) == 1
+    assert "-rs4-" in os.path.basename(os.path.dirname(cache_files()[0]))
+    server.stop()
+
+    # second non-MTP boot skips the rs4 folder without re-sorting or reading it
+    server.start()
+    process_prompt(PROMPT_A)
+    log = read_log()
+    assert TAG_DISK_LOAD not in log
+    assert "into config folder" not in log
+    server.stop()
+
+    server.force_mtp_off = True
+    server.start()
+    timings = process_prompt(PROMPT_A)
+    assert TAG_DISK_LOAD in read_log()
+    assert timings["cache_n"] == len(PROMPT_A) - 1
+
+
+def test_cache_disk_unselected_candidate_not_kept_in_ram():
+    # a disk prefix read during lookup that loses to the live slot must be unloaded from the RAM cache
+    server.n_ctx = 4096
+    server.n_slots = 1
+    server.save_partial_prefixes = True
+
+    shared_a = list(range(10, 330))    # 5 blocks
+    shared_b = list(range(330, 394))   # 1 more block shared with the disk entry only
+    tail_c = list(range(394, 458))     # 1 block
+    p_disk = shared_a + shared_b + shared_a + tail_c + shared_b
+    p_live = shared_a + tail_c
+    p_next = shared_a + shared_b + tail_c + shared_a[:256]
+
+    server.start()
+    process_prompt(p_disk)
+    server.stop()
+    assert len(cache_files()) == 1
+
+    server.start()
+    process_prompt(p_live)
+    timings = process_prompt(p_next)
+    assert timings["cache_n"] >= len(shared_a) - 1
+    assert " - cache state: 1 prompts," in read_log()
 
 
 def test_cache_disk_persist_after_response():
