@@ -185,6 +185,28 @@ static void cache_dontneed(const std::filesystem::path & path) {
 #endif
 }
 
+// extract "key=value" from the stored config line
+static std::string config_field(const std::string & config, const char * key) {
+    const size_t pos = config.find(key);
+    if (pos == std::string::npos) {
+        return {};
+    }
+    const size_t start = pos + strlen(key);
+    const size_t end   = config.find(' ', start);
+    return config.substr(start, end == std::string::npos ? end : end - start);
+}
+
+// the load-bearing fields must match: pool count, context size, draft presence
+static bool config_compatible(const std::string & saved, const std::string & current) {
+    if (saved.empty()) {
+        return true; // older files carry no config, the runtime quarantine covers them
+    }
+    return config_field(saved, "slots=")      == config_field(current, "slots=") &&
+           config_field(saved, "n_ctx=")      == config_field(current, "n_ctx=") &&
+           config_field(saved, "kv_unified=") == config_field(current, "kv_unified=") &&
+           (config_field(saved, "draft=").empty() == config_field(current, "draft=").empty());
+}
+
 // stable identity of an entry, used for lineage tracking
 static std::string cache_entry_key(const server_prompt_cache_disk_entry & entry) {
     return entry.model_code + "/" + entry.quant + "/" + entry.name;
@@ -372,6 +394,21 @@ void server_prompt_cache_disk::lcp_index(const std::string & model_id) const {
         n_prefixes += model.prefixes.size();
         total.add(model.storage.logical, model.storage.allocated);
     }
+
+    size_t n_eligible = 0;
+    size_t n_incompatible = 0;
+    size_t n_foreign = 0;
+    for (const auto & entry : entries) {
+        if (entry.incompatible) {
+            n_incompatible++;
+        } else if (entry.n_tokens > 0) {
+            n_eligible++;
+        }
+        if (entry.foreign) {
+            n_foreign++;
+        }
+    }
+    SRV_DBG("lcp_disk: eligible=%zu incompatible=%zu foreign=%zu listed=%zu\n", n_eligible, n_incompatible, n_foreign, entries.size());
     SRV_DBG("total: %zu prefixes, %s\n", n_prefixes, total.describe().c_str());
 }
 
@@ -426,7 +463,15 @@ void server_prompt_cache_disk::refresh() {
                     // a foreign file is validated against the compat key in its own name
                     const std::string file_compat = entry.foreign ? name.substr(0, name.find('-')) : compat;
                     std::ifstream in(file.path(), std::ios::binary);
-                    read_header(in, file_compat, entry);
+                    const auto header = read_header(in, file_compat, entry);
+
+                    // the config trailer of version 2 files tells us upfront if the state can apply here
+                    if (header.version >= 2 && header.size_config > 0 && header.size_config + 4096 < entry.size) {
+                        in.seekg((std::streamoff) entry.size - (std::streamoff) header.size_config);
+                        entry.saved_config.resize(header.size_config);
+                        read_bytes(in, entry.saved_config.data(), header.size_config);
+                        entry.incompatible = !config_compatible(entry.saved_config, config);
+                    }
                 } catch (const std::exception & e) {
                     SRV_WRN("removing '%s': %s\n", name.c_str(), e.what());
                     fs::remove(file.path(), ec);
@@ -748,6 +793,11 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
     SRV_INF("lcp_disk: lookup incoming=%zu entries=%zu min=%zu max=%zu\n", tokens.size(), entries.size(), n_prefix_min, n_tokens_max);
 
     for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if (it->incompatible) {
+            SRV_INF("lcp_disk: '%s' stored under an incompatible config, skipped\n", it->name.c_str());
+            continue;
+        }
+
         if (it->n_tokens > n_tokens_max) {
             SRV_INF("lcp_disk: '%s' stored=%zu - longer than the slot context (%zu), rejected\n", it->name.c_str(), it->n_tokens, n_tokens_max);
             continue;

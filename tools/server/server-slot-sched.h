@@ -104,6 +104,12 @@ struct server_prompt_cache_disk_entry {
     // the file was saved under another compat key, used only as a fallback
     bool foreign = false;
 
+    // the stored config cannot produce a state for this server (e.g. other slots/draft), never selected
+    bool incompatible = false;
+
+    // config line of version 2 files, read from the file trailer at scan time
+    std::string saved_config;
+
     size_t size = 0; // in bytes
     std::filesystem::file_time_type t_used;
 
