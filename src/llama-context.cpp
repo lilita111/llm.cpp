@@ -4751,6 +4751,33 @@ bool llama_get_causal_attn(const llama_context * ctx) {
     return ctx->get_causal_attn();
 }
 
+bool llama_context::begin_prefix_turn(uint32_t count) {
+    if (!get_memory() || count > cparams.n_ctx || cparams.n_seq_max != 1 ||
+            !cparams.flash_attn || model.hparams.is_swa_any() || model.hparams.is_mla()) {
+        return false;
+    }
+    synchronize();
+    llama_memory_clear(get_memory(), true);
+    if (count && !cparams.turn_rows) {
+        cparams.turn_rows = std::make_shared<std::vector<llama_turn_rows>>(2 * model.hparams.n_layer());
+        sched_need_reserve = true;
+    } else if (!count && cparams.turn_rows) {
+        cparams.turn_rows.reset();
+        sched_need_reserve = true;
+    }
+    if (cparams.turn_rows) {
+        for (auto & rows : *cparams.turn_rows) {
+            rows.count = count;
+            rows.data.clear();
+        }
+    }
+    return true;
+}
+
+bool llama_begin_prefix_turn(llama_context * ctx, uint32_t count) {
+    return ctx->begin_prefix_turn(count);
+}
+
 void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
 }

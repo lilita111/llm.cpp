@@ -3507,6 +3507,56 @@ static void build_attn_scale_kv_inputs(
     }
 }
 
+// The normal set_rows nodes still write the whole quantized cache. Capture
+// selected rows from the live projection before quantization loses information.
+// Only the current layer needs a temporary contiguous F16 attention input.
+static void turn_attention_rows(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    auto & rows = *static_cast<llama_turn_rows *>(userdata);
+    const auto * cache = dst->src[0];
+    const auto * cur   = dst->src[1];
+    const auto * idx   = dst->src[2];
+    const int64_t width = cache->ne[0] * cache->ne[1];
+    const int64_t n = cache->ne[2];
+    const int64_t keep = std::min<int64_t>(rows.count, n);
+    GGML_ASSERT(cache->ne[3] == 1 && idx->type == GGML_TYPE_I64);
+    GGML_ASSERT(cur->type == GGML_TYPE_F32 && cur->ne[0]*cur->ne[1] == width);
+    GGML_ASSERT(cur->nb[1] == sizeof(float)*cur->ne[0] && cur->ne[2] == idx->ne[0]);
+    auto * out = static_cast<ggml_fp16_t *>(dst->data);
+    if (ith == 0) {
+        rows.data.resize(rows.count * width);
+        for (int64_t i = 0; i < idx->ne[0]; ++i) {
+            const int64_t row = static_cast<const int64_t *>(idx->data)[i];
+            if (row >= 0 && row < keep) {
+                const auto * x = reinterpret_cast<const float *>(static_cast<const char *>(cur->data) + i*cur->nb[2]);
+                ggml_fp32_to_fp16_row(x, rows.data.data() + row*width, width);
+            }
+        }
+        std::copy_n(rows.data.data(), keep*width, out);
+    }
+    const auto unpack = ggml_get_type_traits(cache->type)->to_float;
+    std::vector<float> tmp(width);
+    for (int64_t i = keep + ith; i < n; i += nth) {
+        unpack(static_cast<const char *>(cache->data) + i*cache->nb[2], tmp.data(), width);
+        ggml_fp32_to_fp16_row(tmp.data(), out + i*width, width);
+    }
+}
+
+static ggml_tensor * turn_attention_input(ggml_context * ctx, ggml_tensor * cache,
+        ggml_tensor * cur, ggml_tensor * idx, llama_turn_rows & rows) {
+    ggml_tensor * args[] = { cache, cur, idx };
+    return ggml_custom_4d(ctx, GGML_TYPE_F16, cache->ne[0], cache->ne[1], cache->ne[2], 1,
+            args, 3, turn_attention_rows, GGML_N_TASKS_MAX, &rows);
+}
+
+void llm_graph_context::apply_turn_prefix(llm_graph_input_attn_kv * inp, ggml_tensor * k_cur, ggml_tensor * v_cur,
+            ggml_tensor * & k, ggml_tensor * & v, int il) const {
+    if (cparams.turn_rows) {
+        auto & rows = *cparams.turn_rows;
+        k = turn_attention_input(ctx0, k, k_cur, inp->get_k_idxs(), rows.at(2*il));
+        v = turn_attention_input(ctx0, v, v_cur, inp->get_v_idxs(), rows.at(2*il + 1));
+    }
+}
+
 ggml_tensor * llm_graph_context::build_attn(
         llm_graph_input_attn_kv * inp,
         ggml_tensor * wo,
@@ -3561,6 +3611,7 @@ ggml_tensor * llm_graph_context::build_attn(
 
         k = mctx_cur->get_k(ctx0, il);
         v = mctx_cur->get_v(ctx0, il);
+        apply_turn_prefix(inp, k_cur, v_cur, k, v, il);
     }
 
     const auto & kq_mask = inp->self_attn_mask.raw;
