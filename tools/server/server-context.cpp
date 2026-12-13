@@ -1325,6 +1325,20 @@ private:
                                         params_base.speculative.types.end(),
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
         const bool has_spec = has_draft || spec_mtp;
+        if (!params.turn_prefix_dir.empty()) {
+            const auto quant = [](ggml_type t) { return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q8_0; };
+            const bool spec = std::any_of(params.speculative.types.begin(), params.speculative.types.end(),
+                    [](auto type) { return type != COMMON_SPECULATIVE_TYPE_NONE; });
+            if (params.n_parallel != 1 || params.n_gpu_layers != 0 || has_spec || spec || has_mmproj ||
+                    params.ctx_shift || params.save_prefixes || !quant(params.cache_type_k) ||
+                    !quant(params.cache_type_v) || params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
+                SRV_ERR("%s", "turn prefixes require -np 1 -ngl 0 -fa on, Q4_0/Q8_0 K and V, no shift, draft, mmproj or snapshot writes\n");
+                return false;
+            }
+            // Serialized sequence states do not include the F16 overlay.
+            params_base.cache_ram_mib = 0;
+            params_base.cache_idle_slots = false;
+        }
 
         if (callback_state) {
             std::vector<std::string> stages = {"text_model"};
@@ -1428,6 +1442,17 @@ private:
         srv_stages().banner("32", "STAGE 3/9 : MODEL LOADED");
 
         vocab = llama_model_get_vocab(model_tgt);
+        if (!params_base.turn_prefix_dir.empty()) {
+            char arch[128] = {};
+            llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch));
+            const std::string name(arch);
+            if ((name != "llama" && name != "qwen2" && name != "qwen3" &&
+                    name != "qwen35" && name != "qwen35moe" && name != "qwen4exp") ||
+                    !llama_begin_prefix_turn(ctx_tgt, 0)) {
+                SRV_ERR("unsupported turn prefix model: %s\n", arch);
+                return false;
+            }
+        }
 
         try {
             decision.init(model_tgt);
@@ -2115,6 +2140,13 @@ private:
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
+        if (!params_base.turn_prefix_dir.empty()) {
+            slot.prompt_clear();
+            if (!llama_begin_prefix_turn(slot.ctx_tgt, task.turn_prefix_count)) {
+                send_error(task, "cannot initialize prefix replay", ERROR_TYPE_INVALID_REQUEST);
+                return false;
+            }
+        }
         auto task_loras = get_task_lora(task);
 
         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
@@ -5578,6 +5610,40 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     meta->logit_bias_eog,
                     data);
 
+            if (!params.turn_prefix_dir.empty() && res_type == TASK_RESPONSE_TYPE_OAI_CHAT) {
+                const auto body = json::parse(req.body);
+                const auto & messages = body.at("messages");
+                std::string query;
+                for (size_t j = messages.size(); j > 0; --j) {
+                    if (json_value(messages.at(j-1), "role", std::string()) != "user") {
+                        continue;
+                    }
+                    const auto & content = messages.at(j-1).at("content");
+                    if (content.is_string()) {
+                        query = content.get<std::string>();
+                    } else if (content.is_array()) {
+                        for (const auto & part : content) {
+                            if (json_value(part, "type", std::string()) == "text") {
+                                query += part.at("text").get<std::string>() + "\n";
+                            }
+                        }
+                    }
+                    break;
+                }
+                const int reserve = task.params.n_predict > 0 ? task.params.n_predict : 1;
+                const int64_t room = int64_t(meta->slot_n_ctx) - int64_t(task.tokens.size()) - reserve;
+                if (room > 0) {
+                    auto ids = server_turn_prefixes(params.turn_prefix_dir,
+                            common_tokenize(ctx_server.vocab, query, false),
+                            std::min<int64_t>(room, params.turn_prefix_budget), llama_vocab_n_tokens(ctx_server.vocab));
+                    if (!ids.empty()) {
+                        task.turn_prefix_count = ids.size();
+                        const auto prompt_ids = task.tokens.get_text_tokens();
+                        ids.insert(ids.end(), prompt_ids.begin(), prompt_ids.end());
+                        task.tokens = server_tokens(ids, false);
+                    }
+                }
+            }
             task.apply_chat_session(chat_session);
 
             task.id_slot = json_value(data, "id_slot", -1);

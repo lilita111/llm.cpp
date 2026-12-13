@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+llama_tokens server_turn_prefixes(const std::string & dir, const llama_tokens & query, size_t budget, int32_t vocab_size);
+
 // which prompt goes to which slot: slot prompt state, prompt cache and slot selection
 
 // what a cached prompt can give to a new prompt

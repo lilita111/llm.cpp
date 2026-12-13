@@ -1,4 +1,5 @@
 #include "server-slot-sched.h"
+#include <set>
 
 #include "common.h"
 #include "hash/hash.h"
@@ -426,7 +427,8 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
     const uint64_t size_hashes = header.n_hashes * sizeof(server_tokens::prefix_hash);
     const uint64_t size_file   = size_header + size_hashes + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints + header.size_config;
 
-    if (header.n_hashes != header.n_tokens / server_tokens::hash_block_size ||
+    if (header.n_hashes > entry.size / sizeof(server_tokens::prefix_hash) ||
+            header.n_hashes != header.n_tokens / server_tokens::hash_block_size ||
             header.size_tokens % sizeof(llama_token) != 0 ||
             size_file != entry.size ||
             make_name(compat, header.hash) != entry.name) {
@@ -441,6 +443,96 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
     }
 
     return header;
+}
+
+llama_tokens server_turn_prefixes(const std::string & dir, const llama_tokens & query, size_t budget, int32_t vocab_size) {
+    if (query.empty() || !budget) {
+        return {};
+    }
+    // Read only the token section. Raw KV tensors have positions and causal
+    // histories that are invalid after composing two independent snapshots.
+    auto read = [&](const fs::path & path) -> llama_tokens {
+        try {
+            if (!is_cache_path(path, fs::file_type::regular)) {
+                return {};
+            }
+            server_prompt_cache_disk_entry entry;
+            entry.name = path.filename().string();
+            entry.size = fs::file_size(path);
+            std::ifstream in(path, std::ios::binary);
+            const auto h = read_header(in, entry.name.substr(0, 16), entry);
+            if (!h.n_tokens || h.n_tokens > budget || h.size_tokens / sizeof(llama_token) > budget + 4) {
+                return {};
+            }
+            llama_tokens packed(h.size_tokens / sizeof(llama_token));
+            read_bytes(in, packed.data(), h.size_tokens);
+            const auto state = server_tokens::deserialize(packed, false);
+            if (state.size() != h.n_tokens || state.get_hash(state.size()) != h.hash) {
+                return {};
+            }
+            auto ids = state.get_text_tokens();
+            for (auto id : ids) {
+                if (id < 0 || id >= vocab_size) {
+                    return {};
+                }
+            }
+            return ids;
+        } catch (const std::exception & e) {
+            SRV_WRN("turn prefix skipped: %s\n", e.what());
+            return {};
+        }
+    };
+
+    using pair = std::pair<llama_token, llama_token>;
+    const auto pairs = [](const llama_tokens & ids) {
+        std::set<pair> result;
+        for (size_t i = 1; i < ids.size(); ++i) {
+            result.emplace(ids[i-1], ids[i]);
+        }
+        return result;
+    };
+    const auto wanted = pairs(query);
+    struct candidate {
+        size_t score;
+        fs::path path;
+    };
+    std::vector<candidate> ranked;
+    for (const auto & file : fs::recursive_directory_iterator(dir)) {
+        if (!std::regex_match(file.path().filename().string(), re_file_name)) {
+            continue;
+        }
+        auto ids = read(file.path());
+        size_t score = 0;
+        if (query.size() == 1) {
+            score = std::find(ids.begin(), ids.end(), query.front()) != ids.end();
+        } else {
+            for (const auto & p : pairs(ids)) {
+                score += wanted.count(p);
+            }
+        }
+        if (score) {
+            ranked.push_back({score, file.path()});
+        }
+    }
+    std::sort(ranked.begin(), ranked.end(), [](const candidate & a, const candidate & b) {
+        return a.score != b.score ? a.score > b.score : a.path < b.path;
+    });
+    llama_tokens result;
+    std::set<std::string> hashes;
+    for (const auto & item : ranked) {
+        auto ids = read(item.path);
+        if (ids.empty() || ids.size() > budget - result.size() ||
+                !hashes.insert(item.path.filename().string().substr(17)).second) {
+            continue;
+        }
+        result.insert(result.end(), ids.begin(), ids.end());
+        if (result.size() == budget) {
+            break;
+        }
+    }
+    SRV_INF("turn prefixes: matched=%zu selected=%zu replay=%zu budget=%zu\n",
+            ranked.size(), hashes.size(), result.size(), budget);
+    return result;
 }
 
 server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, const std::string & compat, const std::string & quant, size_t limit_size, bool has_mtmd,
@@ -697,7 +789,7 @@ void server_prompt_cache_disk::refresh() {
                     scan_file(child, code, "", "", false);
                 }
             }
-        } else if (!is_cache_path(file.path(), fs::file_type::directory)) {
+        } else if (!per_model && !is_cache_path(file.path(), fs::file_type::directory)) {
             scan_file(file, "", "", "", false);
         }
     }

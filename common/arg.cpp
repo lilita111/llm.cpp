@@ -1713,6 +1713,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--turn-prefix-dir"}, "PATH",
+        "replay relevant trusted text snapshots in F16 on each chat request (single-slot CPU)",
+        [](common_params & params, const std::string & value) {
+            if (!fs_is_directory(value)) {
+                throw std::invalid_argument("not a directory: " + value);
+            }
+            params.turn_prefix_dir = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--turn-prefix-budget"}, "N",
+        "maximum replay tokens per chat request (default: 2048)",
+        [](common_params & params, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument("positive token budget required");
+            }
+            params.turn_prefix_budget = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--index-prefixes", "--save-prefixes"},
         "save and reuse token prefixes on disk (default: disabled, requires --cache-disk PATH and the RAM prompt cache)",
         [](common_params & params) {

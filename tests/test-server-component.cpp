@@ -275,6 +275,8 @@ static void test_server_prompt_cache_disk(testing & t) {
     const fs::path dir = fs::temp_directory_path() / ("test-server-cache-disk-" + std::to_string(std::random_device{}()));
     fs::create_directories(dir);
 
+    const std::string quant    = "Q4_0";
+    const std::string config   = "arch=llama slots=1 n_ctx=8192 kv_unified=0 cache_k=f16 cache_v=f16 rs_seq=0";
     const std::string compat   = "0123456789abcdef";
     const auto        state    = make_cache_state(n_tok, 1, 1000);
     const auto &      tokens   = state.prompt.tokens;
@@ -289,19 +291,19 @@ static void test_server_prompt_cache_disk(testing & t) {
     }
 
     {
-        server_prompt_cache_disk disk(dir.string(), compat, 0, false, "a", false);
+        server_prompt_cache_disk disk(dir.string(), compat, quant, 0, false, "a", false, false, config);
         t.assert_equal("empty dir", (size_t) 0, disk.get_entries().size());
         t.assert_true("save", disk.save(state));
         t.assert_true("save again", disk.save(state));
         t.assert_equal("one file", (size_t) 1, disk.get_entries().size());
         const auto & entry = disk.get_entries().front();
         t.assert_equal("model code", disk.get_model_code(), entry.model_code);
-        t.assert_equal("size", (size_t) fs::file_size(dir / entry.model_code / entry.name), disk.size());
+        t.assert_equal("size", (size_t) fs::file_size(dir / entry.rel_path()), disk.size());
     }
 
     {
         // the files are found again after a restart
-        server_prompt_cache_disk disk(dir.string(), compat, 0, false, "a", false);
+        server_prompt_cache_disk disk(dir.string(), compat, quant, 0, false, "a", false, false, config);
         t.assert_equal("scan", (size_t) 1, disk.get_entries().size());
 
         const auto & entry = disk.get_entries().front();
@@ -333,6 +335,12 @@ static void test_server_prompt_cache_disk(testing & t) {
         // same length, other last token: both are kept
         t.assert_true("save other", disk.save(make_cache_state(n_tok, 2, 1000)));
         t.assert_equal("two files", (size_t) 2, disk.get_entries().size());
+        const auto replay = server_turn_prefixes(dir.string(), {100, 101}, 2*n_tok, 1000);
+        t.assert_equal("two matching snapshots", 2*n_tok, replay.size());
+        t.assert_true("two distinct tails", replay.at(n_tok-1) != replay.back());
+        t.assert_equal("whole snapshot budget", n_tok, server_turn_prefixes(dir.string(), {100, 101}, 2*n_tok-1, 1000).size());
+        t.assert_true("no match", server_turn_prefixes(dir.string(), {101, 100}, 2*n_tok, 1000).empty());
+        t.assert_true("reject out-of-vocabulary", server_turn_prefixes(dir.string(), {100, 101}, 2*n_tok, 110).empty());
 
         // a longer prompt is kept together with the prompts that are its prefix
         auto longer = make_cache_state(n_tok, 1, 1000);
@@ -347,44 +355,45 @@ static void test_server_prompt_cache_disk(testing & t) {
         const fs::path path_other = dir / "notes.cache";
         std::ofstream(path_other) << "not a cache file";
 
-        // another model sees the files but cannot use them
-        server_prompt_cache_disk disk(dir.string(), "fedcba9876543210", 0, false, "b", false);
+        // compatible snapshots remain indexed under a foreign key
+        server_prompt_cache_disk disk(dir.string(), "fedcba9876543210", quant, 0, false, "b", false, false, config);
         t.assert_equal("other compat, files", (size_t) 3, disk.get_entries().size());
-        t.assert_equal("other compat, n_tokens", (size_t) 0, disk.get_entries().front().n_tokens);
+        for (const auto & entry : disk.get_entries()) {
+            t.assert_true("foreign key", entry.foreign);
+            t.assert_true("foreign tokens indexed", entry.n_tokens >= n_tok);
+        }
         t.assert_true("other compat, size", disk.size() > 2000);
         t.assert_true("file name", string_starts_with(disk.get_entries().front().name, "0123456789abcdef-") && string_ends_with(disk.get_entries().front().name, ".cache"));
     }
 
     {
-        // room for two files of this size
-        server_prompt_cache_disk disk(dir.string(), compat, 4000, false, "a", false);
-        const auto & entry = disk.get_entries().front();
-        const fs::path path_oldest = dir / entry.model_code / entry.name;
-
-        t.assert_true("save over the limit", disk.save(make_cache_state(n_tok, 4, 1000)));
-        t.assert_equal("oldest removed", (size_t) 2, disk.get_entries().size());
-        t.assert_true("oldest file removed", !fs::exists(path_oldest));
+        // A full cache refuses new writes and preserves existing prefixes.
+        server_prompt_cache_disk disk(dir.string(), compat, quant, 4000, false, "a", false, false, config);
+        t.assert_true("save over the limit", !disk.save(make_cache_state(n_tok, 4, 1000)));
+        t.assert_equal("all prefixes retained", (size_t) 3, disk.get_entries().size());
+        for (const auto & entry : disk.get_entries()) {
+            t.assert_true("prefix file retained", fs::exists(dir / entry.rel_path()));
+        }
         t.assert_true("too large", !disk.save(make_cache_state(n_tok, 5, 5000)));
     }
 
     {
         // a broken file is removed
-        server_prompt_cache_disk disk(dir.string(), compat, 0, false, "a", false);
+        server_prompt_cache_disk disk(dir.string(), compat, quant, 0, false, "a", false, false, config);
         const auto & entry = disk.get_entries().front();
-        const fs::path path = dir / entry.model_code / entry.name;
+        const fs::path path = dir / entry.rel_path();
         fs::resize_file(path, fs::file_size(path) - 1);
 
         // the other file matches the same prompt and is loaded in its place
         server_prompt_cache_state loaded;
         t.assert_true("load with a broken file", disk.load(tokens, 0, 100000, loaded));
-        t.assert_equal("broken file removed", (size_t) 1, disk.get_entries().size());
+        t.assert_equal("broken file removed", (size_t) 2, disk.get_entries().size());
         t.assert_true("broken file deleted", !fs::exists(path));
 
-        const auto & entry_last = disk.get_entries().front();
-        const fs::path path_last = dir / entry_last.model_code / entry_last.name;
+        const fs::path path_last = dir / disk.get_entries().front().rel_path();
         fs::resize_file(path_last, fs::file_size(path_last) - 1);
-        server_prompt_cache_disk disk_new(dir.string(), compat, 0, false, "a", false);
-        t.assert_equal("broken file removed by the scan", (size_t) 0, disk_new.get_entries().size());
+        server_prompt_cache_disk disk_new(dir.string(), compat, quant, 0, false, "a", false, false, config);
+        t.assert_equal("broken file removed by the scan", (size_t) 1, disk_new.get_entries().size());
     }
 
     t.assert_true("other file is kept", fs::exists(dir / "notes.cache"));
@@ -394,29 +403,26 @@ static void test_server_prompt_cache_disk(testing & t) {
         fs::remove_all(dir);
         fs::create_directories(dir);
 
-        server_prompt_cache_disk disk_a(dir.string(), compat, 0, false, "a", false);
-        server_prompt_cache_disk disk_b(dir.string(), "fedcba9876543210", 4000, false, "b", false);
+        server_prompt_cache_disk disk_a(dir.string(), compat, quant, 0, false, "a", false, false, config);
+        server_prompt_cache_disk disk_b(dir.string(), "fedcba9876543210", quant, 4000, false, "b", false, false, config);
 
         t.assert_true("shared, save a", disk_a.save(make_cache_state(n_tok, 1, 1000)));
         const auto & entry = disk_a.get_entries().front();
-        const fs::path path_oldest = dir / entry.model_code / entry.name;
-        // Make the order explicit on filesystems that give consecutive writes the same timestamp.
-        fs::last_write_time(path_oldest, fs::file_time_type::clock::now() - std::chrono::seconds(2));
+        const fs::path path_oldest = dir / entry.rel_path();
         t.assert_true("shared, save a again", disk_a.save(make_cache_state(n_tok, 2, 1000)));
 
-        // b sees the files of a and removes the oldest one to stay under its limit
-        t.assert_true("shared, save b", disk_b.save(make_cache_state(n_tok, 3, 1000)));
-        t.assert_equal("shared, b sees all files", (size_t) 2, disk_b.get_entries().size());
-        t.assert_true("shared, oldest file removed", !fs::exists(path_oldest));
+        // Both models count towards the same limit. Free space manually and retry.
+        const auto state_3 = make_cache_state(n_tok, 3, 1000);
+        t.assert_true("shared, limit reached", !disk_b.save(state_3));
+        t.assert_equal("shared, b sees both files", (size_t) 2, disk_b.get_entries().size());
+        t.assert_true("shared, remove first file", fs::remove(path_oldest));
+        t.assert_true("shared, retry save b", disk_b.save(state_3));
 
-        // a finds out when it looks for the removed prompt, the other one is still there
-        const auto state_1 = make_cache_state(n_tok, 1, 1000);
         const auto state_2 = make_cache_state(n_tok, 2, 1000);
         server_prompt_cache_state loaded;
-        t.assert_true("shared, removed prompt", !disk_a.load(state_1.prompt.tokens, n_tok - 1, 100000, loaded));
-        t.assert_equal("shared, a sees all files", (size_t) 2, disk_a.get_entries().size());
         t.assert_true("shared, kept prompt", disk_a.load(state_2.prompt.tokens, 0, 100000, loaded));
-        t.assert_equal("shared, kept prompt tokens", n_tok, loaded.prompt.tokens.get_common_prefix(state_2.prompt.tokens));
+        t.assert_equal("shared, a sees all files", (size_t) 2, disk_a.get_entries().size());
+        t.assert_true("shared, removed file absent", !disk_a.has_exact(tokens));
 
         // a file left by a killed server is removed
         const fs::path path_tmp = path_oldest.string() + ".tmp";
@@ -427,31 +433,31 @@ static void test_server_prompt_cache_disk(testing & t) {
 
     {
         const fs::path dir_models = dir / "models";
-        server_prompt_cache_disk disk_a(dir_models.string(), compat, 0, false, "a", false);
-        server_prompt_cache_disk disk_b(dir_models.string(), compat, 0, false, "b", false);
+        server_prompt_cache_disk disk_a(dir_models.string(), compat, quant, 0, false, "a", false, false, config);
+        server_prompt_cache_disk disk_b(dir_models.string(), compat, quant, 0, false, "b", false, false, config);
         t.assert_true("model a saves", disk_a.save(state));
         const auto & entry = disk_a.get_entries().front();
-        const fs::path path_a = dir_models / entry.model_code / entry.name;
+        const fs::path path_a = dir_models / entry.rel_path();
 
         t.assert_true("distinct model codes", disk_a.get_model_code() != disk_b.get_model_code());
         server_prompt_cache_state loaded;
         t.assert_true("shared lookup finds a new file from model a", disk_b.load(tokens, 0, 100000, loaded));
 
-        server_prompt_cache_disk strict_b(dir_models.string(), compat, 0, false, "b", true);
+        server_prompt_cache_disk strict_b(dir_models.string(), compat, quant, 0, false, "b", true, false, config);
         t.assert_true("per-model lookup excludes model a", !strict_b.load(tokens, 0, 100000, loaded));
         t.assert_true("model b saves", strict_b.save(state));
-        const fs::path path_b = dir_models / strict_b.get_model_code() / path_a.filename();
+        const fs::path path_b = dir_models / strict_b.get_model_code() / entry.quant / entry.config_dir / path_a.filename();
         t.assert_true("both models store the same prompt separately", fs::exists(path_a) && fs::exists(path_b));
 
-        server_prompt_cache_disk reopened_b(dir_models.string(), compat, 0, false, "b", true);
+        server_prompt_cache_disk reopened_b(dir_models.string(), compat, quant, 0, false, "b", true, false, config);
         t.assert_true("per-model lookup finds own cache after reopening", reopened_b.load(tokens, 0, 100000, loaded));
 
         const fs::path dir_legacy = dir / "legacy";
         fs::create_directory(dir_legacy);
         fs::copy_file(path_a, dir_legacy / path_a.filename());
-        server_prompt_cache_disk legacy_shared(dir_legacy.string(), compat, 0, false, "a", false);
+        server_prompt_cache_disk legacy_shared(dir_legacy.string(), compat, quant, 0, false, "a", false, false, config);
         t.assert_true("shared lookup includes flat files", legacy_shared.load(tokens, 0, 100000, loaded));
-        server_prompt_cache_disk legacy_strict(dir_legacy.string(), compat, 0, false, "a", true);
+        server_prompt_cache_disk legacy_strict(dir_legacy.string(), compat, quant, 0, false, "a", true, false, config);
         t.assert_true("per-model lookup excludes flat files", !legacy_strict.load(tokens, 0, 100000, loaded));
     }
 

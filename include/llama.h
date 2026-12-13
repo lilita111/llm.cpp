@@ -1140,6 +1140,9 @@ extern "C" {
     // Set abort callback
     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
 
+    // Experimental single-stream CPU replay. Clears all sequences before the new turn.
+    LLAMA_API bool llama_begin_prefix_turn(struct llama_context * ctx, uint32_t count);
+
     // Wait until all computations are finished
     // This is automatically done when using one of the functions below to obtain the computation results
     // and is not necessary to call it explicitly in most cases
