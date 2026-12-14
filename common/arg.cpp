@@ -1770,9 +1770,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--context-shift"},
         {"--no-context-shift"},
-        string_format("whether to use context shift on infinite text generation (default: %s)", params.ctx_shift ? "enabled" : "disabled"),
+        "deprecated and ignored (context shifting is always disabled)",
         [](common_params & params, bool value) {
-            params.ctx_shift = value;
+            params.ctx_shift = false;
+            LOG_WRN("DEPRECATED: %s is ignored because context shifting is always disabled\n", value ? "--context-shift" : "--no-context-shift");
         }
     ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_IMATRIX, LLAMA_EXAMPLE_PERPLEXITY}).set_env("LLAMA_ARG_CONTEXT_SHIFT"));
     add_opt(common_arg(
