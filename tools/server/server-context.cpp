@@ -1332,7 +1332,7 @@ private:
         const bool has_spec = has_draft || spec_mtp;
 
         if (params.dynamic_kv_cap > 0 && !params.dynamic_kv) {
-            SRV_ERR("%s", "-c-fp16 requires --dynamic-kv\n");
+            SRV_ERR("%s", "--dyncap requires --dynamic-kv\n");
             return false;
         }
 
@@ -5709,9 +5709,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     }
                     history.push_back({role, std::move(text), std::move(tool_query)});
                 }
-                size_t selected = 0;
-                task.matched_rows = server_match_turn_rows(rendered, ends, history, params.turn_prefix_budget, &selected, true, params.dynamic_kv_cap);
-                SRV_INF("matched slots=%zu FP16 rows=%zu full prompt=%zu cap=%d\n", selected, task.matched_rows.size(), ids.size(), params.dynamic_kv_cap);
+                size_t selected = 0, pinned = 0;
+                task.matched_rows = server_match_turn_rows(rendered, ends, history, params.turn_prefix_budget,
+                        &selected, true, params.dynamic_kv_cap, meta->slot_n_ctx, &pinned);
+                SRV_INF("matched slots=%zu FP16 rows=%zu full prompt=%zu pinned=%zu historical=%zu dyncap=%d slot_ctx=%d\n",
+                        selected, task.matched_rows.size(), ids.size(), pinned,
+                        task.matched_rows.size() - pinned, params.dynamic_kv_cap, meta->slot_n_ctx);
             }
             task.apply_chat_session(chat_session);
 

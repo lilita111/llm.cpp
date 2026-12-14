@@ -1599,6 +1599,21 @@ int main(int argc, char ** argv) {
             cap_rejected = true;
         }
         t.assert_true("cap below mandatory rows rejected", cap_rejected);
+        size_t pinned_count = 0;
+        t.assert_true("dynamic cap and overall context bound are separate",
+                server_match_turn_rows(rendered, ends, history, 2048, nullptr, true, 17,
+                        rendered.size(), &pinned_count) == capped);
+        t.assert_equal("pinned rows counted separately", pinned.size(), pinned_count);
+        t.assert_true("large dynamic cap cannot select more than the logical context",
+                server_match_turn_rows(rendered, ends, history, 2048, nullptr, true, 1000,
+                        rendered.size()).size() <= rendered.size());
+        bool context_rejected = false;
+        try {
+            server_match_turn_rows(rendered, ends, history, 2048, nullptr, true, 1000, rendered.size() - 1);
+        } catch (const std::invalid_argument &) {
+            context_rejected = true;
+        }
+        t.assert_true("oversized logical prompt rejected independently of dynamic cap", context_rejected);
         history[6].text = "missing";
         t.assert_true("template mismatch", server_match_turn_rows(rendered, ends, history, 15, nullptr, false).empty());
     });

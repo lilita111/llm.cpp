@@ -147,12 +147,16 @@ inline std::vector<server_turn_slot> server_rank_turns(const std::vector<server_
 // Translate only winning text into positions in the existing quantized sequence.
 inline std::vector<uint32_t> server_match_turn_rows(const std::string & rendered,
         const std::vector<size_t> & ends, const std::vector<server_turn_message> & messages, size_t budget,
-        size_t * selected_slots = nullptr, bool pin_current = true, size_t total_cap = 0) {
+        size_t * selected_slots = nullptr, bool pin_current = true, size_t dynamic_cap = 0,
+        size_t context_cap = 0, size_t * pinned_rows = nullptr) {
     if (selected_slots) {
         *selected_slots = 0;
     }
+    if (pinned_rows) {
+        *pinned_rows = 0;
+    }
     const auto ranked = server_rank_turns(messages);
-    if (!pin_current && (ranked.empty() || (!budget && !total_cap))) {
+    if (!pin_current && (ranked.empty() || (!budget && !dynamic_cap))) {
         return {};
     }
     std::vector<size_t> starts(messages.size(), std::string::npos);
@@ -168,7 +172,7 @@ inline std::vector<uint32_t> server_match_turn_rows(const std::string & rendered
         }
         const auto found = cursor < text.size() ? std::string::npos : rendered.rfind(text, cursor-text.size());
         if (found == std::string::npos) {
-            if (total_cap && pin_current && (i == latest || messages[i].role == "system" || messages[i].role == "developer")) {
+            if ((dynamic_cap || context_cap) && pin_current && (i == latest || messages[i].role == "system" || messages[i].role == "developer")) {
                 throw std::invalid_argument("cannot locate mandatory FP16 prompt in rendered tokens");
             }
             if (i == latest) {
@@ -197,14 +201,26 @@ inline std::vector<uint32_t> server_match_turn_rows(const std::string & rendered
             }
         }
     }
-    // An explicit cap counts pinned rows; never silently demote live instructions.
-    // Without a cap, preserve the legacy additional-history budget.
-    if (total_cap && positions.size() > total_cap) {
-        throw std::invalid_argument("mandatory FP16 prompt requires " + std::to_string(positions.size()) +
-                " tokens, exceeding -c-fp16 " + std::to_string(total_cap));
+    // Pinned instructions occupy part of the selected FP16 bank. The rolling
+    // quantized sequence is canonical: an overlay does not add logical tokens.
+    if (pinned_rows) {
+        *pinned_rows = positions.size();
     }
-    budget = total_cap ? total_cap : budget + positions.size();
+    if (dynamic_cap && positions.size() > dynamic_cap) {
+        throw std::invalid_argument("mandatory FP16 prompt requires " + std::to_string(positions.size()) +
+                " tokens, exceeding --dyncap " + std::to_string(dynamic_cap));
+    }
+    if (context_cap && ends.size() > context_cap) {
+        throw std::invalid_argument("prompt exceeds available slot context size");
+    }
+    budget = dynamic_cap ? dynamic_cap : budget + positions.size();
+    if (context_cap) {
+        budget = std::min(budget, context_cap);
+    }
     for (const auto & slot : ranked) {
+        if (positions.size() == budget) {
+            break;
+        }
         auto ranges = slot.inputs;
         if (slot.reply < messages.size()) {
             ranges.push_back({slot.reply, 0, messages[slot.reply].text.size()});
@@ -241,7 +257,7 @@ inline std::vector<uint32_t> server_match_turn_rows(const std::string & rendered
         if (extra.size() > budget - positions.size()) {
             // Drop the whole overflowing entry. A capped selection stops here,
             // rather than filling the remaining space with lower-ranked entries.
-            if (total_cap) {
+            if (dynamic_cap || (context_cap && budget == context_cap)) {
                 break;
             }
             continue;
