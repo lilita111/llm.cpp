@@ -189,6 +189,7 @@ struct server_task {
 
     // used by SERVER_TASK_TYPE_INFERENCE
     task_params   params;
+    std::vector<uint32_t> matched_rows;
     server_tokens tokens;
 
     // only used by CLI, this allow tokenizing CLI inputs on server side

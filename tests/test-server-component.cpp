@@ -1,3 +1,5 @@
+#include "../src/llama-turn-rows.h"
+#include "../tools/server/server-turn-rows.h"
 #include "testing.h"
 
 #include "../tools/server/server-chat.h"
@@ -1229,6 +1231,60 @@ int main(int argc, char ** argv) {
     t.test("stop_strings",                    test_stop_strings);
     t.test("speech_convert",                  test_speech_convert);
     t.test("anthropic_text_content",          test_anthropic_text_content);
+    t.test("dynamic KV precision and rollback", [&](testing & t) {
+        llama_turn_rows rows;
+        auto select = [&](std::vector<uint32_t> indices, size_t past) {
+            return rows.refresh(std::make_shared<const std::vector<uint32_t>>(indices), past, true);
+        };
+        const int32_t pos[] = {0, 1, 2};
+        const int64_t idx[] = {2, 0, 1};
+        const float values[] = {1.125f, -0.5f, 0.333f, 4.0f, 0.75f, 2.0f};
+        ggml_fp16_t original[6];
+        ggml_fp32_to_fp16_row(values, original, 6);
+        select({0}, 0);
+        rows.capture(pos, idx, reinterpret_cast<const char *>(values), 2*sizeof(float), 3, 2);
+        ggml_fp16_t out[6] = {};
+        rows.overlay(out, 3);
+        t.assert_true("position maps to physical cell", out[4] == original[0] && out[5] == original[1]);
+        t.assert_equal("promoted rows", size_t(2), select({1, 2}, 3));
+        std::fill_n(out, 6, ggml_fp16_t{});
+        rows.overlay(out, 3);
+        t.assert_true("bit-exact archived values", std::equal(out, out + 4, original + 2));
+        t.assert_true("demotion leaves quantized base intact", out[4] == 0 && out[5] == 0);
+        t.assert_equal("retain hot row", size_t(0), select({1}, 3));
+        t.assert_equal("rollback invalidates tail", size_t(0), select({2}, 2));
+        std::fill_n(out, 6, ggml_fp16_t{});
+        rows.overlay(out, 3);
+        t.assert_true("no stale restore", out[2] == 0 && out[3] == 0);
+        rows.capture(pos + 2, idx + 2, reinterpret_cast<const char *>(values), 2*sizeof(float), 1, 2);
+        select({}, 3);
+        t.assert_equal("edited row archived", size_t(1), select({2}, 3));
+        rows.overlay(out, 3);
+        t.assert_true("edited row replaces old values", out[2] == original[0] && out[3] == original[1]);
+        select({}, 0);
+        t.assert_true("reset discards archive", !rows.file && rows.cells.empty());
+    });
+    t.test("matched history rows", [&](testing & t) {
+        const std::string rendered = "Xred|yes|blue|red|red fox|ok|red fox?|tool";
+        std::vector<size_t> ends;
+        for (size_t i = 1; i <= rendered.size(); ++i) {
+            ends.push_back(i);
+        }
+        std::vector<server_turn_message> history = {
+            {"user", "red"}, {"assistant", "yes"}, {"user", "blue"}, {"assistant", "red"},
+            {"user", "red fox"}, {"assistant", "ok"}, {"user", "red fox?"}, {"tool", "tool"},
+        };
+        const std::vector<uint32_t> best = {18,19,20,21,22,23,24,26,27};
+        const std::vector<uint32_t> both = {1,2,3,5,6,7,18,19,20,21,22,23,24,26,27};
+        t.assert_true("highest scoring complete pair", server_match_turn_rows(rendered, ends, history, 9) == best);
+        t.assert_true("disjoint matches in place", server_match_turn_rows(rendered, ends, history, 15) == both);
+        t.assert_true("no partial pair", server_match_turn_rows(rendered, ends, history, 5).empty());
+        const auto pinned = server_match_turn_rows(rendered, ends, history, 12, true);
+        t.assert_true("latest query and active tool take precedence",
+                pinned == std::vector<uint32_t>({29,30,31,32,33,34,35,36,38,39,40,41}));
+        history[6].text = "missing";
+        t.assert_true("template mismatch", server_match_turn_rows(rendered, ends, history, 15).empty());
+    });
     t.test("pcm_f32_to_s16",                  test_pcm_f32_to_s16);
     t.test("responses_tool_output_items",     [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_EOS, 2); });
     t.test("responses_truncated_tool",        [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_LIMIT_TOKEN, 1); });

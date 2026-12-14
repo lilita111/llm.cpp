@@ -1133,6 +1133,7 @@ struct llm_graph_amax_src1 {
 };
 
 struct llm_graph_context {
+    mutable ggml_tensor * turn_positions = nullptr;
     const llama_model & model;
 
     const llama_hparams & hparams;
@@ -1371,6 +1372,9 @@ struct llm_graph_context {
     //
     // attention
     //
+
+    void apply_turn_prefix(llm_graph_input_attn_kv * inp, ggml_tensor * k_cur, ggml_tensor * v_cur,
+            ggml_tensor * & k, ggml_tensor * & v, int il) const;
 
     ggml_tensor * build_attn_mha(
             ggml_tensor * q,       // [n_embd_head_q, n_head_q, n_tokens]

@@ -4,10 +4,15 @@
 
 #include <cstdint>
 #include <vector>
+#include <memory>
+
+#include "llama-turn-rows.h"
 
 #define LLAMA_MAX_SEQ 256
 
 struct llama_cparams {
+    // Shared with graph copies. One K and one V store per attention layer.
+    std::shared_ptr<std::vector<llama_turn_rows>> turn_rows;
     uint32_t n_ctx;           // context size used during inference
     uint32_t n_ctx_seq;       // context for a single sequence
     uint32_t n_batch;

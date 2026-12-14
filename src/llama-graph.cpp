@@ -3034,6 +3034,7 @@ ggml_tensor * llm_graph_context::build_inp_pos() const {
     cur = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t)n_tokens*hparams.n_pos_per_embd());
     ggml_set_input(cur);
     cb(cur, "inp_pos", -1);
+    turn_positions = cur;
 
     res->add_input(std::move(inp));
 
@@ -3519,6 +3520,57 @@ static void build_attn_scale_kv_inputs(
     }
 }
 
+// The normal set_rows nodes still write the whole quantized cache. Capture
+// selected rows from the live projection before quantization loses information.
+// Only the current layer needs a temporary contiguous F16 attention input.
+static void turn_unpack(ggml_tensor * dst, int ith, int nth, void *) {
+    const auto * cache = dst->src[0];
+    const int64_t width = cache->ne[0]*cache->ne[1];
+    const auto unpack = ggml_get_type_traits(cache->type)->to_float;
+    auto * out = static_cast<ggml_fp16_t *>(dst->data);
+    std::vector<float> tmp(width);
+    for (int64_t i = ith; i < cache->ne[2]; i += nth) {
+        unpack(static_cast<const char *>(cache->data) + i*cache->nb[2], tmp.data(), width);
+        ggml_fp32_to_fp16_row(tmp.data(), out + i*width, width);
+    }
+}
+
+// Separate graph node so the parallel unpack has finished before overlay writes.
+static void turn_overlay(ggml_tensor * dst, int ith, int, void * userdata) {
+    if (ith != 0) {
+        return;
+    }
+    auto & rows = *static_cast<llama_turn_rows *>(userdata);
+    const auto * cur = dst->src[1];
+    const auto * idx = dst->src[2];
+    const auto * pos = dst->src[3];
+    const int64_t width = dst->ne[0]*dst->ne[1];
+    GGML_ASSERT(idx->type == GGML_TYPE_I64 && pos->type == GGML_TYPE_I32);
+    GGML_ASSERT(cur->type == GGML_TYPE_F32 && cur->ne[0]*cur->ne[1] == width);
+    GGML_ASSERT(cur->nb[1] == sizeof(float)*cur->ne[0] && cur->ne[2] == idx->ne[0]);
+    rows.capture(static_cast<const int32_t *>(pos->data), static_cast<const int64_t *>(idx->data),
+            static_cast<const char *>(cur->data), cur->nb[2], idx->ne[0], width);
+    rows.overlay(static_cast<ggml_fp16_t *>(dst->data), dst->ne[2]);
+}
+
+static ggml_tensor * turn_attention_input(ggml_context * ctx, ggml_tensor * cache,
+        ggml_tensor * cur, ggml_tensor * idx, ggml_tensor * pos, llama_turn_rows & rows) {
+    GGML_ASSERT(pos && cache->ne[3] == 1);
+    auto * base = ggml_custom_4d(ctx, GGML_TYPE_F16, cache->ne[0], cache->ne[1], cache->ne[2], 1,
+            &cache, 1, turn_unpack, GGML_N_TASKS_MAX, nullptr);
+    ggml_tensor * args[] = { cur, idx, pos };
+    return ggml_custom_inplace(ctx, base, args, 3, turn_overlay, 1, &rows);
+}
+
+void llm_graph_context::apply_turn_prefix(llm_graph_input_attn_kv * inp, ggml_tensor * k_cur, ggml_tensor * v_cur,
+            ggml_tensor * & k, ggml_tensor * & v, int il) const {
+    if (cparams.turn_rows) {
+        auto & rows = *cparams.turn_rows;
+        k = turn_attention_input(ctx0, k, k_cur, inp->get_k_idxs(), turn_positions, rows.at(2*il));
+        v = turn_attention_input(ctx0, v, v_cur, inp->get_v_idxs(), turn_positions, rows.at(2*il + 1));
+    }
+}
+
 ggml_tensor * llm_graph_context::build_attn(
         llm_graph_input_attn_kv * inp,
         ggml_tensor * wo,
@@ -3573,6 +3625,7 @@ ggml_tensor * llm_graph_context::build_attn(
 
         k = mctx_cur->get_k(ctx0, il);
         v = mctx_cur->get_v(ctx0, il);
+        apply_turn_prefix(inp, k_cur, v_cur, k, v, il);
     }
 
     const auto & kq_mask = inp->self_attn_mask.raw;
@@ -3868,6 +3921,12 @@ static ggml_tensor * build_attn_iswa_impl(
     ggml_tensor * q = q_cur;
     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
+    // Sliding layers keep their native visibility and independent cache types.
+    if (!is_swa && !use_kv_cur && k_cur && v_cur && cparams.turn_rows) {
+        auto & rows = *cparams.turn_rows;
+        k = turn_attention_input(ctx0, k, k_cur, inp->get_k_idxs(), gctx.turn_positions, rows.at(2*il));
+        v = turn_attention_input(ctx0, v, v_cur, inp->get_v_idxs(), gctx.turn_positions, rows.at(2*il + 1));
+    }
 
     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));

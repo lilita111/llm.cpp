@@ -1,3 +1,4 @@
+#include "server-turn-rows.h"
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -1259,6 +1260,25 @@ private:
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
         const bool has_spec = has_draft || spec_mtp;
 
+        if (params.match_turn_rows) {
+            const auto quant = [](ggml_type t) { return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q8_0; };
+            const bool spec = std::any_of(params.speculative.types.begin(), params.speculative.types.end(),
+                    [&](auto type) {
+                        return type != COMMON_SPECULATIVE_TYPE_NONE &&
+                                !(params.dynamic_kv && type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
+                    });
+            if (params.n_parallel != 1 || params.n_gpu_layers != 0 || (has_spec && !(params.dynamic_kv && spec_mtp)) ||
+                    spec || has_mmproj || (params.dynamic_kv && !params.slot_save_path.empty()) ||
+                    params.ctx_shift || !quant(params.cache_type_k) ||
+                    !quant(params.cache_type_v) || params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
+                SRV_ERR("%s", "matched rows require -np 1 -ngl 0 -fa on, Q4_0/Q8_0 K and V, no shift or mmproj. Dynamic KV allows draft-mtp only and requires slot file actions disabled\n");
+                return false;
+            }
+            // Serialized sequence states do not include the F16 overlay.
+            params_base.cache_ram_mib = 0;
+            params_base.cache_idle_slots = false;
+        }
+
         if (callback_state) {
             std::vector<std::string> stages = {"text_model"};
             if (has_spec) {
@@ -1356,6 +1376,18 @@ private:
         if (ctx_tgt == nullptr) {
             SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
             return false;
+        }
+
+        if (params_base.match_turn_rows) {
+            char arch[128] = {};
+            llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch));
+            const std::string name(arch);
+            if ((name != "gemma2" && name != "gemma3" && name != "llama" && name != "qwen2" && name != "qwen3" &&
+                    name != "qwen35" && name != "qwen35moe" && name != "qwen4exp") ||
+                    !llama_begin_matched_turn(ctx_tgt, nullptr, 0)) {
+                SRV_ERR("unsupported turn prefix model: %s\n", arch);
+                return false;
+            }
         }
 
         vocab = llama_model_get_vocab(model_tgt);
@@ -1953,6 +1985,13 @@ private:
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
+        if (params_base.match_turn_rows && !params_base.dynamic_kv) {
+            slot.prompt_clear();
+            if (!llama_begin_matched_turn(slot.ctx_tgt, task.matched_rows.data(), task.matched_rows.size())) {
+                send_error(task, "cannot initialize matched rows", ERROR_TYPE_INVALID_REQUEST);
+                return false;
+            }
+        }
         auto task_loras = get_task_lora(task);
 
         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
@@ -4145,7 +4184,7 @@ private:
                                     n_past = std::min(n_past, slot.alora_invocation_start - 1);
                                 }
 
-                                const auto n_cache_reuse = slot.task->params.n_cache_reuse;
+                                const auto n_cache_reuse = params_base.dynamic_kv ? 0 : slot.task->params.n_cache_reuse;
 
                                 const bool can_cache_reuse =
                                     llama_memory_can_shift(llama_get_memory(ctx_tgt)) &&
@@ -4319,6 +4358,13 @@ private:
                             SLT_WRN(slot, "n_past was set to %d\n", n_past);
                         }
 
+                        // Use the final reusable length after checkpoint rollback and logits rewind.
+                        if (params_base.dynamic_kv && !llama_refresh_dynamic_kv(slot.ctx_tgt,
+                                slot.task->matched_rows.data(), slot.task->matched_rows.size(), n_past)) {
+                            send_error(slot, "cannot refresh dynamic KV", ERROR_TYPE_SERVER);
+                            slot.release();
+                            return;
+                        }
                         slot.stats.n_prompt_cached    = n_past;
                         slot.stats.n_prompt_processed = 0;
 
@@ -5326,7 +5372,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const json & data,
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
-            const common_chat_session & chat_session) {
+            const common_chat_session & chat_session,
+            const json * chat_body) {
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
     auto res = create_response();
@@ -5394,6 +5441,33 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     meta->logit_bias_eog,
                     data);
 
+            if (params.match_turn_rows && chat_body) {
+                const auto & messages = chat_body->at("messages");
+                const auto ids = task.tokens.get_text_tokens();
+                std::string rendered;
+                std::vector<size_t> ends;
+                for (size_t k = 0; k < ids.size(); ++k) {
+                    rendered += common_token_to_piece(ctx_server.vocab, ids[k], true);
+                    ends.push_back(rendered.size());
+                }
+                std::vector<server_turn_message> history;
+                for (const auto & message : messages) {
+                    const auto role = json_value(message, "role", std::string());
+                    std::string text;
+                    if (message.contains("content") && message.at("content").is_string()) {
+                        text = message.at("content").get<std::string>();
+                    } else if (message.contains("content") && message.at("content").is_array()) {
+                        for (const auto & part : message.at("content")) {
+                            if (json_value(part, "type", std::string()) == "text") {
+                                text += part.at("text").get<std::string>();
+                            }
+                        }
+                    }
+                    history.push_back({role, text});
+                }
+                task.matched_rows = server_match_turn_rows(rendered, ends, history, params.turn_prefix_budget, params.dynamic_kv);
+                SRV_INF("matched history rows=%zu\n", task.matched_rows.size());
+            }
             task.apply_chat_session(chat_session);
 
             task.id_slot = json_value(data, "id_slot", -1);
@@ -6061,7 +6135,7 @@ void server_routes::init_routes() {
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_OAI_CHAT,
-            session);
+            session, &body);
     };
 
     this->post_chat_completions_tok = [this](const server_http_req & req) {
@@ -6124,7 +6198,7 @@ void server_routes::init_routes() {
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_OAI_RESP,
-            session);
+            session, &body);
     };
 
     this->post_responses_tok_oai = [this](const server_http_req & req) {

@@ -58,6 +58,7 @@ struct llama_context {
     //   - etc.
     void sched_reserve();
 
+    bool begin_prefix_turn(uint32_t count, const uint32_t * positions, uint32_t past, bool dynamic);
     void synchronize();
 
     const llama_model   & get_model()   const;
