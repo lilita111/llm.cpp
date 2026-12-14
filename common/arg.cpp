@@ -1732,6 +1732,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"-c-fp16", "--ctx-size-fp16", "--dynamic-kv-cap"}, "N",
+        string_format("maximum selected FP16 token rows per session, including pinned prompts (default: %d = legacy history budget; requires --dynamic-kv)", params.dynamic_kv_cap),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("dynamic KV cap must be non-negative");
+            }
+            params.dynamic_kv_cap = value;
+        }
+    ).set_env("LLAMA_ARG_DYNAMIC_KV_CAP").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),

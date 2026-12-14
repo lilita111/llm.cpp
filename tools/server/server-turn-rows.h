@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -146,12 +147,12 @@ inline std::vector<server_turn_slot> server_rank_turns(const std::vector<server_
 // Translate only winning text into positions in the existing quantized sequence.
 inline std::vector<uint32_t> server_match_turn_rows(const std::string & rendered,
         const std::vector<size_t> & ends, const std::vector<server_turn_message> & messages, size_t budget,
-        size_t * selected_slots = nullptr, bool pin_current = true) {
+        size_t * selected_slots = nullptr, bool pin_current = true, size_t total_cap = 0) {
     if (selected_slots) {
         *selected_slots = 0;
     }
     const auto ranked = server_rank_turns(messages);
-    if (!pin_current && (ranked.empty() || !budget)) {
+    if (!pin_current && (ranked.empty() || (!budget && !total_cap))) {
         return {};
     }
     std::vector<size_t> starts(messages.size(), std::string::npos);
@@ -167,6 +168,9 @@ inline std::vector<uint32_t> server_match_turn_rows(const std::string & rendered
         }
         const auto found = cursor < text.size() ? std::string::npos : rendered.rfind(text, cursor-text.size());
         if (found == std::string::npos) {
+            if (total_cap && pin_current && (i == latest || messages[i].role == "system" || messages[i].role == "developer")) {
+                throw std::invalid_argument("cannot locate mandatory FP16 prompt in rendered tokens");
+            }
             if (i == latest) {
                 return {};
             }
@@ -193,8 +197,13 @@ inline std::vector<uint32_t> server_match_turn_rows(const std::string & rendered
             }
         }
     }
-    // The budget limits additional historical rows, never the live instructions.
-    budget += positions.size();
+    // An explicit cap counts pinned rows; never silently demote live instructions.
+    // Without a cap, preserve the legacy additional-history budget.
+    if (total_cap && positions.size() > total_cap) {
+        throw std::invalid_argument("mandatory FP16 prompt requires " + std::to_string(positions.size()) +
+                " tokens, exceeding -c-fp16 " + std::to_string(total_cap));
+    }
+    budget = total_cap ? total_cap : budget + positions.size();
     for (const auto & slot : ranked) {
         auto ranges = slot.inputs;
         if (slot.reply < messages.size()) {
@@ -217,17 +226,27 @@ inline std::vector<uint32_t> server_match_turn_rows(const std::string & rendered
             for (size_t j = first; j < last; ++j) {
                 if (!used[j]) {
                     extra.push_back(j);
-                    if (extra.size() > budget-positions.size()) {
-                        fits = false;
-                        break;
-                    }
+                    // Count unique rows after collecting the complete response-table entry.
                 }
             }
             if (!fits) {
                 break;
             }
         }
-        if (fits && !extra.empty()) {
+        if (!fits) {
+            continue;
+        }
+        std::sort(extra.begin(), extra.end());
+        extra.erase(std::unique(extra.begin(), extra.end()), extra.end());
+        if (extra.size() > budget - positions.size()) {
+            // Drop the whole overflowing entry. A capped selection stops here,
+            // rather than filling the remaining space with lower-ranked entries.
+            if (total_cap) {
+                break;
+            }
+            continue;
+        }
+        if (!extra.empty()) {
             for (auto row : extra) {
                 used[row] = true;
                 positions.push_back(row);

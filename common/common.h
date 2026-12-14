@@ -674,6 +674,7 @@ struct common_params {
     bool dynamic_kv = false;
     bool match_turn_rows = false;
     int32_t turn_prefix_budget = 2048;
+    int32_t dynamic_kv_cap = 0; // total selected FP16 token rows per sequence; 0 = legacy history budget
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
     bool save_prefixes = false;

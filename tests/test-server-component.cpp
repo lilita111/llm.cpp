@@ -1583,6 +1583,22 @@ int main(int argc, char ** argv) {
                 server_match_turn_rows(rendered, ends, history, 12, nullptr, false) == best);
         const auto pinned = server_match_turn_rows(rendered, ends, history, 0);
         t.assert_true("latest user outside budget", pinned == std::vector<uint32_t>({29,30,31,32,33,34,35,36}));
+        auto capped = pinned;
+        capped.insert(capped.end(), best.begin(), best.end());
+        std::sort(capped.begin(), capped.end());
+        t.assert_true("total cap includes pinned rows and exact fit",
+                server_match_turn_rows(rendered, ends, history, 2048, nullptr, true, 17) == capped);
+        t.assert_true("cap drops overflowing entry and stops before smaller lower-ranked entry",
+                server_match_turn_rows(rendered, ends, history, 2048, nullptr, true, 16) == pinned);
+        t.assert_true("cap ignores legacy history budget",
+                server_match_turn_rows(rendered, ends, history, 0, nullptr, true, 17) == capped);
+        bool cap_rejected = false;
+        try {
+            server_match_turn_rows(rendered, ends, history, 2048, nullptr, true, 7);
+        } catch (const std::invalid_argument &) {
+            cap_rejected = true;
+        }
+        t.assert_true("cap below mandatory rows rejected", cap_rejected);
         history[6].text = "missing";
         t.assert_true("template mismatch", server_match_turn_rows(rendered, ends, history, 15, nullptr, false).empty());
     });

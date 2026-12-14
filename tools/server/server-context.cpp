@@ -1331,6 +1331,11 @@ private:
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
         const bool has_spec = has_draft || spec_mtp;
 
+        if (params.dynamic_kv_cap > 0 && !params.dynamic_kv) {
+            SRV_ERR("%s", "-c-fp16 requires --dynamic-kv\n");
+            return false;
+        }
+
         if (params.match_turn_rows) {
             const auto quant = [](ggml_type t) { return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q8_0; };
             const bool spec = std::any_of(params.speculative.types.begin(), params.speculative.types.end(),
@@ -5705,8 +5710,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     history.push_back({role, std::move(text), std::move(tool_query)});
                 }
                 size_t selected = 0;
-                task.matched_rows = server_match_turn_rows(rendered, ends, history, params.turn_prefix_budget, &selected);
-                SRV_INF("matched slots=%zu FP16 rows=%zu full prompt=%zu\n", selected, task.matched_rows.size(), ids.size());
+                task.matched_rows = server_match_turn_rows(rendered, ends, history, params.turn_prefix_budget, &selected, true, params.dynamic_kv_cap);
+                SRV_INF("matched slots=%zu FP16 rows=%zu full prompt=%zu cap=%d\n", selected, task.matched_rows.size(), ids.size(), params.dynamic_kv_cap);
             }
             task.apply_chat_session(chat_session);
 
