@@ -12,7 +12,7 @@
 
 struct llama_cparams {
     // Shared with graph copies. One K and one V store per attention layer.
-    std::shared_ptr<std::vector<llama_turn_rows>> turn_rows;
+    std::shared_ptr<std::vector<std::vector<llama_turn_rows>>> turn_rows;
     uint32_t n_ctx;           // context size used during inference
     uint32_t n_ctx_seq;       // context for a single sequence
     uint32_t n_batch;

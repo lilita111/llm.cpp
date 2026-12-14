@@ -51,7 +51,7 @@ With --dynamic-kv, the server uses the normal common prefix and checkpoint
 rollback before deciding which rows survive. Keep cache_prompt enabled.
 A repeated prompt may still need to evaluate its last token or rewind several
 tokens for recurrent state. Changes to earlier messages invalidate the suffix.
-Use one conversation per process. Alternating conversations can lose reuse.
+For best live reuse, keep each conversation on its own slot using `id_slot`.
 
 Each full-attention K or V projection archives original FP16 values by logical
 token position in an anonymous temporary file. New selections reuse resident
@@ -77,7 +77,7 @@ Qwen3.5 draft-mtp. Qwen4 and production performance remain unverified.
 
 ## Constraints
 
-One CPU slot, Flash Attention, no context shift, no multimodal projector,
+CPU slots, Flash Attention, no context shift, no multimodal projector,
 no separate slot persistence and no speculative mode except native draft-mtp
 with --dynamic-kv. The draft context retains its own precision settings.
 
@@ -87,9 +87,13 @@ sessions. A full RAM or disk restore clears the temporary FP16 archive.
 Restored rows stay quantized until evaluated again. Live prefix reuse
 retains the archive through checkpoint rollback.
 
-With `--dynamic-kv`, automatic parallelism selects one slot. An explicit
-`-np` above one keeps parallel serving and disk reuse but disables the
-process-wide FP16 overlay with a warning. Single-sequence disk snapshots
+With `--dynamic-kv`, automatic parallelism selects one slot. Use `-np 3`
+for three independent FP16 archives and selections sharing the same disk
+prefix index. Each slot has a separate KV stream, even when `--kv-unified`
+was requested. Size `-c` for all slots together. Each active slot needs
+temporary storage for its own projection data.
+
+Single-sequence disk snapshots
 can move between slot counts and context sizes when they fit. For plain
 full attention, an empty slot can also read a matching leading range from
 a larger snapshot. Hybrid and recurrent models need compatible state at

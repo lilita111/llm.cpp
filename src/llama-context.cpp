@@ -4845,17 +4845,18 @@ bool llama_get_causal_attn(const llama_context * ctx) {
     return ctx->get_causal_attn();
 }
 
-bool llama_context::begin_prefix_turn(uint32_t count, const uint32_t * positions, uint32_t past, bool dynamic) {
-    if (!get_memory() || count > cparams.n_ctx || cparams.n_seq_max != 1 ||
+bool llama_context::begin_prefix_turn(uint32_t count, const uint32_t * positions, uint32_t past, bool dynamic, llama_seq_id seq) {
+    if (!get_memory() || seq < 0 || uint32_t(seq) >= cparams.n_seq_max || count > cparams.n_ctx_seq ||
+            (cparams.n_seq_max != 1 && (!dynamic || cparams.kv_unified)) ||
             !cparams.flash_attn || model.hparams.is_mla()) {
         return false;
     }
-    if (past > cparams.n_ctx || (count && !positions)) {
+    if (past > cparams.n_ctx_seq || (count && !positions)) {
         return false;
     }
     auto selected = std::make_shared<std::vector<uint32_t>>();
     for (uint32_t i = 0; i < count; ++i) {
-        if (positions[i] >= cparams.n_ctx || (i && positions[i] <= positions[i-1])) {
+        if (positions[i] >= cparams.n_ctx_seq || (i && positions[i] <= positions[i-1])) {
             return false;
         }
         selected->push_back(positions[i]);
@@ -4865,7 +4866,10 @@ bool llama_context::begin_prefix_turn(uint32_t count, const uint32_t * positions
         llama_memory_clear(get_memory(), true);
     }
     if ((dynamic || count) && !cparams.turn_rows) {
-        cparams.turn_rows = std::make_shared<std::vector<llama_turn_rows>>(2 * model.hparams.n_layer());
+        cparams.turn_rows = std::make_shared<std::vector<std::vector<llama_turn_rows>>>(2 * model.hparams.n_layer());
+        for (auto & layer : *cparams.turn_rows) {
+            layer.resize(cparams.n_seq_max);
+        }
         sched_need_reserve = true;
     } else if (!dynamic && !count && cparams.turn_rows) {
         cparams.turn_rows.reset();
@@ -4874,17 +4878,21 @@ bool llama_context::begin_prefix_turn(uint32_t count, const uint32_t * positions
     size_t restored = 0;
     if (cparams.turn_rows) {
         for (auto & rows : *cparams.turn_rows) {
-            restored += rows.refresh(selected, past, dynamic);
+            restored += rows[seq].refresh(selected, past, dynamic);
         }
     }
     if (dynamic) {
-        LLAMA_LOG_INFO("dynamic KV: reused=%u selected=%u restored_projection_rows=%zu\n", past, count, restored);
+        LLAMA_LOG_INFO("dynamic KV: reused=%u selected=%u restored_projection_rows=%zu slot=%d\n", past, count, restored, seq);
     }
     return true;
 }
 
 bool llama_begin_matched_turn(llama_context * ctx, const uint32_t * positions, uint32_t count) {
     return ctx->begin_prefix_turn(count, positions, 0, false);
+}
+
+bool llama_refresh_dynamic_kv_seq(llama_context * ctx, llama_seq_id seq, const uint32_t * positions, uint32_t count, uint32_t past) {
+    return ctx->begin_prefix_turn(count, positions, past, true, seq);
 }
 
 bool llama_refresh_dynamic_kv(llama_context * ctx, const uint32_t * positions, uint32_t count, uint32_t past) {

@@ -3529,8 +3529,9 @@ static void turn_unpack(ggml_tensor * dst, int ith, int nth, void *) {
     const auto unpack = ggml_get_type_traits(cache->type)->to_float;
     auto * out = static_cast<ggml_fp16_t *>(dst->data);
     std::vector<float> tmp(width);
-    for (int64_t i = ith; i < cache->ne[2]; i += nth) {
-        unpack(static_cast<const char *>(cache->data) + i*cache->nb[2], tmp.data(), width);
+    for (int64_t i = ith; i < cache->ne[2]*cache->ne[3]; i += nth) {
+        const size_t offset = (i/cache->ne[2])*cache->nb[3] + (i%cache->ne[2])*cache->nb[2];
+        unpack(static_cast<const char *>(cache->data) + offset, tmp.data(), width);
         ggml_fp32_to_fp16_row(tmp.data(), out + i*width, width);
     }
 }
@@ -3540,7 +3541,7 @@ static void turn_overlay(ggml_tensor * dst, int ith, int, void * userdata) {
     if (ith != 0) {
         return;
     }
-    auto & rows = *static_cast<llama_turn_rows *>(userdata);
+    auto & slots = *static_cast<std::vector<llama_turn_rows> *>(userdata);
     const auto * cur = dst->src[1];
     const auto * idx = dst->src[2];
     const auto * pos = dst->src[3];
@@ -3548,15 +3549,36 @@ static void turn_overlay(ggml_tensor * dst, int ith, int, void * userdata) {
     GGML_ASSERT(idx->type == GGML_TYPE_I64 && pos->type == GGML_TYPE_I32);
     GGML_ASSERT(cur->type == GGML_TYPE_F32 && cur->ne[0]*cur->ne[1] == width);
     GGML_ASSERT(cur->nb[1] == sizeof(float)*cur->ne[0] && cur->ne[2] == idx->ne[0]);
-    rows.capture(static_cast<const int32_t *>(pos->data), static_cast<const int64_t *>(idx->data),
-            static_cast<const char *>(cur->data), cur->nb[2], idx->ne[0], width);
-    rows.overlay(static_cast<ggml_fp16_t *>(dst->data), dst->ne[2]);
+    // Input indices are absolute cache cells. The attention view covers
+    // only the streams in this microbatch, with padding between streams.
+    const auto * cache = dst->src[0]->src[0];
+    const int64_t capacity = cache->nb[3]/cache->nb[2];
+    const int64_t first = cache->view_offs/cache->nb[3];
+    const auto * ids = static_cast<const int64_t *>(idx->data);
+    const auto * positions = static_cast<const int32_t *>(pos->data);
+    std::vector<int64_t> local;
+    for (int64_t i = 0; i < idx->ne[0];) {
+        const int64_t stream = ids[i]/capacity;
+        GGML_ASSERT(stream >= first && stream < first + dst->ne[3] && size_t(stream) < slots.size());
+        local.clear();
+        const auto start = i;
+        while (i < idx->ne[0] && ids[i]/capacity == stream) {
+            local.push_back(ids[i++] % capacity);
+        }
+        auto & rows = slots[stream];
+        if (!rows.selected) {
+            continue;
+        }
+        rows.capture(positions + start, local.data(), static_cast<const char *>(cur->data) + start*cur->nb[2],
+                     cur->nb[2], local.size(), width);
+        rows.overlay(static_cast<ggml_fp16_t *>(dst->data) + (stream - first)*dst->ne[2]*width, dst->ne[2]);
+    }
 }
 
 static ggml_tensor * turn_attention_input(ggml_context * ctx, ggml_tensor * cache,
-        ggml_tensor * cur, ggml_tensor * idx, ggml_tensor * pos, llama_turn_rows & rows) {
-    GGML_ASSERT(pos && cache->ne[3] == 1);
-    auto * base = ggml_custom_4d(ctx, GGML_TYPE_F16, cache->ne[0], cache->ne[1], cache->ne[2], 1,
+        ggml_tensor * cur, ggml_tensor * idx, ggml_tensor * pos, std::vector<llama_turn_rows> & rows) {
+    GGML_ASSERT(pos && cache->ne[3] <= (int64_t) rows.size());
+    auto * base = ggml_custom_4d(ctx, GGML_TYPE_F16, cache->ne[0], cache->ne[1], cache->ne[2], cache->ne[3],
             &cache, 1, turn_unpack, GGML_N_TASKS_MAX, nullptr);
     ggml_tensor * args[] = { cur, idx, pos };
     return ggml_custom_inplace(ctx, base, args, 3, turn_overlay, 1, &rows);

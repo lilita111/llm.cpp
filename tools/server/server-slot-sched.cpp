@@ -1915,7 +1915,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
 
         if (it_best->da_applied) {
-            if (dynamic_kv && !llama_refresh_dynamic_kv(ctx_tgt, nullptr, 0, 0)) {
+            if (dynamic_kv && !llama_refresh_dynamic_kv_seq(ctx_tgt, id_slot, nullptr, 0, 0)) {
                 states.erase(it_best);
                 return false;
             }
@@ -1952,7 +1952,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             const size_t size = data.size();
             // A full sequence swap replaces the physical KV cells. Partial checkpoint
             // rollback on the live sequence keeps its archive and only trims the tail.
-            if (dynamic_kv && !llama_refresh_dynamic_kv(ctx_tgt, nullptr, 0, 0)) {
+            if (dynamic_kv && !llama_refresh_dynamic_kv_seq(ctx_tgt, id_slot, nullptr, 0, 0)) {
                 return false;
             }
             const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);

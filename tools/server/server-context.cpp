@@ -1338,11 +1338,11 @@ private:
                         return type != COMMON_SPECULATIVE_TYPE_NONE &&
                                 !(params.dynamic_kv && type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
                     });
-            if (params.n_parallel != 1 || params.n_gpu_layers != 0 || (has_spec && !(params.dynamic_kv && spec_mtp)) ||
+            if ((!params.dynamic_kv && params.n_parallel != 1) || params.n_gpu_layers != 0 || (has_spec && !(params.dynamic_kv && spec_mtp)) ||
                     spec || has_mmproj || (params.dynamic_kv && !params.slot_save_path.empty()) ||
                     params.ctx_shift || !quant(params.cache_type_k) ||
                     !quant(params.cache_type_v) || params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
-                SRV_ERR("%s", "matched rows require -np 1 -ngl 0 -fa on, Q4_0/Q8_0 K and V, no shift or mmproj. Dynamic KV allows draft-mtp only and requires slot file actions disabled\n");
+                SRV_ERR("%s", "matched rows require -ngl 0 -fa on, Q4_0/Q8_0 K and V, no shift or mmproj. Dynamic KV allows draft-mtp only and requires slot file actions disabled\n");
                 return false;
             }
             // Keep the live FP16 archive until a different sequence is actually loaded.
@@ -1457,7 +1457,8 @@ private:
             const std::string name(arch);
             if ((name != "gemma2" && name != "gemma3" && name != "llama" && name != "qwen2" && name != "qwen3" &&
                     name != "qwen35" && name != "qwen35moe" && name != "qwen4exp") ||
-                    !llama_begin_matched_turn(ctx_tgt, nullptr, 0)) {
+                    !(params_base.dynamic_kv ? llama_refresh_dynamic_kv_seq(ctx_tgt, 0, nullptr, 0, 0)
+                                            : llama_begin_matched_turn(ctx_tgt, nullptr, 0))) {
                 SRV_ERR("unsupported turn prefix model: %s\n", arch);
                 return false;
             }
@@ -4557,7 +4558,7 @@ private:
                         }
 
                         // Use the final reusable length after checkpoint rollback and logits rewind.
-                        if (params_base.dynamic_kv && !llama_refresh_dynamic_kv(slot.ctx_tgt,
+                        if (params_base.dynamic_kv && !llama_refresh_dynamic_kv_seq(slot.ctx_tgt, slot.id,
                                 slot.task->matched_rows.data(), slot.task->matched_rows.size(), n_past)) {
                             send_error(slot, "cannot refresh dynamic KV", ERROR_TYPE_SERVER);
                             slot.release();
