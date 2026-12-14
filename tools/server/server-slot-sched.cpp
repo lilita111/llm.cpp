@@ -87,8 +87,8 @@ static const char * FILE_EXT     = ".cache";
 static const char * FILE_EXT_TMP = ".tmp";
 
 // of any compat id, other files in the directory are left alone
-static const std::regex re_file_name("[0-9a-f]{16}-[0-9a-f]{32}\\.cache");
-static const std::regex re_file_name_tmp("[0-9a-f]{16}-[0-9a-f]{32}\\.cache\\.tmp");
+static const std::regex re_file_name("(system-)?[0-9a-f]{16}-[0-9a-f]{32}\\.cache");
+static const std::regex re_file_name_tmp("(system-)?[0-9a-f]{16}-[0-9a-f]{32}\\.cache\\.tmp");
 static const std::regex re_model_code("model-[0-9a-f]{32}");
 
 static bool is_cache_path(const fs::path & path, fs::file_type type) {
@@ -356,6 +356,16 @@ static std::string server_prompt_cache_id(const server_tokens::prefix_hash & has
     return res;
 }
 
+// Both kinds of snapshot carry the same compatibility key and token hash.
+static std::string snapshot_id(const std::string & name) {
+    return string_starts_with(name, "system-") ? name.substr(7) : name;
+}
+
+static std::string snapshot_compat(const std::string & name) {
+    const auto id = snapshot_id(name);
+    return id.substr(0, id.find('-'));
+}
+
 static std::string make_name(const std::string & compat, const server_tokens::prefix_hash & hash) {
     return compat + "-" + server_prompt_cache_id(hash) + FILE_EXT;
 }
@@ -427,7 +437,7 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
     if (header.n_hashes != header.n_tokens / server_tokens::hash_block_size ||
             header.size_tokens % sizeof(llama_token) != 0 ||
             size_file != entry.size ||
-            make_name(compat, header.hash) != entry.name) {
+            make_name(compat, header.hash) != snapshot_id(entry.name)) {
         throw std::runtime_error("invalid header");
     }
 
@@ -464,9 +474,9 @@ void server_prompt_cache_disk::lcp_index(const std::string & model_id) const {
     };
     std::map<std::string, model_usage> models;
     for (const auto & entry : entries) {
-        const size_t split = entry.name.find('-');
+        const size_t split = entry.name.rfind('-');
         const auto code = entry.rel_path().substr(0, entry.rel_path().size() - entry.name.size() - 1);
-        auto & model = models[code.empty() ? "legacy-" + entry.name.substr(0, split) : code];
+        auto & model = models[code.empty() ? "legacy-" + snapshot_compat(entry.name) : code];
         model.storage.add(entry.size, cache_allocated_bytes(cache_entry_path(dir, entry)));
         // Compatibility variants have the same prefix hash in the file name.
         model.prefixes.insert(std::string_view(entry.name).substr(split + 1, entry.name.rfind('.') - split - 1));
@@ -590,7 +600,7 @@ void server_prompt_cache_disk::refresh() {
             }
 
             // backwards compat: every snapshot is indexed, also the ones saved under another compat key
-            entry.foreign = !string_starts_with(name, compat + "-");
+            entry.foreign = snapshot_compat(name) != compat;
 
             const auto it = known_files.find(fs::path(code) / quant_dir / cfg_dir / name);
             const bool unchanged = it != known_files.end() && it->second->size == entry.size && it->second->t_used == entry.t_used;
@@ -619,7 +629,7 @@ void server_prompt_cache_disk::refresh() {
             } else {
                 try {
                     // a foreign file is validated against the compat key in its own name
-                    const std::string file_compat = entry.foreign ? name.substr(0, name.find('-')) : compat;
+                    const std::string file_compat = entry.foreign ? snapshot_compat(name) : compat;
                     std::ifstream in(file.path(), std::ios::binary);
                     const auto header = read_header(in, file_compat, entry);
 
@@ -753,7 +763,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
     server_cache_disk_header header;
     header.hash = tokens.get_hash(tokens.size());
 
-    const std::string name = make_name(compat, header.hash);
+    const std::string name = (state.system_anchor ? "system-" : "") + make_name(compat, header.hash);
 
     std::vector<char> tokens_data;
     try {
@@ -803,23 +813,6 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
     // under the directory lock, including the source's partial final block.
     refresh();
 
-    // Store the protection marker outside the per-config folders so it survives
-    // the index moving a cache file. The compatibility key and hash identify it.
-    const auto mark_anchor = [&]() {
-        if (!state.system_anchor) {
-            return true;
-        }
-        const auto marker = dir / (name + ".anchor");
-        std::ofstream out(marker, std::ios::trunc);
-        out << "system-prefix\n";
-        out.close();
-        if (!out) {
-            SRV_WRN("lcp_disk: failed to protect system prefix '%s'\n", name.c_str());
-            return false;
-        }
-        return true;
-    };
-
     const auto retire_source = [&](const std::string & new_key) {
         if (state.disk_from.empty() || state.disk_from == new_key) {
             return;
@@ -835,7 +828,8 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
             return;
         }
 
-        if (is_cache_path(dir / (source->name + ".anchor"), fs::file_type::regular)) {
+        if (string_starts_with(source->name, "system-") ||
+                is_cache_path(dir / (source->name + ".anchor"), fs::file_type::regular)) {
             SRV_INF("lcp_disk: retaining system anchor '%s' (%zu tokens)\n",
                     state.disk_from.c_str(), source->n_tokens);
             return;
@@ -853,10 +847,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
     };
 
     for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (it->model_code == model_code && it->quant == quant && it->name == name && !it->incompatible) {
-            if (!mark_anchor()) {
-                return false;
-            }
+        if (it->model_code == model_code && it->quant == quant && (it->name == name || it->name == "system-" + name) && !it->incompatible) {
             SRV_TRC(" - prompt is already on disk, '%s'\n", name.c_str());
             touch(it);
             const std::string key = cache_entry_key(*it);
@@ -883,9 +874,6 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
         return false;
     }
 
-    if (!mark_anchor()) {
-        return false;
-    }
 
     const int64_t t_start = ggml_time_us();
 
@@ -1090,8 +1078,14 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
             continue;
         }
 
-        // only the hashes are known here, so this is a lower bound
-        const size_t n_prefix_cur = tokens.get_common_prefix_lower(it->hashes);
+        // A short reply can share the last complete hash block with its
+        // system root. Check the tail so an exact extension wins that tie.
+        size_t n_prefix_cur = tokens.get_common_prefix_lower(it->hashes);
+        if (!tokens.has_mtmd && it->n_tokens <= tokens.size() && it->n_tokens > n_prefix_cur &&
+                it->n_tokens - n_prefix_cur < server_tokens::hash_block_size &&
+                tokens.get_hash(it->n_tokens) == it->hash) {
+            n_prefix_cur = it->n_tokens;
+        }
         const double pct_stored   = it->n_tokens > 0 ? 100.0 * n_prefix_cur / it->n_tokens : 0.0;
         const double pct_in       = tokens.size() > 0 ? 100.0 * n_prefix_cur / tokens.size() : 0.0;
 
@@ -1151,7 +1145,7 @@ bool server_prompt_cache_disk::has_exact(const server_tokens & tokens, std::stri
     }
     const std::string name = make_name(compat, tokens.get_hash(tokens.size()));
     for (const auto & entry : entries) {
-        if (entry.model_code == model_code && entry.quant == quant && entry.name == name) {
+        if (entry.model_code == model_code && entry.quant == quant && !entry.incompatible && snapshot_id(entry.name) == name) {
             if (key) {
                 *key = cache_entry_key(entry);
             }
@@ -1194,7 +1188,7 @@ bool server_prompt_cache_disk::read_da(entry_list::iterator it, llama_context * 
 
     try {
         std::ifstream in(path, std::ios::binary);
-        const std::string file_compat = it->foreign ? it->name.substr(0, it->name.find('-')) : compat;
+        const std::string file_compat = it->foreign ? snapshot_compat(it->name) : compat;
         const auto header = read_header(in, file_compat, *it);
 
         llama_tokens tokens_data(header.size_tokens / sizeof(llama_token));
@@ -1335,7 +1329,7 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
             cur.size = fs::file_size(file, fec);
             cur.t_used = fs::last_write_time(file, fec);
 
-            const std::string file_compat = cur.name.substr(0, cur.name.find('-'));
+            const std::string file_compat = snapshot_compat(cur.name);
 
             std::ifstream in(file, std::ios::binary);
             const auto header = read_header(in, file_compat, cur);
@@ -1540,7 +1534,7 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
 
         server_prompt_cache_disk_entry cur = *it;
         // a foreign file is validated against the compat key in its own name
-        const std::string file_compat = it->foreign ? it->name.substr(0, it->name.find('-')) : compat;
+        const std::string file_compat = it->foreign ? snapshot_compat(it->name) : compat;
         const auto header = read_header(in, file_compat, cur);
 
         read_state_rest(in, header, has_mtmd, *it, state, load_draft);

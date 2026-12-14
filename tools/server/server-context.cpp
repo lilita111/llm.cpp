@@ -427,9 +427,7 @@ struct server_slot {
         return true;
     }
 
-    // Called at the start of the batch after the pre-user prefix has been
-    // decoded, before any conversation tokens are added. The recurrent state
-    // is exactly at the prefix endpoint; no rollback checkpoint is needed.
+    // Freeze the first fully evaluated cold prompt, before sampling.
     void save_system_anchor(server_prompt_cache & cache) const {
         if (!cache.disk || prompt.tokens.has_mtmd ||
                 prompt.tokens.size() < server_tokens::hash_block_size ||
@@ -446,13 +444,11 @@ struct server_slot {
         }
 
         server_prompt_cache_state state;
-        state.prompt.tokens = prompt.tokens.clone();
-        state.prompt.lora = prompt.lora;
         state.system_anchor = true;
-        // No checkpoint copies and no disk_from lineage: this is a shared root.
         const size_t n_tgt = llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t n_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
         try {
+            state.prompt = prompt.clone(); // keep rollback checkpoints for divergent continuations
             state.data.main.resize(n_tgt);
             state.data.drft.resize(n_dft);
         } catch (const std::bad_alloc &) {
@@ -464,8 +460,11 @@ struct server_slot {
             SLT_WRN(*this, "%s", "failed to serialize system anchor\n");
             return;
         }
-        if (cache.disk->save(state)) {
-            SLT_INF(*this, "saved independent system anchor: %zu tokens (zero rollback checkpoints)\n", prompt.tokens.size());
+        std::string key;
+        if (cache.disk->save(state, &key)) {
+            disk_src = std::move(key);
+            SLT_INF(*this, "saved cold system prefix: %zu tokens, %zu checkpoints\n",
+                    prompt.tokens.size(), prompt.checkpoints.size());
         }
     }
 
@@ -4787,16 +4786,6 @@ private:
 
                     const auto & spans = slot.task->params.message_spans;
                     const auto last_user_pos = spans.last_user_message_pos();
-                    const auto anchor_pos = spans.first_user_message_pos();
-                    const bool save_anchor = params_base.dynamic_kv && prompt_cache && prompt_cache->disk &&
-                            slot.task->params.cache_prompt && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
-                            !slot.task->is_stateless() && !input_tokens.has_mtmd &&
-                            anchor_pos >= (int32_t) server_tokens::hash_block_size &&
-                            anchor_pos < slot.task->n_tokens();
-                    if (save_anchor && slot.prompt.n_tokens() == anchor_pos) {
-                        slot.save_system_anchor(*prompt_cache);
-                    }
-
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // add prompt tokens for processing in the current batch
@@ -4835,11 +4824,6 @@ private:
                             /* is_prompt = */ true);
                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
-
-                        // Decode the stable prefix separately, even with checkpoints disabled.
-                        if (save_anchor && slot.prompt.n_tokens() == anchor_pos) {
-                            break;
-                        }
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
@@ -5201,8 +5185,12 @@ private:
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
 
-                // the prompt is fully processed - keep the prefix even if the generation is interrupted
-                if (params_base.save_partial_prefixes && prompt_cache &&
+                if (params_base.dynamic_kv && prompt_cache && prompt_cache->disk && slot.stats.n_prompt_cached == 0 &&
+                        slot.task->type == SERVER_TASK_TYPE_COMPLETION && slot.task->params.cache_prompt &&
+                        !slot.task->is_stateless()) {
+                    slot.disk_src.clear();
+                    slot.save_system_anchor(*prompt_cache);
+                } else if (params_base.save_partial_prefixes && prompt_cache &&
                         slot.prompt.tokens.size() >= server_tokens::hash_block_size &&
                         slot.prompt_save(*prompt_cache, /* persist = */ true)) {
                     prompt_cache->update();

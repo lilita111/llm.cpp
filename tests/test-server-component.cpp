@@ -397,7 +397,38 @@ static void test_server_prompt_cache_disk(testing & t) {
 
     {
         // two servers with different models share the directory, both started on an empty directory
-        fs::remove_all(dir);
+        {
+        const auto root = (dir / "cold").string();
+        auto cold = make_cache_state(n_tok, 100 + n_tok - 1, 5000);
+        cold.system_anchor = true;
+        std::string key;
+        {
+            server_prompt_cache_disk disk(root, compat, quant, 0, false, "a", false, false, config);
+            t.assert_true("save cold root", disk.save(cold, &key));
+            t.assert_true("system filename", key.find("/system-") != std::string::npos);
+        }
+        server_prompt_cache_disk disk(root, compat, quant, 0, false, "a", false, false, config);
+        auto next = make_cache_state(n_tok + 3, 100 + n_tok + 2, 5000);
+        server_prompt_cache_state loaded;
+        t.assert_true("reload system snapshot", disk.load(next.prompt.tokens, 0, 8192, loaded));
+        t.assert_equal("root retains checkpoints", cold.prompt.checkpoints.size(), loaded.prompt.checkpoints.size());
+        next.disk_from = key;
+        std::string branch;
+        t.assert_true("save ordinary extension", disk.save(next, &branch));
+        t.assert_true("ordinary filename", branch.find("system-") == std::string::npos);
+        auto longer = make_cache_state(n_tok + 128, 2, 5000);
+        server_prompt_cache_state selected;
+        t.assert_true("load short extension", disk.load(longer.prompt.tokens, 0, 8192, selected));
+        t.assert_equal("prefer exact tail over root", n_tok + 3, selected.prompt.tokens.size());
+        longer.disk_from = branch;
+        t.assert_true("advance ordinary extension", disk.save(longer));
+        t.assert_equal("only root and latest extension", (size_t) 2, disk.get_entries().size());
+        std::string found;
+        t.assert_true("original system root remains", disk.has_exact(cold.prompt.tokens, &found) && found == key);
+        t.assert_true("ordinary source retired", !disk.has_exact(next.prompt.tokens));
+    }
+
+    fs::remove_all(dir);
         fs::create_directories(dir);
 
         server_prompt_cache_disk disk_a(dir.string(), compat, quant, 0, false, "a", false, false, config);
