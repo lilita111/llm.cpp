@@ -13,23 +13,37 @@ Use Q4_0 or Q8_0 for K and V. On interleaved models, add
 `--cache-type-k-swa f16 --cache-type-v-swa f16` for independent sliding
 cache precision. Sliding layers retain their original attention masks.
 
-Each Chat Completions or Responses request ranks earlier adjacent user and
-assistant pairs by distinct words shared between the earlier user prompt and
-the latest user message. Matching folds ASCII case and ignores terms shorter
-than three bytes except for single-term queries. Ties favor recent pairs.
-Dynamic mode allocates the shared token budget to the latest user content
-(including inline documents), active tool results, then system/developer
-content. The remainder holds complete matched historical pairs. A pinned
-message can be clipped by the budget. A new request refreshes the selection.
-Send the full conversation through Chat Completions or Responses.
-The server does not refresh mid-generation upon seeing a literal tag.
+## Selection from readable history
 
-The server locates message bodies backwards in the rendered token text.
-Repeated strings or template transformations can make this ambiguous.
-Missing content disables selection for the request. Inspect the log for
-`matched history rows`. No tokens are prepended. Full attention keeps an
-FP16 copy of selected live K/V projections and temporarily expands other
-quantized rows during computation. The current response stays quantized.
+Send the full history on every Chat Completions or Responses request.
+The latest user text supplies the query. The full formatted prompt remains
+in the quantized cache, including unmatched history and the current request.
+System/developer content and the latest user message receive FP16 copies outside the historical budget. A miss retains these pins.
+
+The server splits an agent turn into readable inputs. Each old prompt,
+tool result and document body is a separate candidate paired with the
+next nonempty assistant body before the next user message. A new tool
+result or document can match before a reply exists. Parallel results
+and sibling documents can share the same reply. It costs tokens only once.
+
+Use paired, non-nested `<document>...</document>` tags in text, optionally
+with attributes. Each body is scored separately. Inline document bodies
+are excluded from the query itself. A self-closing tag contains no body.
+Tool results are matched by their text and, when call IDs are available,
+the function name and arguments. Only the result body and its following
+answer are promoted. The template's serialized call syntax stays in place.
+
+Matching counts distinct shared terms across the input and following assistant body, folds ASCII case and
+ignores terms under three bytes except in single-term queries. Ties favor
+recent messages. A slot that cannot fit in the remaining budget is skipped.
+The winning rows are deduplicated and sorted by original position. The
+server refreshes on each request, including tool follow-ups.
+
+Content is located backwards in the rendered prompt. Repeated strings,
+template transformations and multipart text can make alignment ambiguous.
+If content cannot be located, the server falls back to quantized history.
+Only whole tokens inside content boundaries qualify for FP16.
+Inspect `matched slots`, `FP16 rows` and `full prompt` in the server log.
 
 ## Active slot and temporary storage
 
@@ -67,4 +81,4 @@ One CPU slot, Flash Attention, no context shift, no multimodal projector,
 no separate slot persistence and no speculative mode except native draft-mtp
 with --dynamic-kv. The draft context retains its own precision settings.
 For a replay baseline use --match-turn-rows alone. This resets the slot
-and selects historical pairs only. Neither mode imports unrelated snapshots.
+and applies the same text selection. Neither mode imports unrelated snapshots.

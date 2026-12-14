@@ -1265,25 +1265,76 @@ int main(int argc, char ** argv) {
         t.assert_true("reset discards archive", !rows.file && rows.cells.empty());
     });
     t.test("matched history rows", [&](testing & t) {
-        const std::string rendered = "Xred|yes|blue|red|red fox|ok|red fox?|tool";
+        const std::string rendered = "Xred|yes|blue|tan|red fox|ok|red fox?|tool";
         std::vector<size_t> ends;
         for (size_t i = 1; i <= rendered.size(); ++i) {
             ends.push_back(i);
         }
         std::vector<server_turn_message> history = {
-            {"user", "red"}, {"assistant", "yes"}, {"user", "blue"}, {"assistant", "red"},
+            {"user", "red"}, {"assistant", "yes"}, {"user", "blue"}, {"assistant", "tan"},
             {"user", "red fox"}, {"assistant", "ok"}, {"user", "red fox?"}, {"tool", "tool"},
         };
         const std::vector<uint32_t> best = {18,19,20,21,22,23,24,26,27};
         const std::vector<uint32_t> both = {1,2,3,5,6,7,18,19,20,21,22,23,24,26,27};
-        t.assert_true("highest scoring complete pair", server_match_turn_rows(rendered, ends, history, 9) == best);
-        t.assert_true("disjoint matches in place", server_match_turn_rows(rendered, ends, history, 15) == both);
-        t.assert_true("no partial pair", server_match_turn_rows(rendered, ends, history, 5).empty());
-        const auto pinned = server_match_turn_rows(rendered, ends, history, 12, true);
-        t.assert_true("latest query and active tool take precedence",
-                pinned == std::vector<uint32_t>({29,30,31,32,33,34,35,36,38,39,40,41}));
+        t.assert_true("highest scoring complete pair", server_match_turn_rows(rendered, ends, history, 9, nullptr, false) == best);
+        t.assert_true("disjoint matches in place", server_match_turn_rows(rendered, ends, history, 15, nullptr, false) == both);
+        t.assert_true("no partial pair", server_match_turn_rows(rendered, ends, history, 5, nullptr, false).empty());
+        t.assert_true("unmatched active tool stays quantized",
+                server_match_turn_rows(rendered, ends, history, 12, nullptr, false) == best);
+        const auto pinned = server_match_turn_rows(rendered, ends, history, 0);
+        t.assert_true("latest user outside budget", pinned == std::vector<uint32_t>({29,30,31,32,33,34,35,36}));
         history[6].text = "missing";
-        t.assert_true("template mismatch", server_match_turn_rows(rendered, ends, history, 15).empty());
+        t.assert_true("template mismatch", server_match_turn_rows(rendered, ends, history, 15, nullptr, false).empty());
+    });
+    t.test("matched agent segments", [&](testing & t) {
+        using messages = std::vector<server_turn_message>;
+        const auto pick = [](const messages & history, size_t budget = 256) {
+            std::string text;
+            for (const auto & m : history) {
+                text += "|" + m.text;
+            }
+            std::vector<size_t> ends;
+            for (size_t i = 1; i <= text.size(); ++i) {
+                ends.push_back(i);
+            }
+            std::string result;
+            for (auto pos : server_match_turn_rows(text, ends, history, budget, nullptr, false)) {
+                result += text.at(pos);
+            }
+            return result;
+        };
+        messages history = {
+            {"user", "start"}, {"assistant", ""},
+            {"tool", "violet", "scan"}, {"assistant", "first"},
+            {"tool", "gold", "read"}, {"assistant", "second"},
+            {"user", "read gold"},
+        };
+        t.assert_equal("tool with following output", std::string("goldsecond"), pick(history));
+        history.back().text = "second";
+        t.assert_equal("reply-only match", std::string("goldsecond"), pick(history));
+        history.back().text = "scan";
+        t.assert_equal("call metadata selects result", std::string("violetfirst"), pick(history));
+        history.back().text = "gold violet scan";
+        t.assert_equal("highest overlap first", std::string("violetfirst"), pick(history, 11));
+        t.assert_equal("disjoint slots in causal order", std::string("violetfirstgoldsecond"), pick(history));
+        history.back().text = "nothing";
+        t.assert_true("no overlap", pick(history).empty());
+        messages docs = {
+            {"user", "start<document id='a'>violet</document><document>gold</document>"},
+            {"assistant", "report"}, {"user", "gold"},
+        };
+        t.assert_equal("one document", std::string("goldreport"), pick(docs));
+        t.assert_true("no truncated reply", pick(docs, 9).empty());
+        docs.back().text = "gold violet";
+        t.assert_equal("shared reply counted once", std::string("violetgoldreport"), pick(docs, 16));
+        docs.back().text = "gold <document>violet</document>";
+        t.assert_equal("document excluded from query", std::string("goldreport"), pick(docs));
+        t.assert_equal("parallel tool results", std::string("redblueanswer"),
+                pick({{"user","before"},{"tool","red"},{"tool","blue"},{"assistant","answer"},{"user","red blue"}}, 13));
+        t.assert_equal("current tool result", std::string("status"),
+                pick({{"user","status"},{"assistant",""},{"tool","status"}}));
+        t.assert_true("never cross a user boundary",
+                pick({{"user","before"},{"tool","gold"},{"user","gold"},{"assistant","later"},{"user","unrelated"}}).empty());
     });
     t.test("pcm_f32_to_s16",                  test_pcm_f32_to_s16);
     t.test("responses_tool_output_items",     [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_EOS, 2); });

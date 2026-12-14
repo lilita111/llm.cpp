@@ -5451,6 +5451,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     ends.push_back(rendered.size());
                 }
                 std::vector<server_turn_message> history;
+                std::map<std::string, std::string> tool_queries;
                 for (const auto & message : messages) {
                     const auto role = json_value(message, "role", std::string());
                     std::string text;
@@ -5463,10 +5464,29 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                             }
                         }
                     }
-                    history.push_back({role, text});
+                    if (role == "assistant" && message.contains("tool_calls") && message.at("tool_calls").is_array()) {
+                        for (const auto & call : message.at("tool_calls")) {
+                            const auto id = json_value(call, "id", std::string());
+                            if (!id.empty() && call.contains("function")) {
+                                const auto & fn = call.at("function");
+                                tool_queries[id] = json_value(fn, "name", std::string());
+                                if (fn.contains("arguments")) {
+                                    tool_queries[id] += " " + fn.at("arguments").dump();
+                                }
+                            }
+                        }
+                    }
+                    std::string tool_query;
+                    if (role == "tool") {
+                        const auto id = json_value(message, "tool_call_id", std::string());
+                        const auto found = tool_queries.find(id);
+                        tool_query = found == tool_queries.end() ? json_value(message, "name", std::string()) : found->second;
+                    }
+                    history.push_back({role, std::move(text), std::move(tool_query)});
                 }
-                task.matched_rows = server_match_turn_rows(rendered, ends, history, params.turn_prefix_budget, params.dynamic_kv);
-                SRV_INF("matched history rows=%zu\n", task.matched_rows.size());
+                size_t selected = 0;
+                task.matched_rows = server_match_turn_rows(rendered, ends, history, params.turn_prefix_budget, &selected);
+                SRV_INF("matched slots=%zu FP16 rows=%zu full prompt=%zu\n", selected, task.matched_rows.size(), ids.size());
             }
             task.apply_chat_session(chat_session);
 
