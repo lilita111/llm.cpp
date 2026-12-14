@@ -67,6 +67,35 @@ def create_server():
     shutil.rmtree(cache_dir, ignore_errors=True)
 
 
+@pytest.mark.parametrize("before,after", [(1, 2), (2, 1)])
+def test_cache_disk_change_pool(before, after):
+    server.n_slots = before
+    server.n_ctx = 1024 * before
+    server.start()
+    process_prompt(PROMPT_A, id_slot=before - 1)
+    server.stop()
+
+    server.n_slots = after
+    server.n_ctx = 1024 * after
+    server.start()
+    timings = process_prompt(PROMPT_A + [7], id_slot=after - 1)
+    assert TAG_DISK_LOAD in read_log()
+    assert timings["cache_n"] == len(PROMPT_A)
+
+
+def test_cache_disk_smaller_slot():
+    server.n_ctx = 1024
+    server.start()
+    process_prompt(PROMPT_A + PROMPT_B * 2)
+    server.stop()
+
+    server.n_ctx = 512
+    server.start()
+    timings = process_prompt(PROMPT_A + [7])
+    assert "restored contiguous prefix" in read_log()
+    assert timings["cache_n"] == len(PROMPT_A)
+
+
 def test_cache_disk_restart():
     server.n_ctx = 1024
     suffix = [7, 8, 9] + PROMPT_B * 2

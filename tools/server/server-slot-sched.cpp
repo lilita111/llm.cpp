@@ -213,14 +213,14 @@ static std::string config_field(const std::string & config, const char * key) {
     return config.substr(start, end == std::string::npos ? end : end - start);
 }
 
-// the load-bearing fields must match: pool count, context size, kv types, recurrent rollback depth
+// the load-bearing fields must match: architecture, kv types, recurrent rollback depth
 // draft presence is not checked: unused draft blobs are skipped on read, a missing draft starts cold
 static bool config_compatible(const std::string & saved, const std::string & current, bool force_mtp_off = false) {
     if (saved.empty()) {
         return true; // older files carry no config, the runtime quarantine covers them
     }
     // a field missing in an older config line is a wildcard, it cannot speak to the difference
-    for (const char * field : {"arch=", "slots=", "n_ctx=", "kv_unified=", "cache_k=", "cache_v=", "rs_seq="}) {
+    for (const char * field : {"arch=", "cache_k=", "cache_v=", "rs_seq="}) {
         if (force_mtp_off && strcmp(field, "rs_seq=") == 0 && config_field(current, field) == "0") {
             continue; // rs_replay blobs are converted on load into the non-MTP context
         }
@@ -232,7 +232,7 @@ static bool config_compatible(const std::string & saved, const std::string & cur
     return true;
 }
 
-// hash only the fields checked by config_compatible() so optional parts like draft= do not split folders
+// Preserve existing folder names, including the original pool layout.
 static std::string config_folder_name(const std::string & config) {
     if (config.empty()) {
         return "unknown";
@@ -252,22 +252,20 @@ static std::string config_folder_name(const std::string & config) {
             config_marker_id(key).substr(0, 8).c_str());
 }
 
-// folders of other configs are skipped without opening their blobs
+// Pool size and layout belong to the writer. Filter by KV types and
+// rollback depth here, then check the architecture in the file trailer.
 static bool config_folder_matches(const std::string & folder, const std::string & current, bool force_mtp_off) {
-    if (folder == config_folder_name(current)) {
-        return true;
+    if (current.empty() || folder == "unknown") {
+        return folder == config_folder_name(current);
     }
-    if (force_mtp_off && config_field(current, "rs_seq=") == "0") {
-        const std::string prefix = string_format("np%s-ctx%s-k%s-v%s-rs",
-                config_field(current, "slots=").c_str(),
-                config_field(current, "n_ctx=").c_str(),
-                config_field(current, "cache_k=").c_str(),
-                config_field(current, "cache_v=").c_str());
-        if (string_starts_with(folder, prefix) && !string_starts_with(folder, prefix + "0-")) {
-            return true;
-        }
+    const std::string types = "-k" + config_field(current, "cache_k=") +
+                              "-v" + config_field(current, "cache_v=") + "-rs";
+    const auto pos = folder.find(types);
+    if (pos == std::string::npos) {
+        return false;
     }
-    return false;
+    const auto depth = config_field(current, "rs_seq=");
+    return (force_mtp_off && depth == "0") || folder.compare(pos + types.size(), depth.size() + 1, depth + "-") == 0;
 }
 
 // stable identity of an entry, used for lineage tracking
@@ -524,12 +522,8 @@ void server_prompt_cache_disk::refresh() {
         if (entry.saved_config.empty()) {
             return;
         }
-        // compatible blobs live in this server's folder; incompatible ones are labelled with their own config
-        const bool compat = config_compatible(entry.saved_config, config, force_mtp_off);
-        const std::string own_cfg = config_folder_name(entry.saved_config);
-        const std::string target_cfg = compat && own_cfg != config_dir && config_field(entry.saved_config, "rs_seq=") == config_field(config, "rs_seq=")
-            ? config_dir
-            : own_cfg;
+        // Avoid moving a shared snapshot back and forth between different slot counts.
+        const std::string target_cfg = config_folder_name(entry.saved_config);
         if (entry.config_dir == target_cfg && !entry.quant.empty()) {
             return;
         }
@@ -551,7 +545,7 @@ void server_prompt_cache_disk::refresh() {
         SRV_INF("lcp_disk: sorted '%s' into config folder '%s/%s'\n", entry.name.c_str(), target_quant.c_str(), target_cfg.c_str());
         entry.quant      = target_quant;
         entry.config_dir = target_cfg;
-        entry.incompatible = !compat;
+        entry.incompatible = !config_compatible(entry.saved_config, config, force_mtp_off);
     };
 
     auto scan_file = [&](const fs::directory_entry & file, const std::string & code, const std::string & quant_dir,
@@ -1064,7 +1058,7 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
 
         if (it->n_tokens > n_tokens_max) {
             n_over_ctx++;
-            SRV_INF("lcp_disk: '%s' stored=%zu matched>=0 ver=%u key=%s size=%.2f MiB cfg=[%s] -> rejected: longer than slot context (%zu)%s\n",
+            SRV_INF("lcp_disk: '%s' stored=%zu matched>=0 ver=%u key=%s size=%.2f MiB cfg=[%s] -> full restore skipped: longer than slot context (%zu)%s\n",
                     it->name.c_str(), it->n_tokens, it->version, key_str, it->size / 1048576.0,
                     it->saved_config.c_str(), n_tokens_max, tag.c_str());
             continue;
@@ -1298,7 +1292,7 @@ bool server_prompt_cache_disk::read_da(entry_list::iterator it, llama_context * 
 
 bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state,
                                     std::string * size_on_disk, std::string * src_key, bool load_draft,
-                                    llama_context * ctx_tgt, int32_t id_slot) {
+                                    llama_context * ctx_tgt, int32_t id_slot, llama_context * empty_slot) {
     if (src_key) {
         src_key->clear();
     }
@@ -1359,7 +1353,68 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
 
     const auto it = find(tokens, n_prefix_min, n_tokens_max);
     if (it == entries.end()) {
-        return false;
+        // Only dense attention can discard a suffix without a recurrent checkpoint.
+        // Stream into an empty slot so a failed read cannot destroy a live prefix.
+        if (!empty_slot || has_mtmd || load_draft || llama_n_rs_seq(empty_slot) != 0) {
+            return false;
+        }
+        const auto * model = llama_get_model(empty_slot);
+        if (llama_model_is_recurrent(model) || llama_model_is_hybrid(model) || llama_model_n_swa(model) != 0) {
+            return false;
+        }
+        auto best = entries.end();
+        size_t matched = n_prefix_min;
+        for (auto e = entries.begin(); e != entries.end(); ++e) {
+            if (e->incompatible || e->foreign || e->n_tokens <= n_tokens_max || e->size_drft != 0) {
+                continue;
+            }
+            const size_t n = tokens.get_common_prefix_lower(e->hashes);
+            if (n > matched) {
+                matched = n;
+                best = e;
+            }
+        }
+        if (best == entries.end()) {
+            return false;
+        }
+        const int64_t started = ggml_time_us();
+        const auto path = cache_entry_path(dir, *best);
+        try {
+            std::ifstream in(path, std::ios::binary);
+            const auto header = read_header(in, compat, *best);
+            llama_tokens packed(header.size_tokens / sizeof(llama_token));
+            read_bytes(in, packed.data(), header.size_tokens);
+            auto saved = server_tokens::deserialize(packed, false);
+            if (saved.size() != best->n_tokens || saved.get_hash(saved.size()) != best->hash) {
+                return false;
+            }
+            const size_t count = std::min(n_tokens_max, saved.get_common_prefix(tokens));
+            if (count < matched || count > INT32_MAX) {
+                return false;
+            }
+            saved.keep_first(count);
+            const llama_da_span span{0, (llama_pos) count, 0};
+            const size_t bytes = llama_state_seq_read_da_file(empty_slot, path.string().c_str(),
+                    (size_t) in.tellg(), id_slot, &span, 1);
+            auto * mem = llama_get_memory(empty_slot);
+            if (!bytes || bytes != header.size_main || llama_memory_seq_pos_min(mem, id_slot) != 0 ||
+                    llama_memory_seq_pos_max(mem, id_slot) != (llama_pos) count - 1) {
+                llama_memory_seq_rm(mem, id_slot, -1, -1);
+                return false;
+            }
+            state.prompt.tokens = std::move(saved);
+            state.da_applied = true;
+            stats.n_loads++;
+            stats.size_loaded += best->size;
+            stats.t_load += ggml_time_us() - started;
+            touch(best);
+            SRV_INF("lcp_disk: restored contiguous prefix %zu/%zu into smaller slot\n", count, best->n_tokens);
+            return true;
+        } catch (const std::exception & e) {
+            llama_memory_seq_rm(llama_get_memory(empty_slot), id_slot, -1, -1);
+            SRV_WRN("lcp_disk: skipping oversized snapshot: %s\n", e.what());
+            return false;
+        }
     }
 
     SRV_TRC(" - found better prompt on disk with length %zu\n", it->n_tokens);
@@ -1833,7 +1888,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     if (disk && are_lora_equal(lora_new, disk_lora)) {
         server_prompt_cache_state state;
         std::string key;
-        if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, &disk_size, &key, ctx_dft != nullptr, dynamic_kv ? nullptr : ctx_tgt, id_slot)) {
+        if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, &disk_size, &key, ctx_dft != nullptr, dynamic_kv ? nullptr : ctx_tgt, id_slot,
+                       prompt.tokens.empty() && !ctx_dft && it_found == states.end() ? ctx_tgt : nullptr)) {
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
             state.prompt.lora = disk_lora;
             state.disk_from = std::move(key);
@@ -1859,6 +1915,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
 
         if (it_best->da_applied) {
+            if (dynamic_kv && !llama_refresh_dynamic_kv(ctx_tgt, nullptr, 0, 0)) {
+                states.erase(it_best);
+                return false;
+            }
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
             SRV_INF("lcp_disk: direct attention applied %zu tokens, read %.2f s\n",
                     it_best->prompt.tokens.size(), (t_disk_done - t_start) / 1000000.0);

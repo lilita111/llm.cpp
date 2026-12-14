@@ -150,6 +150,16 @@ static bool server_prepare_params(common_params & params, server_role_type role_
             params.n_parallel = 1;
         }
 
+        if (params.dynamic_kv && params.n_parallel < 0) {
+            params.n_parallel = 1;
+        }
+        if (params.dynamic_kv && params.n_parallel > 1) {
+            SRV_WRN("%s", "multiple slots use quantized KV without the shared FP16 overlay; use -np 1 for dynamic KV\n");
+            params.dynamic_kv = false;
+            params.match_turn_rows = false;
+            params.save_partial_prefixes |= params.save_prefixes;
+        }
+
         if (params.n_parallel < 0) {
             SRV_TRC("%s", "n_parallel is set to auto, using n_parallel = 4 and kv_unified = true\n");
 

@@ -180,7 +180,7 @@ struct server_prompt_cache_disk {
     // load_draft: false skips the draft state and checkpoint draft blobs on disk
     bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state,
               std::string * size_on_disk = nullptr, std::string * src_key = nullptr, bool load_draft = true,
-              llama_context * ctx_tgt = nullptr, int32_t id_slot = 0);
+              llama_context * ctx_tgt = nullptr, int32_t id_slot = 0, llama_context * empty_slot = nullptr);
 
     // all eligible entries sharing a prefix with tokens, longest match first
     std::vector<server_prompt_cache_disk_entry> find_candidates(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max) const;

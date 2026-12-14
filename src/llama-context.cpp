@@ -5317,7 +5317,11 @@ size_t llama_state_seq_read_da_file(llama_context * ctx, const char * filepath, 
     ctx->synchronize();
 
     auto * hyb = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx));
-    if (!hyb) {
+    auto * kv = dynamic_cast<llama_kv_cache *>(llama_get_memory(ctx));
+    // Plain KV supports an exact leading range only. Sparse retrieval
+    // remains specific to the indexed hybrid implementation.
+    if (!hyb && (!kv || n_spans != 1 || !spans || spans[0].p0 != 0 ||
+            spans[0].p1 <= 0 || spans[0].shift != 0)) {
         return 0;
     }
 
@@ -5338,7 +5342,11 @@ size_t llama_state_seq_read_da_file(llama_context * ctx, const char * filepath, 
         if (n_spans > 0) {
             span_vec.assign(spans, spans + n_spans);
         }
-        hyb->state_read_da(io, seq_id, 0, span_vec);
+        if (kv) {
+            kv->state_read_da(io, seq_id, 0, span_vec, nullptr, nullptr);
+        } else {
+            hyb->state_read_da(io, seq_id, 0, span_vec);
+        }
         return io.n_bytes();
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading direct-attention file state: %s\n", __func__, err.what());

@@ -86,3 +86,11 @@ an existing private directory to persist shared KV and checkpoints between
 sessions. A full RAM or disk restore clears the temporary FP16 archive.
 Restored rows stay quantized until evaluated again. Live prefix reuse
 retains the archive through checkpoint rollback.
+
+With `--dynamic-kv`, automatic parallelism selects one slot. An explicit
+`-np` above one keeps parallel serving and disk reuse but disables the
+process-wide FP16 overlay with a warning. Single-sequence disk snapshots
+can move between slot counts and context sizes when they fit. For plain
+full attention, an empty slot can also read a matching leading range from
+a larger snapshot. Hybrid and recurrent models need compatible state at
+the cutoff and skip snapshots that exceed the slot.
