@@ -799,34 +799,44 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
         return false;
     }
 
-    // fast path: an unchanged state already indexed in this config folder needs no directory rescan
-    for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (it->model_code == model_code && it->quant == quant && it->config_dir == config_dir && it->name == name &&
-                fs::is_regular_file(model_dir / name, ec)) {
-            SRV_TRC(" - prompt is already on disk, '%s'\n", name.c_str());
-            touch(it);
-            if (!state.disk_from.empty() && state.disk_from != cache_entry_key(*it)) {
-                remove_by_key(state.disk_from);
-            }
-            if (written_key) {
-                *written_key = cache_entry_key(*it);
-            }
-            return true;
-        }
-    }
-
+    // A partial LCP is a branch, not a replacement. Check the current index
+    // under the directory lock, including the source's partial final block.
     refresh();
 
+    const auto retire_source = [&](const std::string & new_key) {
+        if (state.disk_from.empty() || state.disk_from == new_key) {
+            return;
+        }
+
+        const auto source = std::find_if(entries.begin(), entries.end(), [&](const auto & entry) {
+            return cache_entry_key(entry) == state.disk_from;
+        });
+
+        if (source == entries.end() || source->incompatible || source->n_tokens == 0) {
+            SRV_INF("lcp_disk: keeping unverified source '%s', new branch '%s'\n",
+                    state.disk_from.c_str(), new_key.c_str());
+            return;
+        }
+
+        if (source->n_tokens > tokens.size() || tokens.get_hash(source->n_tokens) != source->hash) {
+            SRV_INF("lcp_disk: partial prefix, keeping '%s' (%zu tokens), new branch '%s' (%zu tokens)\n",
+                    state.disk_from.c_str(), source->n_tokens, new_key.c_str(), tokens.size());
+            return;
+        }
+
+        SRV_INF("lcp_disk: full prefix, replacing '%s' (%zu tokens) -> '%s' (%zu tokens)\n",
+                state.disk_from.c_str(), source->n_tokens, new_key.c_str(), tokens.size());
+        remove(source);
+    };
+
     for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (it->model_code == model_code && it->quant == quant && it->name == name) {
+        if (it->model_code == model_code && it->quant == quant && it->name == name && !it->incompatible) {
             SRV_TRC(" - prompt is already on disk, '%s'\n", name.c_str());
             touch(it);
-            if (!state.disk_from.empty() && state.disk_from != cache_entry_key(*it)) {
-                // the lineage now lives under this existing entry
-                remove_by_key(state.disk_from);
-            }
+            const std::string key = cache_entry_key(*it);
+            retire_source(key);
             if (written_key) {
-                *written_key = cache_entry_key(*it);
+                *written_key = key;
             }
             return true;
         }
@@ -922,27 +932,9 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
         *written_key = cache_entry_key(entries.back());
     }
 
-    // lineage tracking: the entry the state was restored from is replaced by this one
-    if (!state.disk_from.empty() && state.disk_from != cache_entry_key(entries.back())) {
-        SRV_INF(" - replaced restored prefix '%s' -> '%s'\n", state.disk_from.c_str(), cache_entry_key(entries.back()).c_str());
-        remove_by_key(state.disk_from);
-    }
-
-    // drop block-aligned entries fully contained in the new state, they are superseded
-    // (entries with a partial tail are kept: their uncovered tokens may diverge)
-    for (auto it = entries.begin(); it != entries.end();) {
-        const bool superseded = it->name != name && it->quant == quant && !it->incompatible &&
-                it->n_tokens > 0 && it->n_tokens % server_tokens::hash_block_size == 0 &&
-                it->n_tokens < tokens.size() && it->hashes.size() <= hashes.size() &&
-                std::equal(it->hashes.begin(), it->hashes.end(), hashes.begin());
-        if (superseded) {
-            SRV_INF(" - removing superseded prefix '%s' (covered by '%s')\n", it->name.c_str(), name.c_str());
-            auto old = it++;
-            remove(old);
-        } else {
-            ++it;
-        }
-    }
+    // Publish the new snapshot first; only then retire its fully covered source.
+    // Unrelated entries can be shared roots or independent session branches.
+    retire_source(cache_entry_key(entries.back()));
 
     SRV_INF("lcp_disk: saved %zu tokens, %.1f MiB in %.2f s (%.1f MiB/s), '%s' (main=%.1f MiB, drft=%.1f MiB, ckpts=%" PRIu64 "/%.1f MiB, cfg=%zu B)\n",
             tokens.size(), size_file / 1048576.0, (ggml_time_us() - t_start) / 1000000.0,
@@ -1032,7 +1024,7 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
 
     SRV_INF("lcp_disk: lookup incoming=%zu entries=%zu min=%zu max=%zu config=[%s]\n", tokens.size(), entries.size(), n_prefix_min, n_tokens_max, config.c_str());
 
-    size_t n_incompat_skip = 0, n_incompat_cfg = 0, n_over_ctx = 0, n_guard = 0, n_shorter = 0;
+    size_t n_incompat_skip = 0, n_incompat_cfg = 0, n_over_ctx = 0, n_shorter = 0;
     uintmax_t bytes_incompat = 0, bytes_eligible = 0;
 
     for (auto it = entries.begin(); it != entries.end(); ++it) {
@@ -1069,16 +1061,6 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
         const double pct_stored   = it->n_tokens > 0 ? 100.0 * n_prefix_cur / it->n_tokens : 0.0;
         const double pct_in       = tokens.size() > 0 ? 100.0 * n_prefix_cur / tokens.size() : 0.0;
 
-        // don't trash large prompts
-        if (n_prefix_cur < 0.25f * it->n_tokens) {
-            n_guard++;
-            SRV_INF("lcp_disk: '%s' stored=%zu matched>=%zu (%.1f%% of stored, %.1f%% in, below the 25%% guard) ver=%u key=%s size=%.2f MiB main=%.2f drft=%.2f ckpts=%" PRIu64 "/%.2f cfg=[%s] -> rejected%s\n",
-                    it->name.c_str(), it->n_tokens, n_prefix_cur, pct_stored, pct_in, it->version, key_str, it->size / 1048576.0,
-                    it->size_main / 1048576.0, it->size_drft / 1048576.0, it->n_checkpoints, it->size_checkpoints / 1048576.0,
-                    it->saved_config.empty() ? "unknown" : it->saved_config.c_str(), tag.c_str());
-            continue;
-        }
-
         if (n_prefix_cur > n_prefix_best) {
             SRV_INF("lcp_disk: '%s' stored=%zu matched>=%zu (%.1f%% of stored, %.1f%% in) ver=%u key=%s size=%.2f MiB (alloc=%.2f MiB) main=%.2f drft=%.2f ckpts=%" PRIu64 "/%.2f cfg=[%s] -> new best%s\n",
                     it->name.c_str(), it->n_tokens, n_prefix_cur, pct_stored, pct_in, it->version, key_str,
@@ -1110,9 +1092,9 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
         SRV_INF("%s", "lcp_disk: no eligible prefix, cold start\n");
     }
 
-    SRV_INF("lcp_disk: lookup summary: listed=%zu selected=%d rejected{incompatible=%zu (skip=%zu cfg=%zu), over_ctx=%zu, guard=%zu, shorter=%zu} MiB{eligible=%.1f, incompatible=%.1f}\n",
+    SRV_INF("lcp_disk: lookup summary: listed=%zu selected=%d rejected{incompatible=%zu (skip=%zu cfg=%zu), over_ctx=%zu, shorter=%zu} MiB{eligible=%.1f, incompatible=%.1f}\n",
             entries.size(), it_best != entries.end() ? 1 : 0,
-            n_incompat_skip + n_incompat_cfg, n_incompat_skip, n_incompat_cfg, n_over_ctx, n_guard, n_shorter,
+            n_incompat_skip + n_incompat_cfg, n_incompat_skip, n_incompat_cfg, n_over_ctx, n_shorter,
             bytes_eligible / 1048576.0, bytes_incompat / 1048576.0);
 
     return it_best;
@@ -1161,7 +1143,7 @@ std::vector<server_prompt_cache_disk_entry> server_prompt_cache_disk::find_candi
             continue;
         }
         const size_t lcp = tokens.get_common_prefix_lower(entry.hashes);
-        if (lcp > n_prefix_min && lcp >= entry.n_tokens / 4) {
+        if (lcp > n_prefix_min) {
             res.push_back(entry);
         }
     }
@@ -1835,13 +1817,13 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
 
         SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
 
-        // don't trash large prompts
-        if (f_keep_cur < 0.25f) {
+        // Disk-backed states survive a divergent save, so allow small LCPs.
+        if (it->disk_from.empty() && f_keep_cur < 0.25f) {
             continue;
         }
 
         // a fully preserved slot can be extended by a longer fully preserved prompt
-        const bool keep_ok = f_keep_best < f_keep_cur || (f_keep_best >= 1.0f && f_keep_cur >= 1.0f);
+        const bool keep_ok = !it->disk_from.empty() || f_keep_best < f_keep_cur || (f_keep_best >= 1.0f && f_keep_cur >= 1.0f);
         if (keep_ok && f_sim_best < f_sim_cur) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
