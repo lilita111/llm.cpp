@@ -613,6 +613,21 @@ static void test_server_prompt_reuse(testing & t) {
         t.assert_equal("cut at 50, pos_next", 0, res.pos_next);
     });
 
+    t.test("trim preserves initial recurrent anchor", [&](testing & t) {
+        auto prompt = make_prompt({{19, 19}, {39, 39}, {59, 59}, {79, 79}, {99, 99}, {105, 105}});
+        prompt.trim_checkpoints(4);
+        t.assert_equal("four checkpoints retained", size_t(4), prompt.checkpoints.size());
+        t.assert_equal("initial checkpoint retained", int64_t(20), prompt.checkpoints.front()->n_tokens);
+        t.assert_equal("latest checkpoint retained", int64_t(106), prompt.checkpoints.back()->n_tokens);
+        const auto res = prompt.get_reuse(25, true, 0, 109);
+        t.assert_true("compacted prompt reuses initial anchor", res.ckpt != nullptr);
+        t.assert_equal("initial reusable tokens", 20, res.n_past);
+        prompt.trim_checkpoints(1);
+        t.assert_equal("one checkpoint keeps initial anchor", int64_t(20), prompt.checkpoints.front()->n_tokens);
+        prompt.trim_checkpoints(0);
+        t.assert_true("zero checkpoints clears all", prompt.checkpoints.empty());
+    });
+
     t.test("swa", [&](testing & t) {
         // n_swa is 8: the live state starts at 102, the checkpoint holds the positions 92 to 99
         const auto prompt = make_prompt({{92, 99}});

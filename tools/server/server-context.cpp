@@ -1355,6 +1355,11 @@ private:
                 params_base.cache_ram_mib = 0;
             }
             params_base.cache_idle_slots = false;
+            if (params.dynamic_kv && params_base.n_ctx_checkpoints > 4) {
+                SRV_INF("dynamic KV: trimming checkpoint limit from %d to 4 (initial anchor + 3 recent)\n",
+                        params_base.n_ctx_checkpoints);
+                params_base.n_ctx_checkpoints = 4;
+            }
         }
 
         if (callback_state) {
@@ -2951,6 +2956,11 @@ private:
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
 
+        // With a single checkpoint keep the initial anchor, not the latest turn.
+        if (params_base.dynamic_kv && params_base.n_ctx_checkpoints == 1 && !slot.prompt.checkpoints.empty()) {
+            return;
+        }
+
         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
         // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
         {
@@ -2981,12 +2991,16 @@ private:
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
             // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
+            auto victim = slot.prompt.checkpoints.begin();
+            if (params_base.dynamic_kv && slot.prompt.checkpoints.size() > 1) {
+                ++victim; // preserve the original system-prefix rollback anchor
+            }
+            const auto & cur = **victim;
 
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+            slot.prompt.checkpoints.erase(victim);
         }
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
@@ -3309,7 +3323,10 @@ private:
 
                     // the task is not deferred past this point
                     slot->t_task_recv = ggml_time_us();
-                    if (plan.update_cache && prompt_cache) {
+                    const bool dynamic_divergence = params_base.dynamic_kv && !task.is_stateless() &&
+                            !slot->prompt.tokens.empty() &&
+                            slot->prompt.tokens.get_common_prefix(task.tokens) < slot->prompt.tokens.size();
+                    if ((plan.update_cache || dynamic_divergence) && prompt_cache) {
                         update_prompt_cache(*slot, task);
                     }
 
@@ -4528,12 +4545,12 @@ private:
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
 
-                                        SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
+                                        SLT_INF(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                     }
                                 }
 
                                 if (reuse.n_past == 0 && !reuse.ckpt) {
-                                    SLT_TRC(slot, "forcing full prompt re-processing due to lack of cache data (likely due to SWA or hybrid/recurrent memory, see %s)\n",
+                                    SLT_WRN(slot, "forcing full prompt re-processing due to lack of cache data (likely due to SWA or hybrid/recurrent memory, see %s)\n",
                                             "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
                                 }
 
@@ -4560,6 +4577,15 @@ private:
                             SLT_WRN(slot, "need to evaluate at least 1 token for each active slot (n_past = %d, task.n_tokens() = %d)\n", n_past, slot.task->n_tokens());
                             n_past--;
                             SLT_WRN(slot, "n_past was set to %d\n", n_past);
+                        }
+
+                        if (params_base.dynamic_kv) {
+                            const size_t before = slot.prompt.checkpoints.size();
+                            slot.prompt.trim_checkpoints(params_base.n_ctx_checkpoints);
+                            if (before != slot.prompt.checkpoints.size()) {
+                                SLT_INF(slot, "dynamic KV: trimmed checkpoints %zu -> %zu\n",
+                                        before, slot.prompt.checkpoints.size());
+                            }
                         }
 
                         // Use the final reusable length after checkpoint rollback and logits rewind.

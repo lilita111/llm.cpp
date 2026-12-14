@@ -54,6 +54,23 @@ struct server_prompt {
         };
     }
 
+    // Keep the initial rollback anchor and the most recent checkpoints.
+    // Never discard the oldest checkpoint merely because the conversation grew.
+    void trim_checkpoints(size_t limit) {
+        if (!limit) {
+            checkpoints.clear();
+            return;
+        }
+        while (checkpoints.size() > limit) {
+            if (limit == 1) {
+                checkpoints.pop_back();
+            } else {
+                auto it = checkpoints.begin();
+                checkpoints.erase(++it);
+            }
+        }
+    }
+
     // n_prefix: tokens shared with the new prompt, must be > 0
     // has_new_tokens: the new prompt is longer than n_prefix
     // n_swa: 0 if a state must end right before the next token (no SWA, or recurrent)
@@ -180,7 +197,8 @@ struct server_prompt_cache_disk {
     // load_draft: false skips the draft state and checkpoint draft blobs on disk
     bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state,
               std::string * size_on_disk = nullptr, std::string * src_key = nullptr, bool load_draft = true,
-              llama_context * ctx_tgt = nullptr, int32_t id_slot = 0, llama_context * empty_slot = nullptr);
+              llama_context * ctx_tgt = nullptr, int32_t id_slot = 0, llama_context * empty_slot = nullptr,
+              const std::vector<std::string> * excluded = nullptr);
 
     // all eligible entries sharing a prefix with tokens, longest match first
     std::vector<server_prompt_cache_disk_entry> find_candidates(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max) const;
@@ -209,7 +227,8 @@ private:
     void refresh();
 
     // the prompts are compared by their hashes, no file is read
-    entry_list::iterator find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max);
+    entry_list::iterator find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max,
+                              const std::vector<std::string> * excluded = nullptr);
 
     // a file that cannot be read is removed
     bool read(entry_list::iterator it, server_prompt_cache_state & state, bool load_draft);
@@ -279,7 +298,8 @@ struct server_prompt_cache {
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
     // lora_new: the lora config of the new prompt, the states made with another config are skipped
-    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const;
+    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp,
+            bool checkpoint_aware = false, llama_pos live_pos_min = -1) const;
 
     bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
 

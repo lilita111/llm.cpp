@@ -55,7 +55,7 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
             // guarantee that a checkpoint will result in at least one token being processed [TAG_PROMPT_LOGITS]
             SRV_TRC("checking checkpoint with [%d, %d] against %d...\n", cur.pos_min, cur.pos_max, pos_min_thold);
             // workaround for [TAG_CHECKPOINTS_FIX_POS_MIN]
-            if (cur.pos_max > res.pos_next) {
+            if (cur.pos_max > res.pos_next || cur.n_tokens > n_prefix) {
                 return false;
             }
             return cur.pos_min < pos_min_thold || cur.pos_min == 0;
@@ -1018,7 +1018,8 @@ bool server_prompt_cache_disk::remove_by_key(const std::string & key) {
     return !ec;
 }
 
-server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max) {
+server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max,
+        const std::vector<std::string> * excluded) {
     auto   it_best       = entries.end();
     size_t n_prefix_best = n_prefix_min;
 
@@ -1028,6 +1029,9 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
     uintmax_t bytes_incompat = 0, bytes_eligible = 0;
 
     for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if (excluded && std::find(excluded->begin(), excluded->end(), cache_entry_key(*it)) != excluded->end()) {
+            continue;
+        }
         const std::string tag = it->foreign ? " (foreign key)" : "";
         const char * key_str  = it->foreign ? "foreign" : "match";
 
@@ -1274,7 +1278,8 @@ bool server_prompt_cache_disk::read_da(entry_list::iterator it, llama_context * 
 
 bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state,
                                     std::string * size_on_disk, std::string * src_key, bool load_draft,
-                                    llama_context * ctx_tgt, int32_t id_slot, llama_context * empty_slot) {
+                                    llama_context * ctx_tgt, int32_t id_slot, llama_context * empty_slot,
+                                    const std::vector<std::string> * excluded) {
     if (src_key) {
         src_key->clear();
     }
@@ -1286,6 +1291,9 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
 
     // hard force load: read the named files directly, bypassing the index, the compat key and the guards
     for (const auto & file : force_files) {
+        if (excluded && std::find(excluded->begin(), excluded->end(), "force:" + file) != excluded->end()) {
+            continue;
+        }
         std::error_code fec;
         if (!fs::is_regular_file(file, fec)) {
             SRV_WRN("force load: '%s' is not a regular file, skipped\n", file.c_str());
@@ -1333,7 +1341,7 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
     // Other servers can add a compatible entry after the first scan.
     refresh();
 
-    const auto it = find(tokens, n_prefix_min, n_tokens_max);
+    const auto it = find(tokens, n_prefix_min, n_tokens_max, excluded);
     if (it == entries.end()) {
         // Only dense attention can discard a suffix without a recurrent checkpoint.
         // Stream into an empty slot so a failed read cannot destroy a live prefix.
@@ -1790,11 +1798,25 @@ void server_prompt_cache::pop_oldest() {
     states.pop_front();
 }
 
-std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const {
+std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp,
+        bool checkpoint_aware, llama_pos live_pos_min) const {
     // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
 
-    lcp = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
+    const auto reusable = [&](const server_prompt & p, int raw, llama_pos pos_min) -> int {
+        if (!checkpoint_aware || !raw) {
+            return raw;
+        }
+        if (pos_min < 0) {
+            return 0;
+        }
+        return p.get_reuse(raw, size_t(raw) < tokens_new.size(), 0, pos_min).n_past;
+    };
+    const int raw_live = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
+    lcp = reusable(prompt, raw_live, live_pos_min);
+    if (checkpoint_aware && lcp < raw_live) {
+        SRV_INF("lcp_disk: live LCP=%d, usable after rollback=%d; checking alternative prefixes\n", raw_live, lcp);
+    }
 
     float f_keep_best = is_empty ? -1.0f : float(lcp) / prompt.tokens.size(); // empty slot: any cache entry wins
     float f_sim_best  = float(lcp) / tokens_new.size();
@@ -1810,7 +1832,14 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
             continue;
         }
 
-        const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
+        const int raw_cur = it->prompt.tokens.get_common_prefix(tokens_new);
+        // A serialized recurrent state is at the end of its saved sequence.
+        // Use the conservative endpoint until it is actually restored.
+        const int lcp_cur = reusable(it->prompt, raw_cur,
+                it->prompt.tokens.empty() ? -1 : it->prompt.tokens.pos_next() - 1);
+        if (checkpoint_aware && lcp_cur < raw_cur) {
+            SRV_INF("lcp_disk: candidate LCP=%d, usable after rollback=%d\n", raw_cur, lcp_cur);
+        }
 
         const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
         const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
@@ -1818,12 +1847,12 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
         SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
 
         // Disk-backed states survive a divergent save, so allow small LCPs.
-        if (it->disk_from.empty() && f_keep_cur < 0.25f) {
+        if (!checkpoint_aware && it->disk_from.empty() && f_keep_cur < 0.25f) {
             continue;
         }
 
         // a fully preserved slot can be extended by a longer fully preserved prompt
-        const bool keep_ok = !it->disk_from.empty() || f_keep_best < f_keep_cur || (f_keep_best >= 1.0f && f_keep_cur >= 1.0f);
+        const bool keep_ok = checkpoint_aware || !it->disk_from.empty() || f_keep_best < f_keep_cur || (f_keep_best >= 1.0f && f_keep_cur >= 1.0f);
         if (keep_ok && f_sim_best < f_sim_cur) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
@@ -1864,19 +1893,41 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         src_key->clear();
     }
 
-    auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
+    const auto * model = llama_get_model(ctx_tgt);
+    const bool checkpoint_aware = dynamic_kv &&
+            (llama_model_is_recurrent(model) || llama_model_is_hybrid(model));
+    const llama_pos live_pos_min = checkpoint_aware && !prompt.tokens.empty() ?
+            llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), id_slot) : -1;
+    auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, checkpoint_aware, live_pos_min);
     auto it_disk = states.end();
     std::string disk_size;
     if (disk && are_lora_equal(lora_new, disk_lora)) {
-        server_prompt_cache_state state;
-        std::string key;
-        if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, &disk_size, &key, ctx_dft != nullptr, dynamic_kv ? nullptr : ctx_tgt, id_slot,
-                       prompt.tokens.empty() && !ctx_dft && it_found == states.end() ? ctx_tgt : nullptr)) {
+        std::vector<std::string> excluded;
+        // A high token match without a usable recurrent checkpoint must not
+        // prevent trying the next disk candidate. Never quarantine it for this.
+        while (true) {
+            server_prompt_cache_state state;
+            std::string key;
+            disk_size.clear();
+            if (!disk->load(tokens_new, lcp_best, n_ctx_slot, state, &disk_size, &key, ctx_dft != nullptr,
+                    dynamic_kv ? nullptr : ctx_tgt, id_slot,
+                    prompt.tokens.empty() && !ctx_dft && it_found == states.end() ? ctx_tgt : nullptr,
+                    checkpoint_aware ? &excluded : nullptr)) {
+                break;
+            }
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
             state.prompt.lora = disk_lora;
-            state.disk_from = std::move(key);
+            state.disk_from = key;
             it_disk = states.insert(states.end(), std::move(state));
-            it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
+            it_found = find_better(prompt, tokens_new, lora_new, lcp_best, checkpoint_aware, live_pos_min);
+            if (!checkpoint_aware || it_found == it_disk || key.empty() ||
+                    std::find(excluded.begin(), excluded.end(), key) != excluded.end()) {
+                break;
+            }
+            SRV_INF("lcp_disk: '%s' has no better usable rollback point; trying next prefix\n", key.c_str());
+            excluded.push_back(std::move(key));
+            states.erase(it_disk);
+            it_disk = states.end();
         }
     }
 
