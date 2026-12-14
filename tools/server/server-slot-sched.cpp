@@ -803,6 +803,23 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
     // under the directory lock, including the source's partial final block.
     refresh();
 
+    // Store the protection marker outside the per-config folders so it survives
+    // the index moving a cache file. The compatibility key and hash identify it.
+    const auto mark_anchor = [&]() {
+        if (!state.system_anchor) {
+            return true;
+        }
+        const auto marker = dir / (name + ".anchor");
+        std::ofstream out(marker, std::ios::trunc);
+        out << "system-prefix\n";
+        out.close();
+        if (!out) {
+            SRV_WRN("lcp_disk: failed to protect system prefix '%s'\n", name.c_str());
+            return false;
+        }
+        return true;
+    };
+
     const auto retire_source = [&](const std::string & new_key) {
         if (state.disk_from.empty() || state.disk_from == new_key) {
             return;
@@ -815,6 +832,12 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
         if (source == entries.end() || source->incompatible || source->n_tokens == 0) {
             SRV_INF("lcp_disk: keeping unverified source '%s', new branch '%s'\n",
                     state.disk_from.c_str(), new_key.c_str());
+            return;
+        }
+
+        if (is_cache_path(dir / (source->name + ".anchor"), fs::file_type::regular)) {
+            SRV_INF("lcp_disk: retaining system anchor '%s' (%zu tokens)\n",
+                    state.disk_from.c_str(), source->n_tokens);
             return;
         }
 
@@ -831,6 +854,9 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
 
     for (auto it = entries.begin(); it != entries.end(); ++it) {
         if (it->model_code == model_code && it->quant == quant && it->name == name && !it->incompatible) {
+            if (!mark_anchor()) {
+                return false;
+            }
             SRV_TRC(" - prompt is already on disk, '%s'\n", name.c_str());
             touch(it);
             const std::string key = cache_entry_key(*it);
@@ -854,6 +880,10 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
     if (limit_size > 0 && size() + size_file > limit_size) {
         SRV_WRN(" - prompt size %.3f MiB does not fit the disk cache limit %.3f MiB (used %.3f MiB), not saving - free space manually or raise LLAMA_ARG_CACHE_DISK_MAX_SIZE\n",
                 size_file / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0), size() / (1024.0 * 1024.0));
+        return false;
+    }
+
+    if (!mark_anchor()) {
         return false;
     }
 

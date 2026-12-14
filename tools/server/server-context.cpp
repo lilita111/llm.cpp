@@ -427,6 +427,48 @@ struct server_slot {
         return true;
     }
 
+    // Called at the start of the batch after the pre-user prefix has been
+    // decoded, before any conversation tokens are added. The recurrent state
+    // is exactly at the prefix endpoint; no rollback checkpoint is needed.
+    void save_system_anchor(server_prompt_cache & cache) const {
+        if (!cache.disk || prompt.tokens.has_mtmd ||
+                prompt.tokens.size() < server_tokens::hash_block_size ||
+                prompt.lora_changed || !are_lora_equal(prompt.lora, cache.disk_lora)) {
+            return;
+        }
+        llama_synchronize(ctx_tgt);
+        if (ctx_dft) {
+            llama_synchronize(ctx_dft);
+        }
+        if (llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), id) != prompt.tokens.pos_next() - 1) {
+            SLT_WRN(*this, "%s", "system anchor not fully evaluated; skipping snapshot\n");
+            return;
+        }
+
+        server_prompt_cache_state state;
+        state.prompt.tokens = prompt.tokens.clone();
+        state.prompt.lora = prompt.lora;
+        state.system_anchor = true;
+        // No checkpoint copies and no disk_from lineage: this is a shared root.
+        const size_t n_tgt = llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t n_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        try {
+            state.data.main.resize(n_tgt);
+            state.data.drft.resize(n_dft);
+        } catch (const std::bad_alloc &) {
+            SLT_WRN(*this, "%s", "not enough RAM to serialize system anchor\n");
+            return;
+        }
+        if (!n_tgt || llama_state_seq_get_data_ext(ctx_tgt, state.data.main.data(), n_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE) != n_tgt ||
+                (ctx_dft && llama_state_seq_get_data_ext(ctx_dft, state.data.drft.data(), n_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) != n_dft)) {
+            SLT_WRN(*this, "%s", "failed to serialize system anchor\n");
+            return;
+        }
+        if (cache.disk->save(state)) {
+            SLT_INF(*this, "saved independent system anchor: %zu tokens (zero rollback checkpoints)\n", prompt.tokens.size());
+        }
+    }
+
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, bool force_read = false, bool * draft_dropped = nullptr, std::string * src_key = nullptr) {
         bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx, force_read, draft_dropped, src_key);
         if (!res) {
@@ -4745,6 +4787,15 @@ private:
 
                     const auto & spans = slot.task->params.message_spans;
                     const auto last_user_pos = spans.last_user_message_pos();
+                    const auto anchor_pos = spans.first_user_message_pos();
+                    const bool save_anchor = params_base.dynamic_kv && prompt_cache && prompt_cache->disk &&
+                            slot.task->params.cache_prompt && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                            !slot.task->is_stateless() && !input_tokens.has_mtmd &&
+                            anchor_pos >= (int32_t) server_tokens::hash_block_size &&
+                            anchor_pos < slot.task->n_tokens();
+                    if (save_anchor && slot.prompt.n_tokens() == anchor_pos) {
+                        slot.save_system_anchor(*prompt_cache);
+                    }
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
@@ -4784,6 +4835,11 @@ private:
                             /* is_prompt = */ true);
                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
+
+                        // Decode the stable prefix separately, even with checkpoints disabled.
+                        if (save_anchor && slot.prompt.n_tokens() == anchor_pos) {
+                            break;
+                        }
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {

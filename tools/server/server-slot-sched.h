@@ -101,6 +101,9 @@ struct server_prompt_cache_state {
     // the state was already applied to the target context via direct attention
     bool da_applied = false;
 
+    // An independently restorable root must survive a fully matching extension.
+    bool system_anchor = false;
+
     size_t size() const {
         size_t res = data.size();
 
