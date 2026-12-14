@@ -353,9 +353,25 @@ struct server_slot {
 
     server_prompt prompt;
 
-    bool prompt_save(server_prompt_cache & prompt_cache) const {
+    // key of the disk prefix this prompt was restored from, saves replace it in place
+    // mutable: prompt_save is const, the lineage key still advances with every save
+    mutable std::string disk_src;
+
+    // set before prompt cache update, used for the TTFT profile line
+    int64_t t_task_recv = 0;
+
+    bool prompt_save(server_prompt_cache & prompt_cache, bool persist = false) const {
         if (prompt.tokens.size() == 0) {
             return false;
+        }
+
+        // the identical state is already durable, do not snapshot gigabytes of KV to re-save it
+        {
+            std::string existing;
+            if (prompt_cache.on_disk_exact(prompt, &existing)) {
+                disk_src = std::move(existing);
+                return false;
+            }
         }
 
         const int64_t t_start = ggml_time_us();
@@ -373,12 +389,37 @@ struct server_slot {
             return false;
         }
 
+        // saving replaces the disk prefix this prompt was restored from
+        cur->disk_from = disk_src;
+
+        const int64_t t_ser = ggml_time_us();
         const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        SRV_INF("serialized prompt state, %.1f MiB in %.2f s\n", cur_size / 1048576.0, (ggml_time_us() - t_ser) / 1000000.0);
         if (n_tgt != cur_size_tgt || n_dft != cur_size_dft) {
             SLT_ERR(*this, "%s", "failed to save complete prompt state\n");
             prompt_cache.states.pop_back();
             return false;
+        }
+
+        // too large for the RAM cache - persist it on disk, do not keep it in RAM
+        if (prompt_cache.limit_size > 0 && cur_size > prompt_cache.limit_size) {
+            std::string key;
+            prompt_cache.spill_to_disk(*cur, &key);
+            if (!key.empty()) {
+                // the lineage continues under this key, the next save replaces it
+                disk_src = std::move(key);
+            }
+            prompt_cache.states.pop_back();
+            srv_stages().banner("33", "MAIN LOOP : PREFIX EXCEEDS RAM CACHE - SAVED TO DISK");
+        } else if (persist) {
+            // write-through, the prefix must survive without a clean shutdown
+            std::string key;
+            prompt_cache.spill_to_disk(*cur, &key);
+            if (!key.empty()) {
+                // the lineage continues under this key, the next save replaces it
+                disk_src = std::move(key);
+            }
         }
 
         SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
@@ -386,8 +427,8 @@ struct server_slot {
         return true;
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, bool force_read = false, bool * draft_dropped = nullptr, std::string * src_key = nullptr) {
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx, force_read, draft_dropped, src_key);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -397,6 +438,8 @@ struct server_slot {
 
     void prompt_clear() {
         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
+
+        disk_src.clear();
 
         mem.seq_rm(id, -1, -1);
 
@@ -432,7 +475,7 @@ struct server_slot {
     // not in server_slot_stats to avoid copying to every task result
     std::vector<uint64_t> n_accepted_per_pos;
 
-    std::function<void(int /* id_slot */)>   callback_on_release;
+    std::function<void(const server_slot &)> callback_on_release;
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
 
     // this is for printing timings with slot progress, not part of metrics
@@ -709,7 +752,7 @@ struct server_slot {
 
             reset();
 
-            callback_on_release(id);
+            callback_on_release(*this);
         }
     }
 
@@ -1173,7 +1216,33 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
+    // keeps the prompts for the next start, the idle slots included
+    void flush_prompt_cache() {
+        if (!prompt_cache || !prompt_cache->disk) {
+            return;
+        }
+
+        srv_stages().banner("31", "MAIN LOOP : SHUTDOWN - CACHE FLUSH TO DISK");
+        const int64_t t_flush = ggml_time_us();
+
+        for (auto & slot : slots) {
+            if (!slot.is_processing()) {
+                slot.prompt_save(*prompt_cache);
+            } else if (params_base.save_partial_prefixes &&
+                    slot.task && slot.prompt.tokens.size() < (size_t) slot.task->n_tokens() &&
+                    slot.prompt.tokens.size() >= server_tokens::hash_block_size) {
+                // the slot is mid-prefill, its prompt is the processed prefix
+                slot.prompt_save(*prompt_cache);
+            }
+        }
+
+        prompt_cache->flush_to_disk();
+        SRV_INF("cache flush to disk took %.2f s\n", (ggml_time_us() - t_flush) / 1000000.0);
+    }
+
     void destroy() {
+        flush_prompt_cache();
+
         spec.reset();
         spec_init.reset();
 
@@ -1242,6 +1311,8 @@ private:
     // load the model and initialize llama_context
     // this may also be called to resume from sleeping state
     bool load_model(common_params & params) {
+        srv_stages().banner("32", "STAGE 2/9 : MODEL RESOLVE");
+
         load_progress_data load_progress_text  (this, "text_model");
         load_progress_data load_progress_mmproj(this, "mmproj_model");
         load_progress_data load_progress_spec  (this, "spec_model");
@@ -1274,8 +1345,10 @@ private:
                 SRV_ERR("%s", "matched rows require -np 1 -ngl 0 -fa on, Q4_0/Q8_0 K and V, no shift or mmproj. Dynamic KV allows draft-mtp only and requires slot file actions disabled\n");
                 return false;
             }
-            // Serialized sequence states do not include the F16 overlay.
-            params_base.cache_ram_mib = 0;
+            // Keep the live FP16 archive until a different sequence is actually loaded.
+            if (!params.dynamic_kv || !params.save_prefixes || params.cache_disk_path.empty()) {
+                params_base.cache_ram_mib = 0;
+            }
             params_base.cache_idle_slots = false;
         }
 
@@ -1389,6 +1462,7 @@ private:
                 return false;
             }
         }
+        srv_stages().banner("32", "STAGE 3/9 : MODEL LOADED");
 
         vocab = llama_model_get_vocab(model_tgt);
 
@@ -1444,6 +1518,8 @@ private:
         }
 
         if (has_mmproj) {
+            srv_stages().banner("32", "STAGE 4/9 : MULTIMODAL INIT");
+
             if (!is_resume) {
                 mtmd_helper_log_set(common_log_default_callback, nullptr);
             }
@@ -1551,6 +1627,7 @@ private:
         slots.clear();
 
         ctx_tgt_seq_rm_type = common_context_can_seq_rm(ctx_tgt);
+        srv_stages().banner("32", "STAGE 5/9 : CAPABILITY PROBE");
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             SRV_WRN("%s", "speculative decoding not supported by this context\n");
         }
@@ -1564,6 +1641,7 @@ private:
                 params_base.n_parallel, n_ctx_slot(), params_base.kv_unified ? "true" : "false");
 
         // initialize slots
+        srv_stages().banner("32", "STAGE 6/9 : SLOTS");
         for (int i = 0; i < params_base.n_parallel; i++) {
             slots.emplace_back();
         }
@@ -1620,8 +1698,18 @@ private:
 
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
-            slot.callback_on_release = [this](int id_slot) {
-                queue_tasks.pop_deferred_task(id_slot);
+            slot.callback_on_release = [this](const server_slot & slot) {
+                queue_tasks.pop_deferred_task(slot.id);
+
+                // persist the prefix of the finished or interrupted task, do not wait for a clean shutdown
+                if ((params_base.save_partial_prefixes || (params_base.dynamic_kv && prompt_cache && prompt_cache->disk)) && prompt_cache &&
+                        slot.prompt.tokens.size() >= server_tokens::hash_block_size &&
+                        slot.prompt_save(*prompt_cache, /* persist = */ true)) {
+                    prompt_cache->update();
+                    const bool partial = slot.task_prev && slot.prompt.tokens.size() < (size_t) slot.task_prev->n_tokens();
+                    srv_stages().banner("33", partial ? "MAIN LOOP : PARTIAL PREFIX SAVED (INTERRUPTED PREFILL)"
+                                                      : "MAIN LOOP : RESPONSE DONE - PREFIX SAVED");
+                }
             };
 
             slot.callback_on_reset = [this](const server_slot & slot) {
@@ -1676,7 +1764,28 @@ private:
             params_base.cache_idle_slots = false;
         }
 
+        model_name = server_get_model_name(params_base);
+
+        const bool cache_disk_enabled = params_base.save_prefixes && !params_base.cache_disk_path.empty();
+        if (params_base.save_prefixes && !cache_disk_enabled) {
+            SRV_WRN("%s", "disk persistence requires --cache-disk PATH\n");
+        }
+
         if (params_base.cache_ram_mib != 0) {
+            srv_stages().banner("32", "STAGE 7/9 : PROMPT CACHE (RAM + DISK)");
+
+            if (!params_base.cache_ram_explicit) {
+                const uint64_t avail = common_ram_available_bytes();
+                if (avail > 0) {
+                    const int32_t phys_mib = (int32_t) std::max<uint64_t>(64, (avail / 4) / (1024ull*1024));
+                    if (phys_mib < params_base.cache_ram_mib) {
+                        SRV_INF("default RAM cache capped to %d MiB from physical available RAM (%.2f GiB)\n",
+                                phys_mib, avail / 1073741824.0);
+                        params_base.cache_ram_mib = phys_mib;
+                    }
+                }
+            }
+
             if (params_base.cache_ram_mib < 0) {
                 SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
             } else {
@@ -1685,8 +1794,53 @@ private:
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            prompt_cache->dynamic_kv = params_base.dynamic_kv;
+
+            if (cache_disk_enabled) {
+                const size_t limit_size = 1024ull*1024ull*(params_base.cache_disk_max_size_mib < 0 ? 0 : params_base.cache_disk_max_size_mib);
+
+                std::string cache_quant = llama_ftype_name(llama_model_ftype(model_tgt));
+                for (auto & c : cache_quant) {
+                    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')) {
+                        c = '_';
+                    }
+                }
+
+                prompt_cache->disk_lora = params_base.lora_adapters;
+
+                // --per-model off: prefixes are shared between releases of the same model,
+                // the identity relaxes from the exact file to the architecture + quantisation
+                const auto disk_compat = params_base.cache_disk_per_model
+                    ? server_prompt_cache_disk_compat(params_base)
+                    : server_prompt_cache_disk_compat_shared(model_tgt, params_base);
+
+                char model_desc[128];
+                llama_model_desc(model_tgt, model_desc, sizeof(model_desc));
+
+                const std::string disk_config = string_format(
+                        "model=%s arch=%s quant=%s slots=%d n_ctx=%d kv_unified=%s cache_k=%s cache_v=%s rs_seq=%u%s%s",
+                        model_name.c_str(), model_desc, cache_quant.c_str(),
+                        params_base.n_parallel, n_ctx, params_base.kv_unified ? "true" : "false",
+                        ggml_type_name(params_base.cache_type_k), ggml_type_name(params_base.cache_type_v),
+                        params_base.speculative.need_n_rs_seq(),
+                        params_base.speculative.draft.mparams.path.empty() ? "" : " draft=",
+                        params_base.speculative.draft.mparams.path.empty() ? "" : params_base.speculative.draft.mparams.path.c_str());
+
+                prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
+                        params_base.cache_disk_path, disk_compat, cache_quant, limit_size,
+                        mctx != nullptr, model_name, params_base.cache_disk_per_model, params_base.cache_disk_force_read, disk_config,
+                        params_base.cache_force_load, !is_resume, params_base.force_mtp_off);
+
+                if (params_base.force_mtp_off && params_base.speculative.need_n_rs_seq() == 0) {
+                    SRV_INF("%s", "MTP conversion enabled: rs_replay disk prefixes will be converted on load\n");
+                }
+            }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
+
+            if (cache_disk_enabled) {
+                SRV_WRN("%s", "--cache-disk needs the RAM prompt cache, it is ignored\n");
+            }
         }
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
 
@@ -1696,8 +1850,6 @@ private:
         } else {
             SRV_TRC("%s", "context checkpoints disabled\n");
         }
-
-        model_name = server_get_model_name(params_base);
 
         model_aliases = params_base.model_alias;
         model_tags    = params_base.model_tags;
@@ -1718,6 +1870,8 @@ private:
 
     // unlike load_model(), this is only called once during initialization
     bool init() {
+        srv_stages().banner("32", "STAGE 8/9 : SERVER INIT");
+
         GGML_ASSERT(ctx_tgt   != nullptr);
         GGML_ASSERT(model_tgt != nullptr);
 
@@ -1910,10 +2064,15 @@ private:
         const int64_t t_start = ggml_time_us();
 
         slot.prompt_save(*prompt_cache);
+        const int64_t t_save = ggml_time_us();
 
         const auto lora = get_task_lora(task);
 
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+        // the lineage key carries over across turns, only a restore replaces it
+        bool draft_dropped = false;
+        std::string src_key;
+        bool loaded = slot.prompt_load(*prompt_cache, task.tokens, lora, params_base.cache_disk_force_read, &draft_dropped, &src_key);
+        if (!loaded) {
             slot.prompt_clear();
 
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
@@ -1923,15 +2082,31 @@ private:
 
                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
 
-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
-                    slot.prompt_clear();
-                }
+                loaded = slot.prompt_load(*prompt_cache, task.tokens, lora, params_base.cache_disk_force_read, &draft_dropped, &src_key);
             }
         }
+        // every failed candidate is quarantined, keep walking the list until a valid prefix applies
+        int attempts_left = prompt_cache->disk ? int(prompt_cache->disk->get_entries().size()) : 0;
+        while (!loaded && attempts_left-- > 0) {
+            SLT_INF(slot, "%s", "retrying prompt restore with the next best match\n");
+            loaded = slot.prompt_load(*prompt_cache, task.tokens, lora, params_base.cache_disk_force_read, &draft_dropped, &src_key);
+            if (!loaded) {
+                slot.prompt_clear();
+            }
+        }
+        if (!src_key.empty()) {
+            slot.disk_src = std::move(src_key);
+        }
+
+        if (draft_dropped) {
+            // the draft works with an empty context, it catches up within a few generated tokens
+            SRV_INF("%s", "draft state dropped, speculative decoding continues with a cold draft\n");
+        }
+        SRV_INF("prompt cache update: save %.2f ms, load %.2f ms\n", (t_save - t_start) / 1000.0, (ggml_time_us() - t_save) / 1000.0);
 
         prompt_cache->update();
 
-        SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+        SRV_TRC("prompt cache update took %.2f ms total\n", (ggml_time_us() - t_start) / 1000.0);
     }
 
     // return true if at least one slot has been cleared
@@ -2005,6 +2180,10 @@ private:
             }
         }
         slot.lora = task_loras;
+
+        if (prompt_cache && prompt_cache->disk && !are_lora_equal(slot.lora, prompt_cache->disk_lora)) {
+            slot.prompt.lora_changed = true;
+        }
 
         // if using alora, make sure it's only a single one requested and active
         size_t alora_invocation_start = task.tokens.size();
@@ -3123,6 +3302,7 @@ private:
                     }
 
                     // the task is not deferred past this point
+                    slot->t_task_recv = ggml_time_us();
                     if (plan.update_cache && prompt_cache) {
                         update_prompt_cache(*slot, task);
                     }
@@ -3236,6 +3416,10 @@ private:
                     res->n_processing_slots  = n_processing_slots;
                     res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
                     res->metrics             = metrics;
+
+                    if (prompt_cache && prompt_cache->disk) {
+                        res->cache_disk = prompt_cache->disk->get_stats();
+                    }
 
                     if (task.metrics_reset_bucket) {
                         metrics.reset_bucket();
@@ -3372,6 +3556,9 @@ private:
 
                         slot->prompt.clear();
                         slot->prompt.tokens = std::move(restored);
+
+                        // the lora config of a slot file is not known
+                        slot->prompt.lora_changed = true;
                     } catch (const std::exception & err) {
                         slot->prompt_clear();
                         send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
@@ -3612,6 +3799,17 @@ private:
             SRV_INF("avg t_sampl       = %f ms\n", (double) t_sampl / n_sampl / 1000.0);
         }
 #endif
+
+        // stage banner for the current loop phase, prints only on change
+        {
+            bool any_prefill = false;
+            bool any_gen     = false;
+            for (const auto & slot : slots) {
+                any_prefill = any_prefill || slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_WAIT_OTHER || slot.state == SLOT_STATE_PROCESSING_PROMPT;
+                any_gen     = any_gen     || slot.state == SLOT_STATE_DONE_PROMPT || slot.state == SLOT_STATE_GENERATING;
+            }
+            srv_stages().phase("36", any_prefill ? "MAIN LOOP : PREFILL" : any_gen ? "MAIN LOOP : GENERATION" : "MAIN LOOP : IDLE");
+        }
 
         // check if all slots are idle
         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
@@ -4400,7 +4598,17 @@ private:
                     // truncate any tokens that are beyond n_past for this slot
                     const llama_pos p0 = slot.prompt.tokens.pos_next();
 
-                    SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
+                    {
+                        static thread_local int64_t t_prev_chunk = 0;
+                        static thread_local int   n_prev_tokens  = 0;
+                        const int64_t t_now = ggml_time_us();
+                        const int dt  = t_prev_chunk > 0 ? int((t_now - t_prev_chunk) / 1000) : 0;
+                        const int inc = slot.prompt.n_tokens() - n_prev_tokens;
+                        SLT_INF(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)%s\n", slot.prompt.n_tokens(), p0,
+                                dt > 0 && inc > 0 ? string_format(" (+%d tok in %d ms, %d tok/s)", inc, dt, inc * 1000 / dt).c_str() : "");
+                        t_prev_chunk = t_now;
+                        n_prev_tokens  = slot.prompt.n_tokens();
+                    }
 
                     slot.mem.seq_rm(slot.id, p0, -1);
 
@@ -4905,6 +5113,14 @@ private:
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
 
+                // the prompt is fully processed - keep the prefix even if the generation is interrupted
+                if (params_base.save_partial_prefixes && prompt_cache &&
+                        slot.prompt.tokens.size() >= server_tokens::hash_block_size &&
+                        slot.prompt_save(*prompt_cache, /* persist = */ true)) {
+                    prompt_cache->update();
+                    srv_stages().banner("33", "MAIN LOOP : PROMPT COMPLETE - PREFIX SAVED");
+                }
+
                 if (slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
                 }
@@ -4938,6 +5154,9 @@ private:
                 slot.stats.update_prompt_last();
                 slot.t_print_last = t_now;
                 slot.n_gen_last = 0;
+                SLT_INF(slot, "TTFT: %.2f ms total (cache+prefill+sample), %.2f ms prefill-only | prompt=%d cached=%" PRIu64 " processed=%" PRIu64 "\n",
+                        (t_now - slot.t_task_recv) / 1000.0, slot.stats.t_prompt_ms(),
+                        slot.task->n_tokens(), slot.stats.n_prompt_cached, slot.stats.n_prompt_processed);
             }
 
             slot.stats.update_gen_last();

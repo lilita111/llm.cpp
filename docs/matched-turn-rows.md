@@ -6,7 +6,7 @@ PranavUttarkar at 2fa2d57.
 
 ```sh
 build/bin/llama-server -m model.gguf --no-mmproj -ngl 0 -np 1 -fa on -c 8192 \
-    -ctk q8_0 -ctv q8_0 --dynamic-kv --turn-prefix-budget 2048
+    -ctk q8_0 -ctv q8_0 --dynamic-kv
 ```
 
 Use Q4_0 or Q8_0 for K and V. On interleaved models, add
@@ -80,5 +80,9 @@ Qwen3.5 draft-mtp. Qwen4 and production performance remain unverified.
 One CPU slot, Flash Attention, no context shift, no multimodal projector,
 no separate slot persistence and no speculative mode except native draft-mtp
 with --dynamic-kv. The draft context retains its own precision settings.
-For a replay baseline use --match-turn-rows alone. This resets the slot
-and applies the same text selection. Neither mode imports unrelated snapshots.
+
+The historical selection budget is 2048 tokens. Add `--cache-disk PATH` with
+an existing private directory to persist shared KV and checkpoints between
+sessions. A full RAM or disk restore clears the temporary FP16 archive.
+Restored rows stay quantized until evaluated again. Live prefix reuse
+retains the archive through checkpoint rollback.

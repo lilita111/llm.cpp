@@ -3,8 +3,12 @@
 #include "server-common.h"
 #include "server-task.h"
 
+#include "file-lock.h"
+
+#include <filesystem>
 #include <list>
 #include <memory>
+#include <string>
 #include <vector>
 
 // which prompt goes to which slot: slot prompt state, prompt cache and slot selection
@@ -28,9 +32,13 @@ struct server_prompt {
     // TODO: slot files do not store it
     std::vector<common_adapter_lora_info> lora;
 
+    // some tokens were processed with a lora config other than the one at startup
+    bool lora_changed = false;
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
+        lora_changed = false;
     }
 
     int n_tokens() const {
@@ -42,6 +50,7 @@ struct server_prompt {
             tokens.clone(),
             checkpoints,
             lora,
+            lora_changed,
         };
     }
 
@@ -66,6 +75,15 @@ struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
 
+    // non-empty when the state was restored from a disk entry: saving replaces that entry
+    std::string disk_from;
+
+    // human-readable config the state was saved with, empty for older files
+    std::string saved_config;
+
+    // the state was already applied to the target context via direct attention
+    bool da_applied = false;
+
     size_t size() const {
         size_t res = data.size();
 
@@ -77,13 +95,174 @@ struct server_prompt_cache_state {
     }
 };
 
+// model-{id hash}/{quant}/{config}/{compat}-{prompt hash}.cache, unsorted entries from older versions have no {quant}/{config} levels
+// file: header | hash chain | tokens | state | draft state | checkpoints
+// the directory can be shared by many servers, every operation holds a lock on it
+
+struct server_prompt_cache_disk_entry {
+    std::string model_code; // empty for a legacy file in the root
+    std::string quant;      // empty for an unsorted file directly under the model folder
+    std::string config_dir; // per-config subfolder under quant, empty for an unsorted file
+    std::string name;
+
+    // the file was saved under another compat key, used only as a fallback
+    bool foreign = false;
+
+    // the stored config cannot produce a state for this server (e.g. other slots/draft), never selected
+    bool incompatible = false;
+
+    // config line of version 2 files, read from the file trailer at scan time
+    std::string saved_config;
+
+    // section sizes from the header, read at scan time for diagnostics
+    uint32_t version = 0;
+    uint64_t n_checkpoints = 0;
+    uint64_t size_main = 0;
+    uint64_t size_drft = 0;
+    uint64_t size_checkpoints = 0;
+    uintmax_t size_allocated = 0;
+    bool has_skip_marker = false;
+
+    size_t size = 0; // in bytes
+    std::filesystem::file_time_type t_used;
+
+    // only eligible files have hashes loaded; other files count toward the size limit
+    size_t n_tokens = 0;
+
+    server_tokens::prefix_hash hash = {}; // of the whole prompt
+    std::vector<server_tokens::prefix_hash> hashes;
+
+    std::string rel_path() const {
+        std::string p;
+        if (!model_code.empty()) {
+            p += model_code + "/";
+        }
+        if (!quant.empty()) {
+            p += quant + "/";
+        }
+        if (!config_dir.empty()) {
+            p += config_dir + "/";
+        }
+        return p + name;
+    }
+};
+
+struct server_prompt_cache_disk {
+    // compat: 16 hex chars, changes when the saved states can no longer be used (other model, mmproj, etc.)
+    // quant: folder level inside the model folder, only the matching one is indexed
+    // limit_size: in bytes, 0 = no limit
+    server_prompt_cache_disk(const std::string & dir, const std::string & compat, const std::string & quant, size_t limit_size, bool has_mtmd,
+                             const std::string & model_id, bool per_model, bool force_read, const std::string & config,
+                             const std::vector<std::string> & force_files = {}, bool log_startup = false, bool force_mtp_off = false);
+
+    const std::string & get_model_code() const { return model_code; }
+
+    // the config this server was started with, written into new files and shown on restore mismatches
+    const std::string & get_config() const { return config; }
+
+    bool get_force_mtp_off() const { return force_mtp_off; }
+
+    // the files as of the last operation, another server can change them at any time
+    const std::list<server_prompt_cache_disk_entry> & get_entries() const { return entries; }
+
+    size_t size() const;
+
+    server_prompt_cache_disk_stats get_stats() const;
+
+    // keeps the saved prompts that are a prefix of this one, removes the oldest files if over the limit
+    // written_key (optional): key of the entry the state was written to, for lineage tracking
+    bool save(const server_prompt_cache_state & state, std::string * written_key = nullptr);
+
+    // loads the saved prompt that shares the longest prefix with the tokens
+    // n_prefix_min: the saved prompt must share more tokens than this
+    // n_tokens_max: longer saved prompts are skipped
+    // src_key (optional): key of the entry the state was read from, for lineage tracking
+    // load_draft: false skips the draft state and checkpoint draft blobs on disk
+    bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state,
+              std::string * size_on_disk = nullptr, std::string * src_key = nullptr, bool load_draft = true,
+              llama_context * ctx_tgt = nullptr, int32_t id_slot = 0);
+
+    // all eligible entries sharing a prefix with tokens, longest match first
+    std::vector<server_prompt_cache_disk_entry> find_candidates(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max) const;
+
+    // direct attention budget in bytes, derived from available physical RAM
+    size_t get_da_budget_bytes() const;
+
+    // hash-only check against the last index state: does any entry match more than n_prefix_min tokens
+    bool has_better(const server_tokens & tokens, size_t n_prefix_min) const;
+
+    // is the exact state already on disk, key (optional) is the entry it lives under
+    bool has_exact(const server_tokens & tokens, std::string * key = nullptr) const;
+
+    // marks the entry as unusable for this process, the file stays on disk
+    void quarantine(const std::string & key);
+
+private:
+    using entry_list = std::list<server_prompt_cache_disk_entry>;
+
+    void lcp_index(const std::string & model_id) const;
+
+    // removes the entry with this key, the file included; used to replace restored prefixes in place
+    bool remove_by_key(const std::string & key);
+
+    // reads the directory again, the lock must be held
+    void refresh();
+
+    // the prompts are compared by their hashes, no file is read
+    entry_list::iterator find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max);
+
+    // a file that cannot be read is removed
+    bool read(entry_list::iterator it, server_prompt_cache_state & state, bool load_draft);
+
+    // stream an oversize prefix from disk, keeping only the sink, relevant middle blocks and tail in attention KV
+    bool read_da(entry_list::iterator it, llama_context * ctx_tgt, int32_t id_slot, const server_tokens & tokens_new,
+                 server_prompt_cache_state & state, std::string * size_on_disk);
+
+    bool remove(entry_list::iterator it);
+
+    // marks the entry as the most recently used one
+    void touch(entry_list::iterator it);
+
+    std::filesystem::path dir;
+    std::string model_code;
+    std::string compat;
+    std::string quant;
+    std::string config;
+    std::string config_dir;
+    std::vector<std::string> force_files; // loaded on demand, bypassing the index and the guards
+    size_t limit_size;
+    bool has_mtmd;
+    bool per_model;
+    bool force_read;
+    bool force_mtp_off = false;
+
+    // oldest first
+    entry_list entries;
+
+    common_file_lock lock;
+
+    server_prompt_cache_disk_stats stats;
+};
+
+// id of everything that makes a saved state unusable when it changes
+std::string server_prompt_cache_disk_compat(const common_params & params);
+
+// relaxed variant used when --per-model is off, see the .cpp for the difference
+std::string server_prompt_cache_disk_compat_shared(const llama_model * model, const common_params & params);
+
 struct server_prompt_cache {
+    bool dynamic_kv = false;
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
     }
 
     std::list<server_prompt_cache_state> states;
+
+    // optional, the states that are dropped from the RAM are saved there
+    std::unique_ptr<server_prompt_cache_disk> disk;
+    // disk files share the startup lora config in their compatibility key
+    std::vector<common_adapter_lora_info> disk_lora;
 
     // in bytes, 0 = no limit
     size_t limit_size = 0;
@@ -104,10 +283,33 @@ struct server_prompt_cache {
 
     bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
 
-    // restore the result of find_better into the slot `id_slot`
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+    // is the exact state already durable on disk (lora must match)
+    bool on_disk_exact(const server_prompt & state, std::string * key = nullptr) const {
+        return disk && !state.lora_changed && are_lora_equal(state.lora, disk_lora) && disk->has_exact(state.tokens, key);
+    }
+
+    // restore the best match into slot `id_slot`, skipping disk entries longer than `n_ctx_slot`
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, bool force_read = false, bool * draft_dropped = nullptr, std::string * src_key = nullptr);
 
     void update();
+
+    // saves all the states to disk, they stay in the RAM
+    void flush_to_disk();
+
+    // persist a transient state on disk without keeping it in the RAM cache
+    // written_key (optional): key the state was written to, for lineage tracking
+    bool spill_to_disk(server_prompt_cache_state & state, std::string * written_key = nullptr) {
+        if (!disk) {
+            return false;
+        }
+        save_to_disk(state, written_key);
+        return true;
+    }
+
+private:
+    void save_to_disk(server_prompt_cache_state & state, std::string * written_key = nullptr);
+
+    void pop_oldest();
 };
 
 // what the scheduler needs to know about a slot

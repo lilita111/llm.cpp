@@ -676,6 +676,14 @@ struct common_params {
     int32_t turn_prefix_budget = 2048;
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
+    bool save_prefixes = false;
+    bool save_partial_prefixes = false; // save the processed prefix of prompts interrupted mid-prefill
+    std::string cache_disk_path;             // directory of the disk prompt cache
+    int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
+    bool cache_disk_per_model = false;
+    bool cache_disk_force_read = false; // read prefixes saved under another compat key, drop the draft state if it does not apply
+    bool force_mtp_off = false;         // allow loading rs_replay (MTP) prefixes into a non-MTP context
+    std::vector<std::string> cache_force_load; // load these .cache files on demand, bypassing the index and the guards
 
     // llama-connect params
     bool        server_connect      = false;
@@ -822,6 +830,10 @@ struct common_params {
 void common_init();
 
 void common_params_print_info(const common_params & params, bool print_devices = true);
+
+// physical RAM in bytes, 0 when unavailable
+uint64_t common_ram_total_bytes();
+uint64_t common_ram_available_bytes();
 std::string common_params_get_system_info(const common_params & params);
 
 bool parse_cpu_range(const std::string & range, bool(&boolmask)[GGML_MAX_N_THREADS]);

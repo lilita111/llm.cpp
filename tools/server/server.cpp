@@ -911,6 +911,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
     }
 
     server_connect connect_proc;
+    srv_stages().banner("32", "STAGE 9/9 : HTTP LISTEN");
     if (!server_on_listening(ctx_http, params, connect_proc)) {
         ctx_http.stop();
         ctx_http.join();
@@ -931,6 +932,8 @@ static int server_run_instance(common_params & params, server_role & role, commo
 
     // this call blocks the main thread until queue_tasks.terminate() is called
     ctx_server.start_loop();
+
+    SRV_INF("%s", "main loop exited, saving the prompt cache to disk...\n");
 
     clean_up();
     ctx_http.join();
@@ -1009,6 +1012,8 @@ int llama_server(int argc, char ** argv) {
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
     }
+
+    srv_stages().banner("32", "STAGE 1/9 : ARGS PARSED");
 
     SRV_INF("%s", "initializing ...\n");
 

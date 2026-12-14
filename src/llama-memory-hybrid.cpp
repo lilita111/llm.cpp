@@ -30,7 +30,8 @@ llama_memory_hybrid::llama_memory_hybrid(
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn,
-    const layer_filter_cb & filter_recr) :
+    const layer_filter_cb & filter_recr,
+                     bool   force_mtp_off) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -64,7 +65,8 @@ llama_memory_hybrid::llama_memory_hybrid(
         rs_replay,
         filter_recr == nullptr ?
             [&](int32_t il) { return hparams.is_recr(il); }
-            : filter_recr
+            : filter_recr,
+        force_mtp_off
     )) {}
 
 llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
@@ -195,7 +197,21 @@ void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id
     mem_recr->state_write(io, seq_id, flags);
 }
 
+void llama_memory_hybrid::rewind_attention(llama_kv_cache & attn, llama_seq_id seq_id) {
+    if (seq_id >= 0) {
+        attn.seq_rm(seq_id, mem_recr->seq_pos_max(seq_id) + 1, -1);
+    } else {
+        const auto & pos = mem_recr->get_restore_rewind_pos();
+        for (size_t s = 0; s < pos.size(); ++s) {
+            if (pos[s] >= 0) {
+                attn.seq_rm((llama_seq_id) s, pos[s] + 1, -1);
+            }
+        }
+    }
+}
+
 void llama_memory_hybrid::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    restore_rewind = 0;
     mem_attn->state_read(io, seq_id, flags);
 
     try {
@@ -205,6 +221,12 @@ void llama_memory_hybrid::state_read(llama_io_read_i & io, llama_seq_id seq_id, 
         mem_attn->state_clear(seq_id);
 
         throw;
+    }
+
+    restore_rewind = mem_recr->get_restore_rewind();
+    if (restore_rewind > 0) {
+        // uncommitted pending tokens have no replay in non-replay mode; re-evaluate them from the attention cache
+        rewind_attention(*mem_attn, seq_id);
     }
 }
 

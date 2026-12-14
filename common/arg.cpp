@@ -805,6 +805,26 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
     }
 
+    // Keep advanced disk settings out of the server command line.
+    if (ctx_arg.ex == LLAMA_EXAMPLE_SERVER) {
+        params.save_partial_prefixes = is_truthy(common_get_env("LLAMA_ARG_SAVE_PARTIAL_PREFIXES"));
+        params.cache_disk_per_model = is_truthy(common_get_env("LLAMA_ARG_CACHE_DISK_PER_MODEL"));
+        params.cache_disk_force_read = is_truthy(common_get_env("LLAMA_ARG_CACHE_FORCE_READ"));
+        params.force_mtp_off = is_truthy(common_get_env("LLAMA_ARG_FORCE_MTP_OFF"));
+        const auto file = common_get_env("LLAMA_ARG_CACHE_FORCE_LOAD");
+        if (!file.empty()) {
+            params.cache_force_load.push_back(file);
+        }
+        const auto limit = common_get_env("LLAMA_ARG_CACHE_DISK_MAX_SIZE");
+        if (!limit.empty()) {
+            const int mib = std::stoi(limit);
+            if (mib == 0 || mib < -1) {
+                throw std::invalid_argument("LLAMA_ARG_CACHE_DISK_MAX_SIZE must be positive or -1");
+            }
+            params.cache_disk_max_size_mib = mib;
+        }
+    }
+
     // handle environment variables
     for (auto & opt : ctx_arg.options) {
         std::string value;
@@ -1712,21 +1732,6 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--match-turn-rows"},
-        "keep matched historical user and assistant rows at F16 in place (single-slot CPU)",
-        [](common_params & params) { params.match_turn_rows = true; }
-    ).set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--turn-prefix-budget"}, "N",
-        "maximum matched history rows (default: 2048)",
-        [](common_params & params, int value) {
-            if (value <= 0) {
-                throw std::invalid_argument("positive token budget required");
-            }
-            params.turn_prefix_budget = value;
-        }
-    ).set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),
@@ -1735,6 +1740,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_ram_explicit = true;
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--cache-disk"}, "PATH",
+        "save and reuse prefix snapshots in an existing directory (requires RAM prompt cache)",
+        [](common_params & params, const std::string & value) {
+            if (!fs_is_directory(value)) {
+                throw std::invalid_argument("not a directory: " + value);
+            }
+            params.cache_disk_path = value;
+            params.save_prefixes = true;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},

@@ -142,7 +142,14 @@ class ServerProcess:
     media_path: str | None = None
     sleep_idle_seconds: int | None = None
     cache_ram: int | None = None
+    cache_disk: str | None = None
+    save_partial_prefixes: bool = False
+    force_read: bool = False
+    force_mtp_off: bool = False
+    force_load: list | None = None
+    cache_disk_max_size: int | None = None
     override_kv: str | None = None
+    yarn_ext_factor: float | None = None
     no_cache_idle_slots: bool = False
     log_path: str | None = None
     ui_mcp_proxy: bool = False
@@ -345,8 +352,23 @@ class ServerProcess:
             server_args.extend(["--sleep-idle-seconds", self.sleep_idle_seconds])
         if self.cache_ram is not None:
             server_args.extend(["--cache-ram", self.cache_ram])
+        if self.cache_disk is not None:
+            server_args.extend(["--cache-disk", self.cache_disk])
+        if self.save_partial_prefixes:
+            env["LLAMA_ARG_SAVE_PARTIAL_PREFIXES"] = "1"
+        if self.force_read:
+            env["LLAMA_ARG_CACHE_FORCE_READ"] = "1"
+        if self.force_mtp_off:
+            env["LLAMA_ARG_FORCE_MTP_OFF"] = "1"
+        if self.force_load:
+            assert len(self.force_load) == 1
+            env["LLAMA_ARG_CACHE_FORCE_LOAD"] = str(self.force_load[0])
+        if self.cache_disk_max_size is not None:
+            env["LLAMA_ARG_CACHE_DISK_MAX_SIZE"] = str(self.cache_disk_max_size)
         if self.override_kv:
             server_args.extend(["--override-kv", self.override_kv])
+        if self.yarn_ext_factor is not None:
+            server_args.extend(["--yarn-ext-factor", self.yarn_ext_factor])
         if self.no_cache_idle_slots:
             server_args.append("--no-cache-idle-slots")
         if self.ui_mcp_proxy:

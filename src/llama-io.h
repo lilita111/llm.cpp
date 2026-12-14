@@ -28,11 +28,17 @@ public:
     virtual void read(void * dst, size_t size) = 0;
     virtual void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) = 0;
 
+    // advance past size bytes without reading them into a tensor
+    virtual void skip(size_t size);
+
     // drop tensor data that has been read but not yet applied (e.g. when a restore fails)
     virtual void discard() {}
 
     // bytes read so far
     virtual size_t n_bytes() = 0;
+
+    // view upcoming bytes without consuming them, nullptr when the reader cannot peek
+    virtual const uint8_t * peek(size_t size);
 
     void read_string(std::string & str);
 };

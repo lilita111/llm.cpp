@@ -4,6 +4,7 @@
 #include "llama-graph.h"
 #include "llama-memory.h"
 
+#include <array>
 #include <map>
 #include <set>
 #include <vector>
@@ -26,7 +27,8 @@ public:
                      uint32_t   n_seq_max,
                      uint32_t   n_rs_seq,
                          bool   rs_replay,
-        const layer_filter_cb & filter);
+        const layer_filter_cb & filter,
+                         bool   force_mtp_off = false);
 
     ~llama_memory_recurrent() = default;
 
@@ -67,6 +69,9 @@ public:
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
+
+    uint32_t get_restore_rewind() const { return restore_rewind; }
+    const std::array<llama_pos, LLAMA_MAX_SEQ> & get_restore_rewind_pos() const { return restore_rewind_pos; }
 
     uint32_t head = 0; // the location where the batch will be placed in the cache (see find_slot())
     uint32_t size = 0; // total number of cells, shared across all sequences
@@ -131,11 +136,15 @@ public:
     std::vector<ggml_tensor *> spv_l;
     std::vector<ggml_tensor *> spgb_l;
 
+    uint32_t restore_rewind = 0;
+    std::array<llama_pos, LLAMA_MAX_SEQ> restore_rewind_pos{};
+
 private:
     //const llama_model & model;
     const llama_hparams & hparams;
 
     const uint32_t n_seq_max = 1;
+    bool force_mtp_off = false;
 
     // ggml contexts for the RS cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
@@ -152,8 +161,12 @@ private:
     void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
     void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const;
 
-    bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
-    bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
+    bool detect_rs_replay(llama_io_read_i & io, uint32_t cell_count, llama_seq_id seq_id);
+    bool read_conv_replay(llama_io_read_i & io, ggml_tensor * dst, uint32_t cell_count, int64_t n_conv, int64_t channels, uint64_t & n_pend_w);
+    bool skip_pending_replay(llama_io_read_i & io, uint32_t cell_count, uint64_t n_pend_w);
+
+    bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1, bool convert_replay = false);
+    bool state_read_data(llama_io_read_i & io, uint32_t cell_count, bool convert_replay = false);
 
     void state_clear(llama_seq_id seq_id, uint32_t cell_head, uint32_t cell_count);
 };

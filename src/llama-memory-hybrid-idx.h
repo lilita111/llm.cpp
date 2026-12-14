@@ -40,7 +40,8 @@ public:
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
                             /* the indexer cache exists only if this is given */
-    const layer_filter_cb & filter_idx);
+    const layer_filter_cb & filter_idx,
+                     bool   force_mtp_off = false);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();
@@ -73,11 +74,19 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
 
+    uint32_t get_restore_rewind() const override { return restore_rewind; }
+
     //
     // llama_memory_hybrid_idx specific API
     //
 
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
+
+    // direct attention: edit attention and indexer cells while keeping the recurrent state intact
+    bool seq_rm_attn (llama_seq_id seq_id, llama_pos p0, llama_pos p1);
+    bool seq_add_attn(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift);
+
+    void state_read_da(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, const std::vector<llama_da_span> & spans);
 
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }

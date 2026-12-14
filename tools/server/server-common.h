@@ -10,6 +10,7 @@
 
 #include "json.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -38,6 +39,36 @@ using json = common_json;
 #define SRV_WRN(fmt, ...) LOG_WRN("srv  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define SRV_ERR(fmt, ...) LOG_ERR("srv  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define SRV_CNT(fmt, ...) LOG_CNT(""              fmt,               __VA_ARGS__)
+
+// big colored stage banners with per-stage timing, only with -v (LOG_LEVEL_DEBUG)
+struct srv_stages_t {
+    std::chrono::steady_clock::time_point t_prev = std::chrono::steady_clock::now();
+    std::string cur;
+
+    void banner(const char * color, const std::string & text) {
+        if (common_log_get_verbosity_thold() < LOG_LEVEL_DEBUG) {
+            return;
+        }
+        const auto t_now = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t_now - t_prev).count();
+        common_log_add(common_log_main(), GGML_LOG_LEVEL_INFO, "\033[1;%sm[[[ %s ]]]\033[0m (%.1f ms)\n", color, text.c_str(), ms);
+        t_prev = t_now;
+    }
+
+    // print only when the phase changes, so the loop banners do not spam
+    void phase(const char * color, const std::string & text) {
+        if (cur == text) {
+            return;
+        }
+        cur = text;
+        banner(color, text);
+    }
+};
+
+inline srv_stages_t & srv_stages() {
+    static srv_stages_t res;
+    return res;
+}
 
 using raw_buffer = std::vector<uint8_t>;
 
@@ -168,6 +199,10 @@ std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_i
 struct server_tokens {
     bool has_mtmd = false;
 
+    static constexpr size_t hash_block_size = 64;
+
+    using prefix_hash = std::array<uint8_t, 32>; // SHA-256
+
 private: // disallow accessing these members directly, risking out-of-sync
 
     // map a **start** index in tokens to the image chunk
@@ -186,6 +221,15 @@ private: // disallow accessing these members directly, risking out-of-sync
     // idx  0   1   2   3   4   5      6      7      8      9      10
     // pos  0   1   2   3   4   5      5      5      7      7      7
     // map_idx_to_media will contain: {5, img0}, {8, img1}
+
+    // chained hashes: entry k covers the first (k + 1) * hash_block_size tokens
+    // set_token() drops the entries after the change, the next append brings them back
+    std::vector<prefix_hash> hashes;
+
+    void update_hashes();
+
+    // hash of the tokens in [i_begin, i_end), chained after prev
+    prefix_hash hash_range(std::string & buf, const prefix_hash & prev, size_t i_begin, size_t i_end) const;
 
 public:
     server_tokens() = default;
@@ -257,6 +301,7 @@ public:
     void clear() {
         map_idx_to_media.clear();
         tokens.clear();
+        hashes.clear();
     }
 
     void keep_first(size_t n);
@@ -264,6 +309,15 @@ public:
     std::string detokenize(const llama_context * ctx, bool special) const;
 
     size_t get_common_prefix(const server_tokens & b) const;
+
+    const std::vector<prefix_hash> & get_prefix_hashes() const { return hashes; }
+
+    // hash of the first n tokens, n does not need to be at a block boundary
+    prefix_hash get_hash(size_t n) const;
+
+    // lower bound of get_common_prefix(), b is known only by its prefix hashes
+    // the result is less than one block plus one media chunk below the exact value
+    size_t get_common_prefix_lower(const std::vector<prefix_hash> & b_hashes) const;
 
     // split the tokens into message spans, skipping over media chunks
     common_chat_msg_spans find_message_spans(const common_chat_msg_delimiters & delims) const;
@@ -520,6 +574,21 @@ struct server_slot_stats {
     }
 
     json to_json() const;
+};
+
+// for /metrics, the counters restart when the model is loaded again after sleeping
+struct server_prompt_cache_disk_stats {
+    uint64_t n_saves      = 0; // files written
+    uint64_t n_loads      = 0; // files read
+    uint64_t n_evictions  = 0; // files removed to stay under the size limit
+    uint64_t size_saved   = 0; // in bytes
+    uint64_t size_loaded  = 0; // in bytes
+    uint64_t t_save       = 0; // in microseconds
+    uint64_t t_load       = 0; // in microseconds
+
+    // current state of the directory, the files of other models included
+    uint64_t n_files = 0;
+    uint64_t size    = 0; // in bytes
 };
 
 // shared between server_context_impl and server_task_result_*
