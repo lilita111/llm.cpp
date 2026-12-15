@@ -76,3 +76,18 @@ install(TARGETS ${TARGET} RUNTIME)
 
 target_link_libraries(${TARGET} PRIVATE llama-server-impl)
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
+
+# Qode embeds the same model context without starting an HTTP listener.
+option(LLAMA_BUILD_QODE_INFERENCE "Build the Qode native inference bridge" OFF)
+if (LLAMA_BUILD_QODE_INFERENCE)
+    if (NOT BUILD_SHARED_LIBS)
+        message(FATAL_ERROR "Qode inference requires BUILD_SHARED_LIBS=ON")
+    endif()
+    add_library(qode-inference SHARED qode-inference.cpp)
+    target_compile_features(qode-inference PRIVATE cxx_std_17)
+    target_include_directories(qode-inference PRIVATE ${PROJECT_SOURCE_DIR})
+    target_link_libraries(qode-inference PRIVATE server-context)
+    if (LLAMA_TOOLS_INSTALL)
+        install(TARGETS qode-inference LIBRARY)
+    endif()
+endif()
