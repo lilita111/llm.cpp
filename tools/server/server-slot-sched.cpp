@@ -678,9 +678,12 @@ void server_prompt_cache_disk::refresh() {
             for (const auto & child : fs::directory_iterator(file.path(), child_ec)) {
                 std::error_code qec;
                 if (is_cache_path(child.path(), fs::file_type::directory)) {
-                    // a sorted quant folder, only the matching one is indexed
+                    // Weight quantisation describes the model file, not the
+                    // serialized KV tensors. In shared mode index every weight
+                    // quant; cache_k/cache_v and recurrent layout are checked
+                    // independently by the config and state reader.
                     const std::string q = child.path().filename().string();
-                    if (q != quant) {
+                    if (per_model && q != quant) {
                         continue;
                     }
                     for (const auto & qf : fs::directory_iterator(child.path(), qec)) {
@@ -1501,7 +1504,7 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
         auto best = entries.end();
         size_t matched = n_prefix_min;
         for (auto e = entries.begin(); e != entries.end(); ++e) {
-            if (e->incompatible || e->foreign || e->n_tokens <= n_tokens_max || e->size_drft != 0) {
+            if (e->incompatible || (per_model && e->foreign) || e->n_tokens <= n_tokens_max || e->size_drft != 0) {
                 continue;
             }
             const size_t n = tokens.get_common_prefix_lower(e->hashes);
@@ -1517,7 +1520,7 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
         const auto path = cache_entry_path(dir, *best);
         try {
             std::ifstream in(path, std::ios::binary);
-            const auto header = read_header(in, compat, *best);
+            const auto header = read_header(in, snapshot_compat(best->name), *best);
             llama_tokens packed(header.size_tokens / sizeof(llama_token));
             read_bytes(in, packed.data(), header.size_tokens);
             auto saved = server_tokens::deserialize(packed, false);

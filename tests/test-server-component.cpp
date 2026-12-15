@@ -482,6 +482,34 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_equal("one payload loaded", before + 1, disk.get_stats().n_loads);
     }
 
+    {
+        // The model's weight quant is not the KV cache quant. Shared lookup
+        // must search other model/weight-quant folders, but not incompatible KV.
+        const auto root = (dir / "shared-weight-quants").string();
+        const std::string cfg_a = "model=a arch=llama quant=Q4_0 slots=1 n_ctx=8192 kv_unified=0 cache_k=f16 cache_v=f16 rs_seq=0";
+        const std::string cfg_b = "model=b arch=llama quant=Q8_0 slots=2 n_ctx=16384 kv_unified=1 cache_k=f16 cache_v=f16 rs_seq=0";
+        server_prompt_cache_disk writer(root, compat, "Q4_0", 0, false, "a", false, false, cfg_a);
+        auto original = make_cache_state(n_tok, 1, 8192);
+        std::string source;
+        t.assert_true("save other weight quant", writer.save(original, &source));
+        auto incoming = original.prompt.tokens.clone();
+        incoming.push_back(999);
+        server_prompt_cache_disk shared(root, "fedcba9876543210", "Q8_0", 0, false, "b", false, false, cfg_b);
+        server_prompt_cache_state result;
+        std::string selected;
+        t.assert_true("shared recurrent lookup ignores model and weight quant", shared.load(incoming, 0, 8192, result,
+                nullptr, &selected, true, nullptr, 0, nullptr, nullptr, true));
+        t.assert_equal("foreign weight quant selected", source, selected);
+        t.assert_true("shared ordinary lookup ignores model and weight quant", shared.load(incoming, 0, 8192, result));
+        const std::string cfg_bad = "model=b arch=llama quant=Q8_0 slots=2 n_ctx=16384 kv_unified=1 cache_k=q8_0 cache_v=f16 rs_seq=0";
+        server_prompt_cache_disk incompatible(root, "fedcba9876543210", "Q8_0", 0, false, "b", false, false, cfg_bad);
+        t.assert_true("actual KV quant mismatch rejected", !incompatible.load(incoming, 0, 8192, result,
+                nullptr, nullptr, true, nullptr, 0, nullptr, nullptr, true));
+        server_prompt_cache_disk isolated(root, compat, "Q8_0", 0, false, "a", true, false, cfg_b);
+        t.assert_true("explicit isolation retains weight quant filter", !isolated.load(incoming, 0, 8192, result,
+                nullptr, nullptr, true, nullptr, 0, nullptr, nullptr, true));
+    }
+
     t.assert_true("other file is kept", fs::exists(dir / "notes.cache"));
 
     {
