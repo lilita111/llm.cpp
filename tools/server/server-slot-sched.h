@@ -201,7 +201,7 @@ struct server_prompt_cache_disk {
     bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state,
               std::string * size_on_disk = nullptr, std::string * src_key = nullptr, bool load_draft = true,
               llama_context * ctx_tgt = nullptr, int32_t id_slot = 0, llama_context * empty_slot = nullptr,
-              const std::vector<std::string> * excluded = nullptr);
+              const std::vector<std::string> * excluded = nullptr, bool checkpoint_aware = false);
 
     // all eligible entries sharing a prefix with tokens, longest match first
     std::vector<server_prompt_cache_disk_entry> find_candidates(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max) const;
@@ -231,7 +231,7 @@ private:
 
     // the prompts are compared by their hashes, no file is read
     entry_list::iterator find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max,
-                              const std::vector<std::string> * excluded = nullptr);
+                              const std::vector<std::string> * excluded = nullptr, bool checkpoint_aware = false);
 
     // a file that cannot be read is removed
     bool read(entry_list::iterator it, server_prompt_cache_state & state, bool load_draft);

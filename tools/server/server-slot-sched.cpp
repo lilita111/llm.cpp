@@ -1036,10 +1036,117 @@ bool server_prompt_cache_disk::remove_by_key(const std::string & key) {
     return !ec;
 }
 
+// Inspect only token IDs and checkpoint headers. Never read the state blobs
+// until the usable recurrent prefix has won the lookup.
+static size_t disk_reusable_prefix(std::ifstream & in, const server_cache_disk_header & header,
+        const server_prompt_cache_disk_entry & entry, const server_tokens & incoming, bool has_mtmd) {
+    llama_tokens packed(header.size_tokens / sizeof(llama_token));
+    read_bytes(in, packed.data(), header.size_tokens);
+    server_prompt prompt;
+    prompt.tokens = server_tokens::deserialize(packed, has_mtmd);
+    if (prompt.tokens.size() != entry.n_tokens || prompt.tokens.get_hash(entry.n_tokens) != entry.hash) {
+        throw std::runtime_error("the tokens do not match the hash");
+    }
+    const int32_t raw = prompt.tokens.get_common_prefix(incoming);
+    if (raw <= 0) {
+        return 0;
+    }
+
+    // A complete saved prefix followed by new input needs no rollback.
+    if (size_t(raw) == prompt.tokens.size() && size_t(raw) < incoming.size()) {
+        return raw;
+    }
+
+    skip_bytes(in, header.size_main);
+    skip_bytes(in, header.size_drft);
+    uint64_t remaining = header.size_checkpoints;
+    for (uint64_t i = 0; i < header.n_checkpoints; ++i) {
+        server_cache_disk_checkpoint ckpt_header;
+        if (remaining < sizeof(ckpt_header)) {
+            throw std::runtime_error("invalid checkpoint header size");
+        }
+        read_bytes(in, &ckpt_header, sizeof(ckpt_header));
+        remaining -= sizeof(ckpt_header);
+
+        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        ckpt->n_tokens = ckpt_header.n_tokens;
+        ckpt->pos_min = ckpt_header.pos_min;
+        ckpt->pos_max = ckpt_header.pos_max;
+        prompt.checkpoints.push_back(std::move(ckpt));
+
+        for (const uint64_t size : {ckpt_header.size_tgt, ckpt_header.size_dft, ckpt_header.size_spec}) {
+            if (size > remaining) {
+                throw std::runtime_error("invalid checkpoint payload size");
+            }
+            skip_bytes(in, size);
+            remaining -= size;
+        }
+    }
+    if (remaining != 0) {
+        throw std::runtime_error("invalid checkpoint section size");
+    }
+    return prompt.get_reuse(raw, size_t(raw) < incoming.size(), 0, prompt.tokens.pos_next() - 1).n_past;
+}
+
 server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max,
-        const std::vector<std::string> * excluded) {
+        const std::vector<std::string> * excluded, bool checkpoint_aware) {
     auto   it_best       = entries.end();
     size_t n_prefix_best = n_prefix_min;
+
+    if (checkpoint_aware) {
+        const int64_t started = ggml_time_us();
+        size_t checked = 0;
+        size_t rejected = 0;
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            if (it->incompatible || !it->n_tokens || it->n_tokens > n_tokens_max ||
+                    (excluded && std::find(excluded->begin(), excluded->end(), cache_entry_key(*it)) != excluded->end())) {
+                continue;
+            }
+            // Do not restore a different model's recurrent state. Legacy flat
+            // files have no model identity and must match the compatibility key.
+            if ((!it->model_code.empty() && it->model_code != model_code) ||
+                    (it->model_code.empty() && it->foreign)) {
+                continue;
+            }
+
+            const size_t lower = tokens.get_common_prefix_lower(it->hashes);
+            // At most one partial hash block remains unknown.
+            const size_t upper = std::min({it->n_tokens, tokens.size(),
+                    lower + server_tokens::hash_block_size - 1});
+            if (!lower || upper <= n_prefix_best) {
+                continue;
+            }
+
+            size_t usable = 0;
+            try {
+                // Exact extensions can be ranked from the complete token hash
+                // alone. No checkpoint, token or KV payload read is required.
+                if (!tokens.has_mtmd && it->n_tokens < tokens.size() &&
+                        tokens.get_hash(it->n_tokens) == it->hash) {
+                    usable = it->n_tokens;
+                } else {
+                    ++checked;
+                    std::ifstream in(cache_entry_path(dir, *it), std::ios::binary);
+                    auto cur = *it;
+                    const auto header = read_header(in, snapshot_compat(it->name), cur);
+                    usable = disk_reusable_prefix(in, header, cur, tokens, has_mtmd);
+                }
+            } catch (const std::exception & e) {
+                SRV_WRN("lcp_disk: metadata lookup skipped '%s': %s\n", it->name.c_str(), e.what());
+                continue;
+            }
+            if (usable > n_prefix_best) {
+                n_prefix_best = usable;
+                it_best = it;
+            } else {
+                ++rejected;
+            }
+        }
+        SRV_INF("lcp_disk: metadata lookup checked=%zu rejected=%zu usable=%zu baseline=%zu in %.2f ms; %s\n",
+                checked, rejected, n_prefix_best, n_prefix_min, (ggml_time_us() - started) / 1000.0,
+                it_best == entries.end() ? "no better disk state, no payload read" : it_best->name.c_str());
+        return it_best;
+    }
 
     SRV_INF("lcp_disk: lookup incoming=%zu entries=%zu min=%zu max=%zu config=[%s]\n", tokens.size(), entries.size(), n_prefix_min, n_tokens_max, config.c_str());
 
@@ -1303,7 +1410,7 @@ bool server_prompt_cache_disk::read_da(entry_list::iterator it, llama_context * 
 bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state,
                                     std::string * size_on_disk, std::string * src_key, bool load_draft,
                                     llama_context * ctx_tgt, int32_t id_slot, llama_context * empty_slot,
-                                    const std::vector<std::string> * excluded) {
+                                    const std::vector<std::string> * excluded, bool checkpoint_aware) {
     if (src_key) {
         src_key->clear();
     }
@@ -1340,6 +1447,17 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
                 continue;
             }
 
+            if (checkpoint_aware) {
+                const auto token_start = in.tellg();
+                const size_t usable = disk_reusable_prefix(in, header, cur, tokens, has_mtmd);
+                if (usable <= n_prefix_min) {
+                    continue;
+                }
+                in.seekg(token_start);
+                if (!in.good()) {
+                    throw std::runtime_error("failed to rewind snapshot");
+                }
+            }
             SRV_INF("force load: '%s' matches %zu tokens, loading\n", file.c_str(), n_prefix);
             srv_stages().banner("32", "MAIN LOOP : CACHE RESTORED FROM DISK");
 
@@ -1365,7 +1483,7 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
     // Other servers can add a compatible entry after the first scan.
     refresh();
 
-    const auto it = find(tokens, n_prefix_min, n_tokens_max, excluded);
+    const auto it = find(tokens, n_prefix_min, n_tokens_max, excluded, checkpoint_aware);
     if (it == entries.end()) {
         // Only dense attention can discard a suffix without a recurrent checkpoint.
         // Stream into an empty slot so a failed read cannot destroy a live prefix.
@@ -1936,7 +2054,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             if (!disk->load(tokens_new, lcp_best, n_ctx_slot, state, &disk_size, &key, ctx_dft != nullptr,
                     dynamic_kv ? nullptr : ctx_tgt, id_slot,
                     prompt.tokens.empty() && !ctx_dft && it_found == states.end() ? ctx_tgt : nullptr,
-                    checkpoint_aware ? &excluded : nullptr)) {
+                    checkpoint_aware ? &excluded : nullptr, checkpoint_aware)) {
                 break;
             }
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");

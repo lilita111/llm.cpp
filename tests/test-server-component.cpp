@@ -393,6 +393,41 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_equal("broken file removed by the scan", (size_t) 1, disk_new.get_entries().size());
     }
 
+    {
+        // Recurrent lookup ranks the rollback point, not the raw token match.
+        // A longer unusable branch must never be read before the shorter root.
+        const auto root = (dir / "metadata-ranking").string();
+        server_prompt_cache_disk disk(root, compat, quant, 0, false, "a", false, false, config);
+        auto unusable = make_cache_state(5*n_blk, 1, 1000);
+        unusable.prompt.checkpoints.clear();
+        auto usable = make_cache_state(4*n_blk, 2, 1000);
+        usable.prompt.checkpoints.clear();
+        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        ckpt->n_tokens = 2*n_blk;
+        ckpt->pos_min = 2*n_blk - 1;
+        ckpt->pos_max = 2*n_blk - 1;
+        ckpt->data_tgt = {1};
+        usable.prompt.checkpoints.push_back(ckpt);
+        t.assert_true("save unusable long branch", disk.save(unusable));
+        t.assert_true("save usable shorter branch", disk.save(usable));
+        auto incoming = make_cache_state(6*n_blk, 3, 1000);
+        server_prompt_cache_state result;
+        const auto before = disk.get_stats().n_loads;
+        t.assert_true("metadata chooses usable branch", disk.load(incoming.prompt.tokens, 0, 8192, result,
+                nullptr, nullptr, true, nullptr, 0, nullptr, nullptr, true));
+        t.assert_equal("only one full payload loaded", before + 1, disk.get_stats().n_loads);
+        t.assert_equal("chosen branch length", usable.prompt.tokens.size(), result.prompt.tokens.size());
+        t.assert_true("live prefix wins without payload read", !disk.load(incoming.prompt.tokens, 2*n_blk, 8192, result,
+                nullptr, nullptr, true, nullptr, 0, nullptr, nullptr, true));
+        t.assert_equal("no unnecessary payload reads", before + 1, disk.get_stats().n_loads);
+
+        auto extension = usable.prompt.tokens.clone();
+        extension.push_back(999);
+        t.assert_true("exact extension is restorable", disk.load(extension, 2*n_blk, 8192, result,
+                nullptr, nullptr, true, nullptr, 0, nullptr, nullptr, true));
+        t.assert_equal("exact extension wins", usable.prompt.tokens.size(), result.prompt.tokens.size());
+    }
+
     t.assert_true("other file is kept", fs::exists(dir / "notes.cache"));
 
     {
