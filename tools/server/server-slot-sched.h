@@ -115,14 +115,14 @@ struct server_prompt_cache_state {
     }
 };
 
-// model-{id hash}/{quant}/{config}/{compat}-{prompt hash}.cache, unsorted entries from older versions have no {quant}/{config} levels
+// model-{id hash}/{config}/{compat}-{prompt hash}.cache; older layouts are indexed recursively
 // file: header | hash chain | tokens | state | draft state | checkpoints
 // the directory can be shared by many servers, every operation holds a lock on it
 
 struct server_prompt_cache_disk_entry {
     std::string model_code; // empty for a legacy file in the root
     std::string quant;      // empty for an unsorted file directly under the model folder
-    std::string config_dir; // per-config subfolder under quant, empty for an unsorted file
+    std::string config_dir; // flattened writer configuration, including weight quant
     std::string name;
     std::string indexed_path; // actual relative path for arbitrary legacy layouts
 
@@ -160,9 +160,6 @@ struct server_prompt_cache_disk_entry {
         std::string p;
         if (!model_code.empty()) {
             p += model_code + "/";
-        }
-        if (!quant.empty()) {
-            p += quant + "/";
         }
         if (!config_dir.empty()) {
             p += config_dir + "/";

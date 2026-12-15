@@ -500,6 +500,9 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("shared recurrent lookup ignores model and weight quant", shared.load(incoming, 0, 8192, result,
                 nullptr, &selected, true, nullptr, 0, nullptr, nullptr, true));
         t.assert_equal("foreign weight quant selected", source, selected);
+        const fs::path selected_path(selected);
+        t.assert_equal("flat model/config/cache depth", (size_t) 3,
+                (size_t) std::distance(selected_path.begin(), selected_path.end()));
         t.assert_true("shared ordinary lookup ignores model and weight quant", shared.load(incoming, 0, 8192, result));
         const std::string cfg_bad = "model=b arch=llama quant=Q8_0 slots=2 n_ctx=16384 kv_unified=1 cache_k=q8_0 cache_v=f16 rs_seq=0";
         server_prompt_cache_disk incompatible(root, "fedcba9876543210", "Q8_0", 0, false, "b", false, false, cfg_bad);
@@ -533,6 +536,9 @@ static void test_server_prompt_cache_disk(testing & t) {
                 !fs::exists(nested / "system-unnamed.cache"));
         t.assert_true("unrelated file preserved", fs::exists(nested / "unrelated.cache"));
         t.assert_true("legacy payload unchanged", loaded.data.main == original.data.main);
+        const fs::path migrated_path(migrated);
+        t.assert_equal("migrated path has three components", (size_t) 3,
+                (size_t) std::distance(migrated_path.begin(), migrated_path.end()));
     }
 
     t.assert_true("other file is kept", fs::exists(dir / "notes.cache"));
@@ -616,7 +622,7 @@ static void test_server_prompt_cache_disk(testing & t) {
         server_prompt_cache_disk strict_b(dir_models.string(), compat, quant, 0, false, "b", true, false, config);
         t.assert_true("all lookups include model a", strict_b.load(tokens, 0, 100000, loaded));
         t.assert_true("model b saves", strict_b.save(state));
-        const fs::path path_b = dir_models / strict_b.get_model_code() / entry.quant / entry.config_dir / path_a.filename();
+        const fs::path path_b = dir_models / strict_b.get_model_code() / entry.config_dir / path_a.filename();
         t.assert_true("both models store the same prompt separately", fs::exists(path_a) && fs::exists(path_b));
 
         server_prompt_cache_disk reopened_b(dir_models.string(), compat, quant, 0, false, "b", true, false, config);

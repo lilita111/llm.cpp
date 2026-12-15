@@ -242,20 +242,10 @@ static std::string config_folder_name(const std::string & config) {
             config_marker_id(key).substr(0, 8).c_str());
 }
 
-// Pool size and layout belong to the writer. Filter by KV types and
-// rollback depth here, then check the architecture in the file trailer.
-static bool config_folder_matches(const std::string & folder, const std::string & current, bool force_mtp_off) {
-    if (current.empty() || folder == "unknown") {
-        return folder == config_folder_name(current);
-    }
-    const std::string types = "-k" + config_field(current, "cache_k=") +
-                              "-v" + config_field(current, "cache_v=") + "-rs";
-    const auto pos = folder.find(types);
-    if (pos == std::string::npos) {
-        return false;
-    }
-    const auto depth = config_field(current, "rs_seq=");
-    return (force_mtp_off && depth == "0") || folder.compare(pos + types.size(), depth.size() + 1, depth + "-") == 0;
+// Flatten the former weight-quant directory into the config label.
+// The label is for provenance and save deduplication, never eligibility.
+static std::string flat_config_name(const std::string & weight_quant, const std::string & cfg) {
+    return "w" + weight_quant + "__" + cfg;
 }
 
 // stable identity of an entry, used for lineage tracking
@@ -437,7 +427,7 @@ server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, cons
                                                    const std::string & model_id, bool per_model, bool force_read, const std::string & config,
                                                    const std::vector<std::string> & force_files, bool log_startup, bool force_mtp_off)
         : dir(dir), model_code("model-" + hash_sha256_hex(model_id.data(), model_id.size()).substr(0, 32)),
-          compat(compat), quant(quant), config(config), config_dir(config_folder_name(config)), force_files(force_files),
+          compat(compat), quant(quant), config(config), config_dir(flat_config_name(quant, config_folder_name(config))), force_files(force_files),
           limit_size(limit_size), has_mtmd(has_mtmd), force_read(force_read), force_mtp_off(force_mtp_off),
           lock((this->dir / ".lock").string()) {
     GGML_UNUSED(per_model); // obsolete internal constructor argument
@@ -617,10 +607,26 @@ void server_prompt_cache_disk::refresh() {
                         producer.empty() ? legacy_model.data() : producer.data(),
                         producer.empty() ? legacy_model.size() : producer.size()).substr(0, 32);
         const auto producer_quant = config_field(entry.saved_config, "quant=");
-        entry.quant = !producer_quant.empty() ? label(producer_quant) :
-                (components.size() >= 2 && std::regex_match(components[0], re_model_code) ? label(components[1]) : "unknown");
-        entry.config_dir = !entry.saved_config.empty() ? label(config_folder_name(entry.saved_config)) :
-                (components.size() >= 3 && std::regex_match(components[0], re_model_code) ? label(components[2]) : "unknown");
+        std::string old_quant = "unknown";
+        std::string old_cfg = "unknown";
+        if (components.size() >= 2 && std::regex_match(components[0], re_model_code)) {
+            const auto & first = components[1];
+            const auto split = first.find("__");
+            if (components.size() == 2 && string_starts_with(first, "w") && split != std::string::npos) {
+                old_quant = first.substr(1, split - 1);
+                old_cfg = first.substr(split + 2);
+            } else if (components.size() == 2 && (string_starts_with(first, "np") || first == "unknown")) {
+                old_cfg = first;
+            } else {
+                old_quant = first;
+                if (components.size() >= 3) {
+                    old_cfg = components[2];
+                }
+            }
+        }
+        entry.quant = label(producer_quant.empty() ? old_quant : producer_quant);
+        entry.config_dir = flat_config_name(entry.quant,
+                label(entry.saved_config.empty() ? old_cfg : config_folder_name(entry.saved_config)));
 
         // Preserve an existing system tag or historical anchor marker. An
         // untagged older file has no evidence that it was a cold-start root.
@@ -629,7 +635,7 @@ void server_prompt_cache_disk::refresh() {
                 is_cache_path(path.string() + ".anchor", fs::file_type::regular);
         const std::string canonical = (system ? "system-" : "") +
                 make_name(named ? snapshot_compat(entry.name) : "0000000000000000", entry.hash);
-        const fs::path dest_rel = fs::path(entry.model_code) / entry.quant / entry.config_dir / canonical;
+        const fs::path dest_rel = fs::path(entry.model_code) / entry.config_dir / canonical;
         const fs::path dest = dir / dest_rel;
         const auto marker = path.string() + ".skip-" + config_marker_id(config);
         const bool skipped = is_cache_path(marker, fs::file_type::regular);
@@ -772,7 +778,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
         return false;
     }
 
-    const fs::path model_dir = dir / model_code / quant / config_dir;
+    const fs::path model_dir = dir / model_code / config_dir;
     std::error_code ec;
     fs::create_directories(model_dir, ec);
     if (ec || !is_cache_path(model_dir, fs::file_type::directory)) {
@@ -825,7 +831,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
     };
 
     for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (it->model_code == model_code && it->quant == quant && (it->name == name || it->name == "system-" + name) && !it->incompatible) {
+        if (it->model_code == model_code && it->config_dir == config_dir && (it->name == name || it->name == "system-" + name) && !it->incompatible) {
             SRV_TRC(" - prompt is already on disk, '%s'\n", name.c_str());
             touch(it);
             const std::string key = cache_entry_key(*it);
@@ -968,7 +974,7 @@ bool server_prompt_cache_disk::remove_by_key(const std::string & key) {
 // Inspect only token IDs and checkpoint headers. Never read the state blobs
 // until the usable recurrent prefix has won the lookup.
 static size_t disk_reusable_prefix(std::ifstream & in, const server_cache_disk_header & header,
-        const server_prompt_cache_disk_entry & entry, const server_tokens & incoming, bool has_mtmd) {
+        const server_prompt_cache_disk_entry & entry, const server_tokens & incoming, bool has_mtmd, size_t * raw_match = nullptr) {
     llama_tokens packed(header.size_tokens / sizeof(llama_token));
     read_bytes(in, packed.data(), header.size_tokens);
     server_prompt prompt;
@@ -977,6 +983,9 @@ static size_t disk_reusable_prefix(std::ifstream & in, const server_cache_disk_h
         throw std::runtime_error("the tokens do not match the hash");
     }
     const int32_t raw = prompt.tokens.get_common_prefix(incoming);
+    if (raw_match) {
+        *raw_match = raw > 0 ? size_t(raw) : 0;
+    }
     if (raw <= 0) {
         return 0;
     }
@@ -1026,6 +1035,7 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
         const int64_t started = ggml_time_us();
         size_t checked = 0;
         size_t rejected = 0;
+        size_t raw_best = 0;
         for (auto it = entries.begin(); it != entries.end(); ++it) {
             if (it->incompatible || !it->n_tokens || it->n_tokens > n_tokens_max ||
                     (excluded && std::find(excluded->begin(), excluded->end(), cache_entry_key(*it)) != excluded->end())) {
@@ -1044,23 +1054,28 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
             }
 
             size_t usable = 0;
+            size_t raw = lower;
             try {
                 // Exact extensions can be ranked from the complete token hash
                 // alone. No checkpoint, token or KV payload read is required.
                 if (!tokens.has_mtmd && it->n_tokens < tokens.size() &&
                         tokens.get_hash(it->n_tokens) == it->hash) {
                     usable = it->n_tokens;
+                    raw = usable;
                 } else {
                     ++checked;
                     std::ifstream in(cache_entry_path(dir, *it), std::ios::binary);
                     auto cur = *it;
                     const auto header = read_header(in, snapshot_compat(it->name), cur);
-                    usable = disk_reusable_prefix(in, header, cur, tokens, has_mtmd);
+                    usable = disk_reusable_prefix(in, header, cur, tokens, has_mtmd, &raw);
                 }
             } catch (const std::exception & e) {
                 SRV_WRN("lcp_disk: metadata lookup skipped '%s': %s\n", it->name.c_str(), e.what());
                 continue;
             }
+            raw_best = std::max(raw_best, raw);
+            SRV_DBG("lcp_disk: candidate '%s' producer=%s raw=%zu usable=%zu\n",
+                    it->rel_path().c_str(), config_field(it->saved_config, "model=").c_str(), raw, usable);
             if (usable > n_prefix_best) {
                 n_prefix_best = usable;
                 it_best = it;
@@ -1068,9 +1083,14 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
                 ++rejected;
             }
         }
-        SRV_INF("lcp_disk: metadata lookup checked=%zu rejected=%zu usable=%zu baseline=%zu in %.2f ms; %s\n",
-                checked, rejected, n_prefix_best, n_prefix_min, (ggml_time_us() - started) / 1000.0,
-                it_best == entries.end() ? "no better disk state, no payload read" : it_best->name.c_str());
+        SRV_INF("lcp_disk: metadata lookup checked=%zu rejected=%zu raw_best=%zu usable=%zu baseline=%zu in %.2f ms; %s\n",
+                checked, rejected, raw_best, n_prefix_best, n_prefix_min, (ggml_time_us() - started) / 1000.0,
+                it_best == entries.end() ? "no better disk state, no payload read" : it_best->rel_path().c_str());
+        if (it_best != entries.end()) {
+            SRV_INF("lcp_disk: selected producer=%s current=%s model_id_match=%s usable=%zu\n",
+                    config_field(it_best->saved_config, "model=").c_str(), config_field(config, "model=").c_str(),
+                    it_best->model_code == model_code ? "yes" : "no", n_prefix_best);
+        }
         return it_best;
     }
 
@@ -1162,9 +1182,13 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
 }
 
 bool server_prompt_cache_disk::has_better(const server_tokens & tokens, size_t n_prefix_min) const {
-    // entries without hashes are incompatible, they can never match
     for (const auto & entry : entries) {
-        if (entry.n_tokens > 0 && tokens.get_common_prefix_lower(entry.hashes) > n_prefix_min) {
+        if (entry.incompatible || !entry.n_tokens) {
+            continue;
+        }
+        if (tokens.get_common_prefix_lower(entry.hashes) > n_prefix_min ||
+                (!tokens.has_mtmd && entry.n_tokens > n_prefix_min && entry.n_tokens <= tokens.size() &&
+                 tokens.get_hash(entry.n_tokens) == entry.hash)) {
             return true;
         }
     }
@@ -1178,7 +1202,7 @@ bool server_prompt_cache_disk::has_exact(const server_tokens & tokens, std::stri
     }
     const std::string name = make_name(compat, tokens.get_hash(tokens.size()));
     for (const auto & entry : entries) {
-        if (entry.model_code == model_code && entry.quant == quant && !entry.incompatible && snapshot_id(entry.name) == name) {
+        if (entry.model_code == model_code && entry.config_dir == config_dir && !entry.incompatible && snapshot_id(entry.name) == name) {
             if (key) {
                 *key = cache_entry_key(entry);
             }
@@ -2114,6 +2138,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         if (it_best == it_disk) {
             SRV_INF("lcp_disk: restored %zu tokens, read %.2f s, applied %.2f s\n",
                     it_best->prompt.tokens.size(), (t_disk_done - t_start) / 1000000.0, (ggml_time_us() - t_disk_done) / 1000000.0);
+            SRV_INF("lcp_disk: applied source='%s' producer=%s current=%s expected_reuse=%d\n",
+                    it_best->disk_from.c_str(), config_field(it_best->saved_config, "model=").c_str(),
+                    config_field(disk->get_config(), "model=").c_str(), lcp_best);
             if (!disk_size.empty()) {
                 SRV_INF("selected disk prefix: %s\n", disk_size.c_str());
             }
