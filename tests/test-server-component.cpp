@@ -428,6 +428,35 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_equal("exact extension wins", usable.prompt.tokens.size(), result.prompt.tokens.size());
     }
 
+    {
+        // Metadata-first recurrent lookup must obey the same shared-prefix
+        // policy as the ordinary lookup, including a foreign compatibility key.
+        const auto root = (dir / "metadata-shared").string();
+        server_prompt_cache_disk writer(root, compat, quant, 0, false, "a", false, false, config);
+        auto original = make_cache_state(n_tok, 1, 1000);
+        std::string source;
+        t.assert_true("save shared source", writer.save(original, &source));
+        auto incoming = make_cache_state(n_tok, 1, 1000);
+        incoming.prompt.tokens.push_back(999);
+        const std::string other_config = "arch=llama slots=2 n_ctx=16384 kv_unified=1 cache_k=f16 cache_v=f16 rs_seq=0";
+        server_prompt_cache_disk shared(root, "fedcba9876543210", quant, 0, false, "b", false, false, other_config);
+        server_prompt_cache_state result;
+        std::string loaded_key;
+        const auto before = shared.get_stats().n_loads;
+        t.assert_true("foreign model and config metadata restore", shared.load(incoming.prompt.tokens, 0, 8192, result,
+                nullptr, &loaded_key, true, nullptr, 0, nullptr, nullptr, true));
+        t.assert_equal("shared source selected", source, loaded_key);
+        t.assert_equal("one shared payload read", before + 1, shared.get_stats().n_loads);
+        t.assert_true("shared payload intact", original.data.main == result.data.main);
+        incoming.disk_from = loaded_key;
+        t.assert_true("save shared extension", shared.save(incoming));
+        t.assert_true("foreign source preserved", fs::exists(fs::path(root) / source));
+
+        server_prompt_cache_disk isolated(root, "fedcba9876543210", quant, 0, false, "c", true, false, other_config);
+        t.assert_true("per-model isolation still works", !isolated.load(incoming.prompt.tokens, 0, 8192, result,
+                nullptr, nullptr, true, nullptr, 0, nullptr, nullptr, true));
+    }
+
     t.assert_true("other file is kept", fs::exists(dir / "notes.cache"));
 
     {

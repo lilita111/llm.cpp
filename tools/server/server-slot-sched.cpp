@@ -835,6 +835,13 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
             return;
         }
 
+        // A shared prefix used for a different model or configuration is a
+        // branch, even if its complete token sequence is reused.
+        if (source->model_code != model_code || source->foreign || source->config_dir != config_dir) {
+            SRV_INF("lcp_disk: retaining source from another model/config '%s'\n", state.disk_from.c_str());
+            return;
+        }
+
         if (source->n_tokens > tokens.size() || tokens.get_hash(source->n_tokens) != source->hash) {
             SRV_INF("lcp_disk: partial prefix, keeping '%s' (%zu tokens), new branch '%s' (%zu tokens)\n",
                     state.disk_from.c_str(), source->n_tokens, new_key.c_str(), tokens.size());
@@ -1102,12 +1109,9 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
                     (excluded && std::find(excluded->begin(), excluded->end(), cache_entry_key(*it)) != excluded->end())) {
                 continue;
             }
-            // Do not restore a different model's recurrent state. Legacy flat
-            // files have no model identity and must match the compatibility key.
-            if ((!it->model_code.empty() && it->model_code != model_code) ||
-                    (it->model_code.empty() && it->foreign)) {
-                continue;
-            }
+            // Respect the shared-cache policy used by refresh(): foreign keys
+            // and other model directories are eligible when indexed. Do not
+            // add identity restrictions specific to metadata-first lookup.
 
             const size_t lower = tokens.get_common_prefix_lower(it->hashes);
             // At most one partial hash block remains unknown.
