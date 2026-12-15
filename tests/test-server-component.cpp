@@ -457,6 +457,31 @@ static void test_server_prompt_cache_disk(testing & t) {
                 nullptr, nullptr, true, nullptr, 0, nullptr, nullptr, true));
     }
 
+    {
+        // An independently saved pre-user root is a full recurrent state,
+        // even when the rolling cold prompt has no usable early checkpoint.
+        const auto root = (dir / "system-boundary").string();
+        server_prompt_cache_disk disk(root, compat, quant, 0, false, "a", false, false, config);
+        auto system = make_cache_state(3*n_blk, 100 + 3*n_blk - 1, 1000);
+        system.system_anchor = true;
+        system.prompt.checkpoints.clear();
+        auto old = make_cache_state(5*n_blk, 1, 1000);
+        old.prompt.checkpoints.clear();
+        std::string key;
+        t.assert_true("save independent system boundary", disk.save(system, &key));
+        t.assert_true("save full cold prompt", disk.save(old));
+        auto incoming = make_cache_state(5*n_blk, 2, 1000);
+        incoming.prompt.tokens.set_token(3*n_blk, 999);
+        server_prompt_cache_state loaded;
+        std::string chosen;
+        const auto before = disk.get_stats().n_loads;
+        t.assert_true("new session reuses system state", disk.load(incoming.prompt.tokens, 0, 8192, loaded,
+                nullptr, &chosen, true, nullptr, 0, nullptr, nullptr, true));
+        t.assert_equal("boundary selected", key, chosen);
+        t.assert_equal("system tokens reused", system.prompt.tokens.size(), loaded.prompt.tokens.size());
+        t.assert_equal("one payload loaded", before + 1, disk.get_stats().n_loads);
+    }
+
     t.assert_true("other file is kept", fs::exists(dir / "notes.cache"));
 
     {

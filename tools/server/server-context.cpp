@@ -427,12 +427,19 @@ struct server_slot {
         return true;
     }
 
-    // Freeze the first fully evaluated cold prompt, before sampling.
-    void save_system_anchor(server_prompt_cache & cache) const {
+    // Keep the full cold prompt as before, and optionally a separate,
+    // completely evaluated pre-user state that can be reused by other sessions.
+    void save_system_anchor(server_prompt_cache & cache, bool boundary = false) const {
         if (!cache.disk || prompt.tokens.has_mtmd ||
                 prompt.tokens.size() < server_tokens::hash_block_size ||
                 prompt.lora_changed || !are_lora_equal(prompt.lora, cache.disk_lora)) {
             return;
+        }
+        if (boundary) {
+            std::string existing;
+            if (cache.disk->has_exact(prompt.tokens, &existing) && existing.find("/system-") != std::string::npos) {
+                return;
+            }
         }
         llama_synchronize(ctx_tgt);
         if (ctx_dft) {
@@ -462,8 +469,11 @@ struct server_slot {
         }
         std::string key;
         if (cache.disk->save(state, &key)) {
-            disk_src = std::move(key);
-            SLT_INF(*this, "saved cold system prefix: %zu tokens, %zu checkpoints\n",
+            if (!boundary) {
+                disk_src = std::move(key);
+            }
+            SLT_INF(*this, "%s: %zu tokens, %zu checkpoints\n",
+                    boundary ? "saved independent pre-user system prefix" : "saved cold system prefix",
                     prompt.tokens.size(), prompt.checkpoints.size());
         }
     }
@@ -2997,8 +3007,11 @@ private:
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
 
+        const bool preserve_anchor = params_base.dynamic_kv ||
+                (prompt_cache && prompt_cache->disk &&
+                    (llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt)));
         // With a single checkpoint keep the initial anchor, not the latest turn.
-        if (params_base.dynamic_kv && params_base.n_ctx_checkpoints == 1 && !slot.prompt.checkpoints.empty()) {
+        if (preserve_anchor && params_base.n_ctx_checkpoints == 1 && !slot.prompt.checkpoints.empty()) {
             return;
         }
 
@@ -3033,7 +3046,7 @@ private:
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
             // make room for the new checkpoint, if needed
             auto victim = slot.prompt.checkpoints.begin();
-            if (params_base.dynamic_kv && slot.prompt.checkpoints.size() > 1) {
+            if (preserve_anchor && slot.prompt.checkpoints.size() > 1) {
                 ++victim; // preserve the original system-prefix rollback anchor
             }
             const auto & cur = **victim;
@@ -4591,8 +4604,12 @@ private:
                                 }
 
                                 if (reuse.n_past == 0 && !reuse.ckpt) {
-                                    SLT_WRN(slot, "forcing full prompt re-processing due to lack of cache data (likely due to SWA or hybrid/recurrent memory, see %s)\n",
-                                            "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
+                                    SLT_WRN(slot, "forcing full prompt re-processing due to lack of cache data: shared=%d, saved=%zu, pos_min=%d, checkpoints=%zu\n",
+                                            n_prefix, slot.prompt.tokens.size(), pos_min, slot.prompt.checkpoints.size());
+                                    for (const auto & ckpt : slot.prompt.checkpoints) {
+                                        SLT_INF(slot, "rollback candidate: tokens=%" PRId64 " pos_min=%d pos_max=%d\n",
+                                                ckpt->n_tokens, ckpt->pos_min, ckpt->pos_max);
+                                    }
                                 }
 
                                 pos_next = reuse.pos_next;
@@ -4785,7 +4802,29 @@ private:
                     }
 
                     const auto & spans = slot.task->params.message_spans;
+                    const auto first_user_pos = spans.first_user_message_pos();
                     const auto last_user_pos = spans.last_user_message_pos();
+                    const bool recurrent_disk = prompt_cache && prompt_cache->disk &&
+                            (llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt)) &&
+                            slot.task->type == SERVER_TASK_TYPE_COMPLETION && slot.task->params.cache_prompt &&
+                            !slot.task->is_stateless() && !input_tokens.has_mtmd;
+                    const bool system_boundary = recurrent_disk && first_user_pos >= (int32_t) server_tokens::hash_block_size &&
+                            first_user_pos < slot.task->n_tokens();
+
+                    // One early checkpoint covers modest changes inside a long
+                    // system/tool preamble, including templates without spans.
+                    // Reuse the oldest checkpoint budget, not another rolling bank.
+                    const int64_t anchor_end = system_boundary ? first_user_pos : slot.task->n_tokens();
+                    const int32_t fallback_pos = recurrent_disk && do_checkpoint &&
+                            slot.stats.n_prompt_cached == 0 && slot.prompt.checkpoints.empty()
+                            ? (int32_t) ((anchor_end * 3 / 4) / 1024 * 1024) : -1;
+
+                    // The previous batch has completed; this sequence's state
+                    // ends exactly before the first user message.
+                    if (system_boundary && slot.prompt.n_tokens() == first_user_pos &&
+                            slot.stats.n_prompt_cached <= (uint64_t) first_user_pos && batch.size() < n_batch) {
+                        slot.save_system_anchor(*prompt_cache, true);
+                    }
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // add prompt tokens for processing in the current batch
@@ -4824,6 +4863,13 @@ private:
                             /* is_prompt = */ true);
                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
+
+                        // Stop before crossing an independently reusable system
+                        // boundary or the coarse cold-prefill rollback point.
+                        if ((system_boundary && slot.prompt.n_tokens() == first_user_pos) ||
+                                (fallback_pos > 0 && slot.prompt.n_tokens() == fallback_pos)) {
+                            break;
+                        }
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
@@ -4866,6 +4912,7 @@ private:
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
+                    const bool is_fallback_start = fallback_pos > 0 && n_tokens_start == fallback_pos && n_tokens_cur > 0;
 
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
@@ -4888,7 +4935,7 @@ private:
                     } else {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
                         // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end) {
+                        if (!is_user_start && !near_prompt_end && !is_fallback_start) {
                             do_checkpoint = false;
                         }
                     }
@@ -4908,7 +4955,7 @@ private:
                     // no need to create checkpoints that are too close together, unless it's the last user message
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end ||
+                            is_fallback_start || is_last_user_message || near_prompt_end ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
@@ -4916,6 +4963,9 @@ private:
                     //       yet processed and therefore it is not part of the checkpoint.
                     if (do_checkpoint) {
                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
+                        if (is_fallback_start) {
+                            SLT_INF(slot, "cold prefill rollback anchor: %zu tokens\n", (size_t) n_tokens_start);
+                        }
                     }
                 }
 
@@ -5185,7 +5235,8 @@ private:
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
 
-                if (params_base.dynamic_kv && prompt_cache && prompt_cache->disk && slot.stats.n_prompt_cached == 0 &&
+                if ((params_base.dynamic_kv || llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt)) &&
+                        prompt_cache && prompt_cache->disk && slot.stats.n_prompt_cached == 0 &&
                         slot.task->type == SERVER_TASK_TYPE_COMPLETION && slot.task->params.cache_prompt &&
                         !slot.task->is_stateless()) {
                     slot.disk_src.clear();

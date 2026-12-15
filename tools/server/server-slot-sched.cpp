@@ -2040,7 +2040,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     }
 
     const auto * model = llama_get_model(ctx_tgt);
-    const bool checkpoint_aware = dynamic_kv &&
+    const bool checkpoint_aware = (dynamic_kv || disk != nullptr) &&
             (llama_model_is_recurrent(model) || llama_model_is_hybrid(model));
     const llama_pos live_pos_min = checkpoint_aware && !prompt.tokens.empty() ?
             llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), id_slot) : -1;
@@ -2056,7 +2056,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             std::string key;
             disk_size.clear();
             if (!disk->load(tokens_new, lcp_best, n_ctx_slot, state, &disk_size, &key, ctx_dft != nullptr,
-                    dynamic_kv ? nullptr : ctx_tgt, id_slot,
+                    (dynamic_kv || checkpoint_aware) ? nullptr : ctx_tgt, id_slot,
                     prompt.tokens.empty() && !ctx_dft && it_found == states.end() ? ctx_tgt : nullptr,
                     checkpoint_aware ? &excluded : nullptr, checkpoint_aware)) {
                 break;
