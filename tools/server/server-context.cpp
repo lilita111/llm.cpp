@@ -1865,11 +1865,8 @@ private:
 
                 prompt_cache->disk_lora = params_base.lora_adapters;
 
-                // --per-model off: prefixes are shared between releases of the same model,
-                // the identity relaxes from the exact file to the architecture + quantisation
-                const auto disk_compat = params_base.cache_disk_per_model
-                    ? server_prompt_cache_disk_compat(params_base)
-                    : server_prompt_cache_disk_compat_shared(model_tgt, params_base);
+                // Model identity is a storage label, never a lookup filter.
+                const auto disk_compat = server_prompt_cache_disk_compat_shared(model_tgt, params_base);
 
                 char model_desc[128];
                 llama_model_desc(model_tgt, model_desc, sizeof(model_desc));
@@ -1885,7 +1882,7 @@ private:
 
                 prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
                         params_base.cache_disk_path, disk_compat, cache_quant, limit_size,
-                        mctx != nullptr, model_name, params_base.cache_disk_per_model, params_base.cache_disk_force_read, disk_config,
+                        mctx != nullptr, model_name, false, params_base.cache_disk_force_read, disk_config,
                         params_base.cache_force_load, !is_resume, params_base.force_mtp_off);
 
                 if (params_base.force_mtp_off && params_base.speculative.need_n_rs_seq() == 0) {

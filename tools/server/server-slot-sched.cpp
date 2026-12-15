@@ -167,17 +167,7 @@ struct server_cache_disk_lock {
 
 // on-disk location of a cache entry, unsorted entries have no quant or config folder
 static fs::path cache_entry_path(const fs::path & dir, const server_prompt_cache_disk_entry & entry) {
-    fs::path p = dir;
-    if (!entry.model_code.empty()) {
-        p /= entry.model_code;
-    }
-    if (!entry.quant.empty()) {
-        p /= entry.quant;
-    }
-    if (!entry.config_dir.empty()) {
-        p /= entry.config_dir;
-    }
-    return p / entry.name;
+    return dir / entry.rel_path();
 }
 
 #if defined(__linux__)
@@ -270,26 +260,7 @@ static bool config_folder_matches(const std::string & folder, const std::string 
 
 // stable identity of an entry, used for lineage tracking
 static std::string cache_entry_key(const server_prompt_cache_disk_entry & entry) {
-    return entry.model_code + "/" + entry.quant + "/" + entry.config_dir + "/" + entry.name;
-}
-
-static bool split_entry_key(const std::string & key, std::string & code, std::string & quant, std::string & cfg, std::string & name) {
-    const auto p1 = key.find('/');
-    const auto p2 = key.find('/', p1 + 1);
-    const auto p3 = key.find('/', p2 + 1);
-    if (p1 == std::string::npos || p2 == std::string::npos) {
-        return false;
-    }
-    code  = key.substr(0, p1);
-    quant = key.substr(p1 + 1, p2 - p1 - 1);
-    if (p3 == std::string::npos) {
-        cfg  = {};
-        name = key.substr(p2 + 1);
-    } else {
-        cfg  = key.substr(p2 + 1, p3 - p2 - 1);
-        name = key.substr(p3 + 1);
-    }
-    return true;
+    return entry.rel_path();
 }
 
 // version 1 layout, kept for reading files saved by older builds
@@ -432,12 +403,23 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
 
     const size_t size_header = header.version == 1 ? sizeof(server_cache_disk_header_v1) : sizeof(server_cache_disk_header);
     const uint64_t size_hashes = header.n_hashes * sizeof(server_tokens::prefix_hash);
-    const uint64_t size_file   = size_header + size_hashes + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints + header.size_config;
+    // Reject overflowing section sizes before allocating or seeking.
+    if (header.n_hashes > entry.size / sizeof(server_tokens::prefix_hash) || size_header > entry.size) {
+        throw std::runtime_error("invalid hash chain size");
+    }
+    uint64_t remaining = entry.size - size_header;
+    for (uint64_t section : {size_hashes, header.size_tokens, header.size_main, header.size_drft, header.size_checkpoints, header.size_config}) {
+        if (section > remaining) {
+            throw std::runtime_error("invalid section size");
+        }
+        remaining -= section;
+    }
+    const uint64_t size_file = entry.size - remaining;
 
     if (header.n_hashes != header.n_tokens / server_tokens::hash_block_size ||
             header.size_tokens % sizeof(llama_token) != 0 ||
             size_file != entry.size ||
-            make_name(compat, header.hash) != snapshot_id(entry.name)) {
+            (std::regex_match(entry.name, re_file_name) && make_name(compat, header.hash) != snapshot_id(entry.name))) {
         throw std::runtime_error("invalid header");
     }
 
@@ -456,8 +438,9 @@ server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, cons
                                                    const std::vector<std::string> & force_files, bool log_startup, bool force_mtp_off)
         : dir(dir), model_code("model-" + hash_sha256_hex(model_id.data(), model_id.size()).substr(0, 32)),
           compat(compat), quant(quant), config(config), config_dir(config_folder_name(config)), force_files(force_files),
-          limit_size(limit_size), has_mtmd(has_mtmd), per_model(per_model), force_read(force_read), force_mtp_off(force_mtp_off),
+          limit_size(limit_size), has_mtmd(has_mtmd), force_read(force_read), force_mtp_off(force_mtp_off),
           lock((this->dir / ".lock").string()) {
+    GGML_UNUSED(per_model); // obsolete internal constructor argument
     server_cache_disk_lock guard(lock);
     if (guard.acquired) {
         refresh();
@@ -475,7 +458,7 @@ void server_prompt_cache_disk::lcp_index(const std::string & model_id) const {
     std::map<std::string, model_usage> models;
     for (const auto & entry : entries) {
         const size_t split = entry.name.rfind('-');
-        const auto code = entry.rel_path().substr(0, entry.rel_path().size() - entry.name.size() - 1);
+        const auto code = fs::path(entry.rel_path()).parent_path().generic_string();
         auto & model = models[code.empty() ? "legacy-" + snapshot_compat(entry.name) : code];
         model.storage.add(entry.size, cache_allocated_bytes(cache_entry_path(dir, entry)));
         // Compatibility variants have the same prefix hash in the file name.
@@ -521,189 +504,172 @@ void server_prompt_cache_disk::lcp_index(const std::string & model_id) const {
 void server_prompt_cache_disk::refresh() {
     entry_list known = std::move(entries);
     entries.clear();
-
-    std::unordered_map<fs::path, server_prompt_cache_disk_entry *> known_files;
-    known_files.reserve(known.size());
+    std::unordered_map<std::string, server_prompt_cache_disk_entry *> known_files;
     for (auto & entry : known) {
-        known_files.emplace(fs::path(entry.model_code) / entry.quant / entry.config_dir / entry.name, &entry);
+        known_files.emplace(entry.rel_path(), &entry);
     }
 
-    auto move_to_config = [&](server_prompt_cache_disk_entry & entry, const fs::path & src) {
-        if (entry.saved_config.empty()) {
-            return;
-        }
-        // Avoid moving a shared snapshot back and forth between different slot counts.
-        const std::string target_cfg = config_folder_name(entry.saved_config);
-        if (entry.config_dir == target_cfg && !entry.quant.empty()) {
-            return;
-        }
-
-        std::error_code ec;
-        const std::string target_quant = entry.quant.empty() ? quant : entry.quant;
-        const fs::path dst_dir = dir / entry.model_code / target_quant / target_cfg;
-        fs::create_directories(dst_dir, ec);
-        const fs::path dst = dst_dir / entry.name;
-        if (!ec && fs::symlink_status(dst, ec).type() == fs::file_type::not_found) {
-            ec.clear();
-            fs::rename(src, dst, ec);
+    // Collect before renaming: moving a file while traversing can skip entries
+    // or visit the same snapshot twice. Never follow symlinks or junctions.
+    std::vector<fs::path> files;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
+            !ec && it != end; it.increment(ec)) {
+        const auto & path = it->path();
+        if (!is_cache_path(path, fs::file_type::directory) && it->is_directory(ec)) {
+            it.disable_recursion_pending();
         }
         if (ec) {
-            SRV_WRN("failed to sort '%s' into '%s': %s\n", entry.name.c_str(), target_cfg.c_str(), ec.message().c_str());
-            return;
+            ec.clear();
         }
+        if (is_cache_path(path, fs::file_type::regular)) {
+            const auto name = path.filename().string();
+            if (path.extension() == FILE_EXT) {
+                files.push_back(path);
+            } else if (std::regex_match(name, re_file_name_tmp)) {
+                std::error_code tmp_ec;
+                fs::remove(path, tmp_ec);
+            }
+        }
+    }
+    if (ec) {
+        SRV_WRN("lcp_disk: directory scan incomplete: %s\n", ec.message().c_str());
+    }
 
-        SRV_INF("lcp_disk: sorted '%s' into config folder '%s/%s'\n", entry.name.c_str(), target_quant.c_str(), target_cfg.c_str());
-        entry.quant      = target_quant;
-        entry.config_dir = target_cfg;
-        entry.incompatible = !config_compatible(entry.saved_config, config, force_mtp_off);
+    const auto label = [](std::string value) {
+        for (char & ch : value) {
+            if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                    (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.')) {
+                ch = '_';
+            }
+        }
+        return value.empty() || value == "." || value == ".." ? std::string("unknown") : value;
     };
 
-    auto scan_file = [&](const fs::directory_entry & file, const std::string & code, const std::string & quant_dir,
-                         const std::string & cfg_dir, bool other_config) {
-        const std::string name = file.path().filename().string();
-        const bool is_snapshot = std::regex_match(name, re_file_name);
-        if ((!is_snapshot && !std::regex_match(name, re_file_name_tmp)) ||
-                !is_cache_path(file.path(), fs::file_type::regular)) {
-            return;
-        }
-
-        std::error_code ec;
-        if (!is_snapshot) {
-            // A temp file still present under the lock was left by a stopped writer.
-            fs::remove(file.path(), ec);
-            return;
-        }
-
+    for (const auto & path : files) {
         server_prompt_cache_disk_entry entry;
-        entry.model_code = code;
-        entry.quant      = quant_dir;
-        entry.config_dir = cfg_dir;
-        entry.name       = name;
-        entry.size       = file.file_size(ec);
+        entry.name = path.filename().string();
+        entry.indexed_path = path.lexically_relative(dir).generic_string();
+        entry.size = fs::file_size(path, ec);
         if (ec) {
-            return;
+            continue;
         }
-        entry.t_used = file.last_write_time(ec);
+        entry.t_used = fs::last_write_time(path, ec);
         if (ec) {
-            return;
+            continue;
         }
-        if (const auto alloc = cache_allocated_bytes(file.path())) {
+        if (const auto alloc = cache_allocated_bytes(path)) {
             entry.size_allocated = *alloc;
         }
 
-        if (!per_model || code.empty() || code == model_code) {
-            if (other_config) {
-                // another config's folder: account for its size without opening the blob
-                entry.incompatible = true;
-                entries.push_back(std::move(entry));
-                return;
-            }
+        const bool named = std::regex_match(entry.name, re_file_name);
+        const auto old = known_files.find(entry.indexed_path);
+        const bool unchanged = old != known_files.end() && old->second->size == entry.size &&
+                old->second->t_used == entry.t_used;
+        if (unchanged) {
+            entry = *old->second;
+        } else {
+            try {
+                std::ifstream in(path, std::ios::binary);
+                const auto header = read_header(in, snapshot_compat(entry.name), entry);
+                entry.version = header.version;
+                entry.n_checkpoints = header.n_checkpoints;
+                entry.size_main = header.size_main;
+                entry.size_drft = header.size_drft;
+                entry.size_checkpoints = header.size_checkpoints;
 
-            // backwards compat: every snapshot is indexed, also the ones saved under another compat key
-            entry.foreign = snapshot_compat(name) != compat;
-
-            const auto it = known_files.find(fs::path(code) / quant_dir / cfg_dir / name);
-            const bool unchanged = it != known_files.end() && it->second->size == entry.size && it->second->t_used == entry.t_used;
-            if (unchanged) {
-                entry.n_tokens         = it->second->n_tokens;
-                entry.hash             = it->second->hash;
-                entry.saved_config     = it->second->saved_config;
-                entry.incompatible     = it->second->incompatible;
-                entry.has_skip_marker  = it->second->has_skip_marker;
-                entry.version          = it->second->version;
-                entry.n_checkpoints    = it->second->n_checkpoints;
-                entry.size_main        = it->second->size_main;
-                entry.size_drft        = it->second->size_drft;
-                entry.size_checkpoints = it->second->size_checkpoints;
-            }
-
-            std::error_code mec;
-            if (fs::exists(file.path().parent_path() / (name + ".skip-" + config_marker_id(config)), mec)) {
-                entry.incompatible    = true;
-                entry.has_skip_marker = true;
-                entries.push_back(std::move(entry));
-                return;
-            }
-            if (unchanged) {
-                entry.hashes = std::move(it->second->hashes);
-            } else {
-                try {
-                    // a foreign file is validated against the compat key in its own name
-                    const std::string file_compat = entry.foreign ? snapshot_compat(name) : compat;
-                    std::ifstream in(file.path(), std::ios::binary);
-                    const auto header = read_header(in, file_compat, entry);
-
-                    entry.version         = header.version;
-                    entry.n_checkpoints   = header.n_checkpoints;
-                    entry.size_main       = header.size_main;
-                    entry.size_drft       = header.size_drft;
-                    entry.size_checkpoints = header.size_checkpoints;
-
-                    // the config trailer of version 2 files tells us upfront if the state can apply here
-                    if (header.version >= 2 && header.size_config > 0 && header.size_config + 4096 < entry.size) {
-                        in.seekg((std::streamoff) entry.size - (std::streamoff) header.size_config);
-                        entry.saved_config.resize(header.size_config);
-                        read_bytes(in, entry.saved_config.data(), header.size_config);
-                        entry.incompatible = !config_compatible(entry.saved_config, config, force_mtp_off);
+                if (!named) {
+                    // Unknown names are accepted only after verifying the
+                    // actual token stream and its complete hash and hash chain.
+                    llama_tokens packed(header.size_tokens / sizeof(llama_token));
+                    read_bytes(in, packed.data(), header.size_tokens);
+                    const auto tokens = server_tokens::deserialize(packed, has_mtmd);
+                    if (tokens.size() != entry.n_tokens || tokens.get_hash(tokens.size()) != entry.hash ||
+                            tokens.get_prefix_hashes() != entry.hashes) {
+                        throw std::runtime_error("legacy token hash mismatch");
                     }
-                } catch (const std::exception & e) {
-                    SRV_WRN("removing '%s': %s\n", name.c_str(), e.what());
-                    fs::remove(file.path(), ec);
-                    return;
                 }
-            }
-
-            if (!entry.saved_config.empty()) {
-                move_to_config(entry, file.path());
-                if (!config_folder_matches(entry.config_dir, config, force_mtp_off)) {
-                    entry.incompatible = true;
-                    entry.n_tokens     = 0;
-                    entry.hashes.clear();
+                if (header.size_config > 0 && header.size_config <= 1024*1024) {
+                    in.seekg((std::streamoff) entry.size - (std::streamoff) header.size_config);
+                    entry.saved_config.resize(header.size_config);
+                    read_bytes(in, entry.saved_config.data(), header.size_config);
                 }
-            }
-        }
-
-        entries.push_back(std::move(entry));
-    };
-
-    std::error_code ec;
-    for (const auto & file : fs::directory_iterator(dir, ec)) {
-        const std::string code = file.path().filename().string();
-        if (std::regex_match(code, re_model_code) && is_cache_path(file.path(), fs::file_type::directory)) {
-            if (per_model && code != model_code) {
-                // other model folders are out of scope
+            } catch (const std::exception & e) {
+                // A .cache extension alone does not make a file ours. Leave
+                // invalid/unsupported files untouched, including future formats.
+                SRV_WRN("lcp_disk: ignoring '%s': %s\n", entry.indexed_path.c_str(), e.what());
                 continue;
             }
-            std::error_code child_ec;
-            for (const auto & child : fs::directory_iterator(file.path(), child_ec)) {
-                std::error_code qec;
-                if (is_cache_path(child.path(), fs::file_type::directory)) {
-                    // a sorted quant folder, only the matching one is indexed
-                    const std::string q = child.path().filename().string();
-                    if (q != quant) {
-                        continue;
-                    }
-                    for (const auto & qf : fs::directory_iterator(child.path(), qec)) {
-                        if (is_cache_path(qf.path(), fs::file_type::directory)) {
-                            const std::string cfg = qf.path().filename().string();
-                            const bool other = !force_read && !config_folder_matches(cfg, config, force_mtp_off);
-                            std::error_code cec;
-                            for (const auto & cf : fs::directory_iterator(qf.path(), cec)) {
-                                scan_file(cf, code, q, cfg, other);
-                            }
-                        } else {
-                            // an unsorted file directly under the quant folder, sorted by its config trailer
-                            scan_file(qf, code, q, "", false);
-                        }
-                    }
-                } else {
-                    // an unsorted file directly under the model folder, the compat check decides
-                    scan_file(child, code, "", "", false);
+        }
+
+        // Keep known provenance, but never invent a producer model/config for
+        // a legacy file. Model/quant folders are labels only.
+        const auto relative = fs::path(entry.indexed_path);
+        const auto parent = relative.parent_path();
+        std::vector<std::string> components;
+        for (const auto & part : parent) {
+            components.push_back(part.string());
+        }
+        const auto producer = config_field(entry.saved_config, "model=");
+        const std::string legacy_model = "legacy-unknown";
+        entry.model_code = !components.empty() && std::regex_match(components[0], re_model_code)
+                ? components[0] : "model-" + hash_sha256_hex(
+                        producer.empty() ? legacy_model.data() : producer.data(),
+                        producer.empty() ? legacy_model.size() : producer.size()).substr(0, 32);
+        const auto producer_quant = config_field(entry.saved_config, "quant=");
+        entry.quant = !producer_quant.empty() ? label(producer_quant) :
+                (components.size() >= 2 && std::regex_match(components[0], re_model_code) ? label(components[1]) : "unknown");
+        entry.config_dir = !entry.saved_config.empty() ? label(config_folder_name(entry.saved_config)) :
+                (components.size() >= 3 && std::regex_match(components[0], re_model_code) ? label(components[2]) : "unknown");
+
+        // Preserve an existing system tag or historical anchor marker. An
+        // untagged older file has no evidence that it was a cold-start root.
+        const bool system = string_starts_with(entry.name, "system-") ||
+                is_cache_path(dir / (entry.name + ".anchor"), fs::file_type::regular) ||
+                is_cache_path(path.string() + ".anchor", fs::file_type::regular);
+        const std::string canonical = (system ? "system-" : "") +
+                make_name(named ? snapshot_compat(entry.name) : "0000000000000000", entry.hash);
+        const fs::path dest_rel = fs::path(entry.model_code) / entry.quant / entry.config_dir / canonical;
+        const fs::path dest = dir / dest_rel;
+        const auto marker = path.string() + ".skip-" + config_marker_id(config);
+        const bool skipped = is_cache_path(marker, fs::file_type::regular);
+
+        if (relative != dest_rel) {
+            // No overwrite on collision, and no migration through symlinked
+            // directories. A file that cannot be moved remains indexed in place.
+            bool safe = true;
+            fs::path ancestor = dir;
+            for (const auto & part : dest_rel.parent_path()) {
+                ancestor /= part;
+                std::error_code se;
+                const auto type = fs::symlink_status(ancestor, se).type();
+                if (type != fs::file_type::not_found && !is_cache_path(ancestor, fs::file_type::directory)) {
+                    safe = false;
+                    break;
                 }
             }
-        } else if (!per_model && !is_cache_path(file.path(), fs::file_type::directory)) {
-            scan_file(file, "", "", "", false);
+            std::error_code me;
+            if (safe) {
+                fs::create_directories(dest.parent_path(), me);
+                if (!me && fs::symlink_status(dest, me).type() == fs::file_type::not_found) {
+                    me.clear();
+                    fs::rename(path, dest, me);
+                    if (!me) {
+                        if (skipped) {
+                            std::ofstream(dest.string() + ".skip-" + config_marker_id(config));
+                        }
+                        SRV_INF("lcp_disk: migrated '%s' -> '%s'\n", entry.indexed_path.c_str(), dest_rel.generic_string().c_str());
+                        entry.indexed_path = dest_rel.generic_string();
+                        entry.name = canonical;
+                    }
+                }
+            }
         }
+
+        entry.foreign = snapshot_compat(entry.name) != compat;
+        entry.has_skip_marker = skipped || is_cache_path(cache_entry_path(dir, entry).string() + ".skip-" + config_marker_id(config), fs::file_type::regular);
+        entry.incompatible = entry.has_skip_marker || !config_compatible(entry.saved_config, config, force_mtp_off);
+        entries.push_back(std::move(entry));
     }
 
     entries.sort([](const auto & a, const auto & b) {
@@ -731,6 +697,11 @@ server_prompt_cache_disk_stats server_prompt_cache_disk::get_stats() const {
 bool server_prompt_cache_disk::remove(entry_list::iterator it) {
     std::error_code ec;
     const auto path = cache_entry_path(dir, *it);
+    if (string_starts_with(it->name, "system-") ||
+            is_cache_path(dir / (it->name + ".anchor"), fs::file_type::regular) ||
+            is_cache_path(path.string() + ".anchor", fs::file_type::regular)) {
+        return false;
+    }
     fs::remove(path, ec);
     if (ec) {
         SRV_WRN("failed to remove '%s': %s\n", path.string().c_str(), ec.message().c_str());
@@ -939,6 +910,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
     entry.n_tokens         = tokens.size();
     entry.hash             = header.hash;
     entry.hashes           = hashes;
+    entry.saved_config     = config;
     entry.version          = header.version;
     entry.n_checkpoints    = header.n_checkpoints;
     entry.size_main        = header.size_main;
@@ -971,76 +943,26 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
 }
 
 void server_prompt_cache_disk::quarantine(const std::string & key) {
-    std::string code, q, cfg, name;
-    if (!split_entry_key(key, code, q, cfg, name)) {
-        return;
-    }
-
     for (auto & entry : entries) {
-        if (entry.model_code == code && entry.quant == q && entry.config_dir == cfg && entry.name == name) {
-            entry.n_tokens     = 0;
+        if (cache_entry_key(entry) == key) {
             entry.incompatible = true;
-            entry.hashes.clear();
-
-            const fs::path old_blob = cache_entry_path(dir, entry);
-
-            // a known foreign config is sorted into its own folder so future scans skip the folder entirely
-            std::string target_cfg = !entry.saved_config.empty() ? config_folder_name(entry.saved_config) : std::string("unknown");
-            if (target_cfg == cfg) {
-                target_cfg = cfg;
-            }
-
-            std::error_code ec;
-            const fs::path dst_dir = dir / code / q / target_cfg;
-            fs::create_directories(dst_dir, ec);
-            const fs::path blob = dst_dir / name;
-            if (!ec && target_cfg != cfg && fs::symlink_status(blob, ec).type() == fs::file_type::not_found) {
-                ec.clear();
-                fs::rename(old_blob, blob, ec);
-            }
-            if (ec) {
-                SRV_WRN("failed to move quarantined '%s': %s\n", name.c_str(), ec.message().c_str());
-                std::ofstream marker(old_blob.string() + ".skip-" + config_marker_id(config));
-                return;
-            }
-
-            entry.config_dir = target_cfg;
-            if (entry.saved_config.empty()) {
-                // unknown-config blob: remember per config so other configs can still try it
-                entry.has_skip_marker = true;
-                std::ofstream marker(blob.string() + ".skip-" + config_marker_id(config));
-                if (!marker.good()) {
-                    SRV_WRN("failed to write skip marker for '%s'\n", blob.string().c_str());
-                }
-            }
-            SRV_INF("lcp_disk: quarantined '%s' into '%s'\n", name.c_str(), target_cfg.c_str());
+            entry.has_skip_marker = true;
+            // Scope failures to this runtime configuration. Do not relocate or
+            // delete a source that another configuration might still use.
+            std::ofstream marker(cache_entry_path(dir, entry).string() + ".skip-" + config_marker_id(config));
+            SRV_INF("lcp_disk: excluded '%s' for this configuration\n", key.c_str());
             return;
         }
     }
 }
 
 bool server_prompt_cache_disk::remove_by_key(const std::string & key) {
-    std::string code, q, cfg, name;
-    if (!split_entry_key(key, code, q, cfg, name)) {
-        return false;
-    }
-
     for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (it->model_code == code && it->quant == q && it->config_dir == cfg && it->name == name) {
+        if (cache_entry_key(*it) == key) {
             return remove(it);
         }
     }
-
-    // the entry is not tracked here (e.g. removed by another server), drop the file anyway
-    std::error_code ec;
-    server_prompt_cache_disk_entry entry;
-    entry.model_code = code;
-    entry.quant      = q;
-    entry.config_dir = cfg;
-    entry.name       = name;
-    fs::remove(cache_entry_path(dir, entry), ec);
-
-    return !ec;
+    return false;
 }
 
 // Inspect only token IDs and checkpoint headers. Never read the state blobs
@@ -1501,7 +1423,7 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
         auto best = entries.end();
         size_t matched = n_prefix_min;
         for (auto e = entries.begin(); e != entries.end(); ++e) {
-            if (e->incompatible || e->foreign || e->n_tokens <= n_tokens_max || e->size_drft != 0) {
+            if (e->incompatible || e->n_tokens <= n_tokens_max || e->size_drft != 0) {
                 continue;
             }
             const size_t n = tokens.get_common_prefix_lower(e->hashes);
@@ -1517,7 +1439,7 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
         const auto path = cache_entry_path(dir, *best);
         try {
             std::ifstream in(path, std::ios::binary);
-            const auto header = read_header(in, compat, *best);
+            const auto header = read_header(in, snapshot_compat(best->name), *best);
             llama_tokens packed(header.size_tokens / sizeof(llama_token));
             read_bytes(in, packed.data(), header.size_tokens);
             auto saved = server_tokens::deserialize(packed, false);
@@ -1667,8 +1589,8 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
         SRV_ERR("failed to allocate memory for '%s': %s\n", it->name.c_str(), e.what());
         return false;
     } catch (const std::exception & e) {
-        SRV_WRN("removing '%s': %s\n", it->name.c_str(), e.what());
-        remove(it);
+        SRV_WRN("lcp_disk: skipping unreadable '%s': %s\n", it->name.c_str(), e.what());
+        quarantine(cache_entry_key(*it));
         return false;
     }
 
@@ -1753,8 +1675,7 @@ std::string server_prompt_cache_disk_compat(const common_params & params) {
     return hash_sha256_hex(buf.data(), buf.size()).substr(0, 16);
 }
 
-// relaxed identity for shared caches (--per-model off): same architecture and quantisation
-// is enough, prefixes can be reused across different releases of the same model
+// Shared compatibility label; actual eligibility comes from state layout and tokens.
 std::string server_prompt_cache_disk_compat_shared(const llama_model * model, const common_params & params) {
     std::string buf;
 

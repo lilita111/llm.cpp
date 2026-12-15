@@ -375,7 +375,7 @@ static void test_server_prompt_cache_disk(testing & t) {
     }
 
     {
-        // a broken file is removed
+        // A broken file is skipped but never removed by indexing.
         server_prompt_cache_disk disk(dir.string(), compat, quant, 0, false, "a", false, false, config);
         const auto & entry = disk.get_entries().front();
         const fs::path path = dir / entry.rel_path();
@@ -384,13 +384,13 @@ static void test_server_prompt_cache_disk(testing & t) {
         // the other file matches the same prompt and is loaded in its place
         server_prompt_cache_state loaded;
         t.assert_true("load with a broken file", disk.load(tokens, 0, 100000, loaded));
-        t.assert_equal("broken file removed", (size_t) 2, disk.get_entries().size());
-        t.assert_true("broken file deleted", !fs::exists(path));
+        t.assert_equal("broken file excluded", (size_t) 2, disk.get_entries().size());
+        t.assert_true("broken file preserved", fs::exists(path));
 
         const fs::path path_last = dir / disk.get_entries().front().rel_path();
         fs::resize_file(path_last, fs::file_size(path_last) - 1);
         server_prompt_cache_disk disk_new(dir.string(), compat, quant, 0, false, "a", false, false, config);
-        t.assert_equal("broken file removed by the scan", (size_t) 1, disk_new.get_entries().size());
+        t.assert_equal("broken file excluded by the scan", (size_t) 1, disk_new.get_entries().size());
     }
 
     {
@@ -453,7 +453,7 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("foreign source preserved", fs::exists(fs::path(root) / source));
 
         server_prompt_cache_disk isolated(root, "fedcba9876543210", quant, 0, false, "c", true, false, other_config);
-        t.assert_true("per-model isolation still works", !isolated.load(incoming.prompt.tokens, 0, 8192, result,
+        t.assert_true("obsolete isolation argument does not filter", isolated.load(incoming.prompt.tokens, 0, 8192, result,
                 nullptr, nullptr, true, nullptr, 0, nullptr, nullptr, true));
     }
 
@@ -480,6 +480,59 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_equal("cold root selected", key, chosen);
         t.assert_equal("system tokens reused", system.prompt.tokens.size(), loaded.prompt.tokens.size());
         t.assert_equal("one payload loaded", before + 1, disk.get_stats().n_loads);
+    }
+
+    {
+        // The model's weight quant is not the KV cache quant. Shared lookup
+        // must search other model/weight-quant folders, but not incompatible KV.
+        const auto root = (dir / "shared-weight-quants").string();
+        const std::string cfg_a = "model=a arch=llama quant=Q4_0 slots=1 n_ctx=8192 kv_unified=0 cache_k=f16 cache_v=f16 rs_seq=0";
+        const std::string cfg_b = "model=b arch=llama quant=Q8_0 slots=2 n_ctx=16384 kv_unified=1 cache_k=f16 cache_v=f16 rs_seq=0";
+        server_prompt_cache_disk writer(root, compat, "Q4_0", 0, false, "a", false, false, cfg_a);
+        auto original = make_cache_state(n_tok, 1, 8192);
+        std::string source;
+        t.assert_true("save other weight quant", writer.save(original, &source));
+        auto incoming = original.prompt.tokens.clone();
+        incoming.push_back(999);
+        server_prompt_cache_disk shared(root, "fedcba9876543210", "Q8_0", 0, false, "b", false, false, cfg_b);
+        server_prompt_cache_state result;
+        std::string selected;
+        t.assert_true("shared recurrent lookup ignores model and weight quant", shared.load(incoming, 0, 8192, result,
+                nullptr, &selected, true, nullptr, 0, nullptr, nullptr, true));
+        t.assert_equal("foreign weight quant selected", source, selected);
+        t.assert_true("shared ordinary lookup ignores model and weight quant", shared.load(incoming, 0, 8192, result));
+        const std::string cfg_bad = "model=b arch=llama quant=Q8_0 slots=2 n_ctx=16384 kv_unified=1 cache_k=q8_0 cache_v=f16 rs_seq=0";
+        server_prompt_cache_disk incompatible(root, "fedcba9876543210", "Q8_0", 0, false, "b", false, false, cfg_bad);
+        t.assert_true("actual KV quant mismatch rejected", !incompatible.load(incoming, 0, 8192, result,
+                nullptr, nullptr, true, nullptr, 0, nullptr, nullptr, true));
+        server_prompt_cache_disk isolated(root, compat, "Q8_0", 0, false, "a", true, false, cfg_b);
+        t.assert_true("weight quant ignored even with obsolete isolation argument", isolated.load(incoming, 0, 8192, result,
+                nullptr, nullptr, true, nullptr, 0, nullptr, nullptr, true));
+    }
+
+    {
+        const auto root = dir / "recursive-legacy";
+        const auto nested = root / "arbitrary" / "old" / "layout" / "deeper";
+        fs::create_directories(nested);
+        server_prompt_cache_disk writer(root.string(), compat, quant, 0, false, "a", false, false, config);
+        auto original = make_cache_state(n_tok, 1, 8192);
+        original.system_anchor = true;
+        std::string key;
+        t.assert_true("save legacy fixture", writer.save(original, &key));
+        fs::rename(root / key, nested / "system-unnamed.cache");
+        std::ofstream(nested / "unrelated.cache") << "not a snapshot";
+        server_prompt_cache_disk reader(root.string(), "fedcba9876543210", "Q8_0", 0, false, "b", false, false, config);
+        auto incoming = original.prompt.tokens.clone();
+        incoming.push_back(999);
+        server_prompt_cache_state loaded;
+        std::string migrated;
+        t.assert_true("discover and restore unnamed nested snapshot", reader.load(incoming, 0, 8192, loaded,
+                nullptr, &migrated, true, nullptr, 0, nullptr, nullptr, true));
+        t.assert_true("legacy root keeps system tag", migrated.find("/system-") != std::string::npos);
+        t.assert_true("legacy root renamed to canonical schema", fs::exists(root / migrated) &&
+                !fs::exists(nested / "system-unnamed.cache"));
+        t.assert_true("unrelated file preserved", fs::exists(nested / "unrelated.cache"));
+        t.assert_true("legacy payload unchanged", loaded.data.main == original.data.main);
     }
 
     t.assert_true("other file is kept", fs::exists(dir / "notes.cache"));
@@ -561,7 +614,7 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("shared lookup finds a new file from model a", disk_b.load(tokens, 0, 100000, loaded));
 
         server_prompt_cache_disk strict_b(dir_models.string(), compat, quant, 0, false, "b", true, false, config);
-        t.assert_true("per-model lookup excludes model a", !strict_b.load(tokens, 0, 100000, loaded));
+        t.assert_true("all lookups include model a", strict_b.load(tokens, 0, 100000, loaded));
         t.assert_true("model b saves", strict_b.save(state));
         const fs::path path_b = dir_models / strict_b.get_model_code() / entry.quant / entry.config_dir / path_a.filename();
         t.assert_true("both models store the same prompt separately", fs::exists(path_a) && fs::exists(path_b));
@@ -575,7 +628,7 @@ static void test_server_prompt_cache_disk(testing & t) {
         server_prompt_cache_disk legacy_shared(dir_legacy.string(), compat, quant, 0, false, "a", false, false, config);
         t.assert_true("shared lookup includes flat files", legacy_shared.load(tokens, 0, 100000, loaded));
         server_prompt_cache_disk legacy_strict(dir_legacy.string(), compat, quant, 0, false, "a", true, false, config);
-        t.assert_true("per-model lookup excludes flat files", !legacy_strict.load(tokens, 0, 100000, loaded));
+        t.assert_true("all lookups include legacy files", legacy_strict.load(tokens, 0, 100000, loaded));
     }
 
     fs::remove_all(dir);

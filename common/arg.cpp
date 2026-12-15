@@ -808,7 +808,6 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // Keep advanced disk settings out of the server command line.
     if (ctx_arg.ex == LLAMA_EXAMPLE_SERVER) {
         params.save_partial_prefixes = is_truthy(common_get_env("LLAMA_ARG_SAVE_PARTIAL_PREFIXES"));
-        params.cache_disk_per_model = is_truthy(common_get_env("LLAMA_ARG_CACHE_DISK_PER_MODEL"));
         params.cache_disk_force_read = is_truthy(common_get_env("LLAMA_ARG_CACHE_FORCE_READ"));
         params.force_mtp_off = is_truthy(common_get_env("LLAMA_ARG_FORCE_MTP_OFF"));
         const auto file = common_get_env("LLAMA_ARG_CACHE_FORCE_LOAD");

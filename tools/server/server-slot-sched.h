@@ -124,6 +124,7 @@ struct server_prompt_cache_disk_entry {
     std::string quant;      // empty for an unsorted file directly under the model folder
     std::string config_dir; // per-config subfolder under quant, empty for an unsorted file
     std::string name;
+    std::string indexed_path; // actual relative path for arbitrary legacy layouts
 
     // the file was saved under another compat key, used only as a fallback
     bool foreign = false;
@@ -153,6 +154,9 @@ struct server_prompt_cache_disk_entry {
     std::vector<server_tokens::prefix_hash> hashes;
 
     std::string rel_path() const {
+        if (!indexed_path.empty()) {
+            return indexed_path;
+        }
         std::string p;
         if (!model_code.empty()) {
             p += model_code + "/";
@@ -169,7 +173,7 @@ struct server_prompt_cache_disk_entry {
 
 struct server_prompt_cache_disk {
     // compat: 16 hex chars, changes when the saved states can no longer be used (other model, mmproj, etc.)
-    // quant: folder level inside the model folder, only the matching one is indexed
+    // quant: writer's storage label, not a lookup filter
     // limit_size: in bytes, 0 = no limit
     server_prompt_cache_disk(const std::string & dir, const std::string & compat, const std::string & quant, size_t limit_size, bool has_mtmd,
                              const std::string & model_id, bool per_model, bool force_read, const std::string & config,
@@ -254,7 +258,6 @@ private:
     std::vector<std::string> force_files; // loaded on demand, bypassing the index and the guards
     size_t limit_size;
     bool has_mtmd;
-    bool per_model;
     bool force_read;
     bool force_mtp_off = false;
 
@@ -269,7 +272,7 @@ private:
 // id of everything that makes a saved state unusable when it changes
 std::string server_prompt_cache_disk_compat(const common_params & params);
 
-// relaxed variant used when --per-model is off, see the .cpp for the difference
+// shared cache compatibility label; foreign labels are eligible
 std::string server_prompt_cache_disk_compat_shared(const llama_model * model, const common_params & params);
 
 struct server_prompt_cache {
