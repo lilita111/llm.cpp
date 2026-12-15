@@ -427,21 +427,15 @@ struct server_slot {
         return true;
     }
 
-    // Keep the full cold prompt as before, and optionally a separate,
-    // completely evaluated pre-user state that can be reused by other sessions.
-    void save_system_anchor(server_prompt_cache & cache, bool boundary = false) const {
+    // A system prefix is the complete, evaluated cold-start prompt, not
+    // a chat role or message boundary. Freeze it before the first sample.
+    void save_system_anchor(server_prompt_cache & cache) const {
         if (!cache.disk || prompt.tokens.has_mtmd ||
                 prompt.tokens.size() < server_tokens::hash_block_size ||
                 prompt.lora_changed || !are_lora_equal(prompt.lora, cache.disk_lora)) {
             return;
         }
-        if (boundary) {
-            std::string existing;
-            if (cache.disk->has_exact(prompt.tokens, &existing) && existing.find("/system-") != std::string::npos) {
-                return;
-            }
-        }
-        llama_synchronize(ctx_tgt);
+         llama_synchronize(ctx_tgt);
         if (ctx_dft) {
             llama_synchronize(ctx_dft);
         }
@@ -469,11 +463,8 @@ struct server_slot {
         }
         std::string key;
         if (cache.disk->save(state, &key)) {
-            if (!boundary) {
-                disk_src = std::move(key);
-            }
-            SLT_INF(*this, "%s: %zu tokens, %zu checkpoints\n",
-                    boundary ? "saved independent pre-user system prefix" : "saved cold system prefix",
+            disk_src = std::move(key);
+            SLT_INF(*this, "saved cold system prefix: %zu tokens, %zu checkpoints\n",
                     prompt.tokens.size(), prompt.checkpoints.size());
         }
     }
@@ -1764,7 +1755,11 @@ private:
                 queue_tasks.pop_deferred_task(slot.id);
 
                 // persist the prefix of the finished or interrupted task, do not wait for a clean shutdown
-                if ((params_base.save_partial_prefixes || (params_base.dynamic_kv && prompt_cache && prompt_cache->disk)) && prompt_cache &&
+                const bool completed_prompt = slot.task_prev && slot.task_prev->type == SERVER_TASK_TYPE_COMPLETION &&
+                        slot.task_prev->params.cache_prompt && !slot.task_prev->is_stateless() &&
+                        slot.prompt.tokens.size() >= (size_t) slot.task_prev->n_tokens();
+                if (prompt_cache && (params_base.save_partial_prefixes ||
+                        (prompt_cache->disk && (params_base.dynamic_kv || completed_prompt))) &&
                         slot.prompt.tokens.size() >= server_tokens::hash_block_size &&
                         slot.prompt_save(*prompt_cache, /* persist = */ true)) {
                     prompt_cache->update();
@@ -4819,13 +4814,7 @@ private:
                             slot.stats.n_prompt_cached == 0 && slot.prompt.checkpoints.empty()
                             ? (int32_t) ((anchor_end * 3 / 4) / 1024 * 1024) : -1;
 
-                    // The previous batch has completed; this sequence's state
-                    // ends exactly before the first user message.
-                    if (system_boundary && slot.prompt.n_tokens() == first_user_pos &&
-                            slot.stats.n_prompt_cached <= (uint64_t) first_user_pos && batch.size() < n_batch) {
-                        slot.save_system_anchor(*prompt_cache, true);
-                    }
-                    const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
@@ -4864,8 +4853,8 @@ private:
                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
 
-                        // Stop before crossing an independently reusable system
-                        // boundary or the coarse cold-prefill rollback point.
+                        // Stop at the first user boundary for an ordinary
+                        // recurrent checkpoint, or at the early cold rollback point.
                         if ((system_boundary && slot.prompt.n_tokens() == first_user_pos) ||
                                 (fallback_pos > 0 && slot.prompt.n_tokens() == fallback_pos)) {
                             break;
@@ -5235,8 +5224,7 @@ private:
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
 
-                if ((params_base.dynamic_kv || llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt)) &&
-                        prompt_cache && prompt_cache->disk && slot.stats.n_prompt_cached == 0 &&
+                if (prompt_cache && prompt_cache->disk && slot.stats.n_prompt_cached == 0 &&
                         slot.task->type == SERVER_TASK_TYPE_COMPLETION && slot.task->params.cache_prompt &&
                         !slot.task->is_stateless()) {
                     slot.disk_src.clear();
