@@ -4,10 +4,10 @@ import argparse, csv, json, math, os, pathlib, shlex, shutil, signal, socket, su
 from dataclasses import dataclass, asdict, replace
 
 P = argparse.ArgumentParser(description=__doc__)
-P.add_argument('--llama', default='./build/bin/llama', help='llama executable (or llama-server)')
+P.add_argument('--llama', default='./build/bin/llama-server', help='llama-server executable (or llama app)')
 P.add_argument('--model', default='ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M', help='HF repo[:quant]; use same quant throughout')
 P.add_argument('--out', default='./sweep-results', help='directory on inference disk')
-P.add_argument('--prompt-file', type=pathlib.Path, help='real conversation or text; raw completion prompt')
+P.add_argument('--prompt-file', type=pathlib.Path, help='text to split into synthetic historical chat turns')
 P.add_argument('--records', type=int, default=240, help='synthetic prompt records, if no prompt file')
 P.add_argument('--predict', type=int, default=96)
 P.add_argument('--followups', type=int, default=3, help='weight assigned to one measured follow-up')
@@ -16,7 +16,8 @@ P.add_argument('--request-timeout', type=int, default=10800)
 P.add_argument('--finalists', type=int, default=1, help='repeat locked winner N times with restart test; 0 disables')
 P.add_argument('--metric', choices=['gen','effective','prompt'], default='gen', help='maximise generated tokens/s, end-to-end output tokens/s, or cold prompt tokens/s')
 P.add_argument('--keep-prefixes', action='store_true', help='retain each trial cache; can consume many GiB')
-P.add_argument('--long-prompt-file', type=pathlib.Path, help='optional longer raw prompt for finalist trials')
+P.add_argument('--long-prompt-file', type=pathlib.Path, help='optional longer history text for finalist trials')
+P.add_argument('--test-mtp', action='store_true', help='after locking other axes, test native MTP draft lengths if supported by the model')
 P.add_argument('--api-key', default=os.environ.get('SWEEP_API_KEY', ''), help='if local build requires auth')
 a=P.parse_args()
 if min(a.records,a.predict,a.startup_timeout,a.request_timeout)<1 or min(a.followups,a.finalists)<0: P.error('invalid numeric arguments')
@@ -28,19 +29,79 @@ root.mkdir(parents=True,exist_ok=False)
 help_run=subprocess.run(base+['--help'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=60)
 help_text=help_run.stdout
 (root/'help.txt').write_text(help_text)
-for flag in ['--dynamic-kv','--cache-disk','--load-mode','--lazy-mode','--repack']:
+for flag in ['--dynamic-kv','--dyncap','--cache-disk','--load-mode','--lazy-mode','--repack',
+             '--poll','--poll-batch','--cpu-strict','--cpu-mask','--ctx-checkpoints',
+             '--checkpoint-min-step','--threads-http','--no-ui','--spec-type',
+             '--cache-prompt','--metrics','--no-cont-batching','--timeout'] + (['--spec-draft-n-max'] if a.test_mtp else []):
     if flag not in help_text: P.error(f'{flag} not found in server --help; see {root}/help.txt')
-extra=['--save-prefixes'] if '--save-prefixes' in help_text else []
+extra=[]  # --cache-disk enables persistence; do not pass legacy flags
 if a.api_key and '--api-key ' in help_text: extra+=['--api-key',a.api_key]
-fixed=['-c','512000','-hf',a.model,'--dynamic-kv','--cache-disk','./prefixes','-ctk','q8_0','-ctv','q4_0','-np','1','-ngl','0','-fit','off','-fa','on','--no-mmproj','-lm','none','-lzm','off']+extra
-# The default warmup is kept identical across all trials. No system page-cache flushing.
-cpus=len(os.sched_getaffinity(0)); thread_values=sorted({min(cpus,x) for x in [1,2,4,6,8,12,16,24,32]} | {cpus})
+fixed=['-c','512000','-hf',a.model,'--dynamic-kv','--cache-disk','./prefixes','-ctk','q8_0','-ctv','q4_0','-np','1','-ngl','0','-fit','off','-fa','on','--no-mmproj','-lm','none','-lzm','off',
+       '--no-ui','--cache-prompt','--metrics','--no-cont-batching','--timeout',str(a.request_timeout)]+extra
+# Use all CPUs and scale the initial batch sizes to physical RAM, excluding swap.
+# 4 CPUs / 4 GiB => t=tb=4, b=512, ub=128, dyncap=2048.
+allowed=os.sched_getaffinity(0)
+cpus=len(allowed)
+cpu_mask=format(sum(1 << cpu for cpu in allowed),'x')
+mem_kib=int(next(line.split()[1] for line in pathlib.Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemTotal:')))
+ram_gib=mem_kib/1048576
+# Respect tighter cgroup-v2 memory limits if present.
+try:
+    cg=next(line.split(':',2)[2] for line in pathlib.Path('/proc/self/cgroup').read_text().splitlines() if line.startswith('0::'))
+    p=pathlib.Path('/sys/fs/cgroup')/cg.lstrip('/')
+    for parent in [p,*p.parents]:
+        if parent==pathlib.Path('/sys/fs'):
+            break
+        limit=parent/'memory.max'
+        if limit.is_file():
+            value=limit.read_text().strip()
+            if value!='max':
+                ram_gib=min(ram_gib,int(value)/1073741824)
+except (OSError,StopIteration,ValueError):
+    pass
+
+def power2(value,low,high):
+    return max(low,min(high,2**round(math.log2(max(1,value)))))
+
+default_b=power2(128*ram_gib,16,2048)
+default_ub=power2(32*ram_gib,8,512)
+default_cap=power2(512*ram_gib,256,8192)
+batch_values=sorted({max(16,min(2048,default_b*2**i)) for i in [0,1,2]} | {max(16,default_b//2),max(16,default_b//4)})
+ubatch_values=sorted({max(8,min(1024,default_ub*2**i)) for i in [0,1,2]} | {max(8,default_ub//2),max(8,default_ub//4)})
+
+def node_cpus(path):
+    cpuset=set()
+    for item in path.read_text().strip().split(','):
+        if not item:
+            continue
+        bounds=list(map(int,item.split('-')))
+        cpuset.update(range(bounds[0],bounds[-1]+1))
+    return cpuset
+
+try:
+    nodes=sum(bool(node_cpus(p)&allowed) for p in pathlib.Path('/sys/devices/system/node').glob('node*/cpulist'))
+except (OSError,ValueError):
+    nodes=1
+print(f'Target: {cpus} CPUs, {ram_gib:.2f} GiB RAM ({ram_gib/cpus:.2f} GiB/CPU), {nodes} visible NUMA nodes',flush=True)
+# Keep warmup policy identical; do not flush system page cache.
 @dataclass(frozen=True)
 class Config:
-    t:int=min(8,cpus); tb:int=min(8,cpus); b:int=512; ub:int=128
-    repack:bool=True
+    t:int=cpus; tb:int=cpus; b:int=default_b; ub:int=default_ub
+    repack:bool=False
+    dyncap:int=default_cap
+    poll:int=50; poll_batch:int=1; cpu_strict:int=0
+    checkpoints:int=4; checkpoint_step:int=8192; http_threads:int=1
+    numa:str='default'; draft:int=0
     def args(self):
-        return ['-t',str(self.t),'-tb',str(self.tb),'-b',str(self.b),'-ub',str(self.ub)]+(['--repack'] if self.repack else ['-nr'])
+        return ['-t',str(self.t),'-tb',str(self.tb),'-b',str(self.b),'-ub',str(self.ub),
+                '--dyncap',str(self.dyncap),'--poll',str(self.poll),'--poll-batch',str(self.poll_batch),
+                '--cpu-mask',cpu_mask,'--cpu-strict',str(self.cpu_strict),
+                '-ctxcp',str(self.checkpoints),'-cms',str(self.checkpoint_step),
+                '--threads-http',str(self.http_threads),
+                '--spec-type','draft-mtp' if self.draft else 'none']+(
+                ['--spec-draft-n-max',str(self.draft)] if self.draft else [])+(
+                ['--numa',self.numa] if self.numa!='default' else [])+(
+                ['--repack'] if self.repack else ['-nr'])
 
 def throughput(cold,warm):
     n=cold['generated']; m=a.followups*warm['generated']
@@ -60,6 +121,7 @@ prompt=a.prompt_file.read_text() if a.prompt_file else make_prompt()
 long_prompt=a.long_prompt_file.read_text() if a.long_prompt_file else prompt
 (root/'prompt.txt').write_text(prompt)
 if a.long_prompt_file: (root/'long-prompt.txt').write_text(long_prompt)
+(root/'hardware.json').write_text(json.dumps({'cpus':cpus,'ram_gib':ram_gib,'ram_per_cpu':ram_gib/cpus,'baseline':asdict(Config())},indent=2)+'\n')
 for name,cmd in [('cpu',['lscpu']),('memory',['free','-h']),('mount',['findmnt','-T',str(root)]),('disks',['lsblk','-o','NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS']),('swap',['swapon','--show']),('version',[str(exe),'--version'])]:
     try: (root/(name+'.txt')).write_text(subprocess.run(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=30).stdout)
     except (OSError,subprocess.TimeoutExpired): pass
@@ -91,9 +153,19 @@ def request(port,path,data=None,timeout=5):
     r=urllib.request.Request(f'http://127.0.0.1:{port}{path}',data=None if data is None else json.dumps(data).encode(),headers=headers)
     with urllib.request.urlopen(r,timeout=timeout) as resp: return json.load(resp)
 
+def history(text):
+    # Real chat messages are required to exercise dynamic FP16 row selection.
+    # Use identical historical content and fixed replies for every trial.
+    messages=[{'role':'system','content':'You are a technical assistant. Preserve relevant engineering details.'}]
+    for i in range(0,len(text),1000):
+        messages.extend([{'role':'user','content':text[i:i+1000]},
+                         {'role':'assistant','content':'Recorded these engineering observations on cache locality, storage latency and memory pressure.'}])
+    messages.append({'role':'user','content':'Write a detailed summary of the engineering records, focusing on disk I/O, cache and memory.'})
+    return messages
+
 def complete(port,p):
-    start=time.monotonic(); r=request(port,'/completion',{'prompt':p,'n_predict':a.predict,'temperature':0,'seed':42,'cache_prompt':True,'ignore_eos':True,'stream':False},a.request_timeout); wall=time.monotonic()-start
-    t=r.get('timings') or {}; n=t.get('predicted_n',r.get('tokens_predicted'))
+    start=time.monotonic(); r=request(port,'/v1/chat/completions',{'messages':p,'max_tokens':a.predict,'temperature':0,'seed':42,'cache_prompt':True,'ignore_eos':True,'stream':False},a.request_timeout); wall=time.monotonic()-start
+    t=r.get('timings') or {}; n=t.get('predicted_n',(r.get('usage') or {}).get('completion_tokens'))
     if 'error' in r or not isinstance(n,int) or n!=a.predict: raise RuntimeError(f'incomplete generation: predicted={n}, expected={a.predict}, error={r.get("error")}, truncated={r.get("truncated")}')
     if r.get('truncated'): raise RuntimeError('prompt truncated')
     return {'wall_s':round(wall,3),'prompt_n':t.get('prompt_n'),'prompt_tps':t.get('prompt_per_second'),'gen_tps':t.get('predicted_per_second'),'generated':n,'cached_n':t.get('cache_n',r.get('tokens_cached'))},r
@@ -139,7 +211,9 @@ def run(cfg,stage,final=False):
     if not final and cfg in seen: return seen[cfg]
     folder=root/f'{len(rows)+1:03d}-{stage}'; folder.mkdir(); (folder/'prefixes').mkdir()
     p=long_prompt if final else prompt
-    q=p+'\nNow give a different detailed summary focused on disk I/O.\n'
+    p=history(p)
+    q=p+[{'role':'assistant','content':'The main bottlenecks are storage latency, cache misses and memory pressure.'},
+         {'role':'user','content':'Now give a different detailed summary focused on disk I/O, cache misses and memory pressure.'}]
     row={'trial':folder.name,'stage':stage,**asdict(cfg),'status':'failed','score_s':None}
     print(f'[{folder.name}] {shlex.join(cfg.args())}',flush=True)
     try:
@@ -191,23 +265,34 @@ def search(current, axes, measure, lookup, on_lock):
 # A batch must be at least as large as its microbatch. Once an axis
 # is locked, later axes may only choose compatible values.
 axes={
-    't':lambda c:[replace(c,t=t) for t in thread_values],
-    'tb':lambda c:[replace(c,tb=t) for t in thread_values],
-    'b':lambda c:[replace(c,b=b) for b in [128,256,512,1024,2048] if b>=c.ub],
-    'ub':lambda c:[replace(c,ub=u) for u in [64,128,256,512,1024] if u<=c.b],
+    'b':lambda c:[replace(c,b=b) for b in batch_values if b>=c.ub],
+    'ub':lambda c:[replace(c,ub=u) for u in ubatch_values if u<=c.b],
     'repack':lambda c:[replace(c,repack=v) for v in [True,False]],
+    'dyncap':lambda c:[replace(c,dyncap=v) for v in sorted({0,256,512,1024,2048,4096,default_cap})],
+    'poll':lambda c:[replace(c,poll=v) for v in [0,25,50,100]],
+    'poll_batch':lambda c:[replace(c,poll_batch=v) for v in [0,1]],
+    'cpu_strict':lambda c:[replace(c,cpu_strict=v) for v in [0,1]],
+    'checkpoints':lambda c:[replace(c,checkpoints=v) for v in [1,2,4]],
+    'checkpoint_step':lambda c:[replace(c,checkpoint_step=v) for v in [2048,4096,8192,16384]],
+    'http_threads':lambda c:[replace(c,http_threads=v) for v in [1,2,4] if v<=max(1,cpus)],
 }
+if nodes>1 and '--numa' in help_text:
+    axes['numa']=lambda c:[replace(c,numa=v) for v in ['default','distribute','isolate']]
+# Native MTP is a separate opt-in experiment after the main axes are locked.
+axis_count=len(axes)+int(a.test_mtp)
 locks=[]
 def on_lock(name,cfg,score,spread,remaining):
     record={'axis':name,'value':getattr(cfg,name),'objective_tps':score,
             'spread_tps':spread,'remaining':remaining,'config':asdict(cfg)}
     locks.append(record)
     (root/'locks.json').write_text(json.dumps(locks,indent=2)+'\n')
-    print(f'LOCK {len(locks)}/{len(axes)}: {name}={record["value"]} '
+    print(f'LOCK {len(locks)}/{axis_count}: {name}={record["value"]} '
           f'-> {score:.3f} tokens/s ({a.metric}); {remaining} axes left',flush=True)
 
 try:
     winner=search(Config(),axes,run,seen.__getitem__,on_lock)
+    if a.test_mtp:
+        winner=search(winner,{'draft':lambda c:[replace(c,draft=v) for v in [0,1,2,3,4,6,8]]},run,seen.__getitem__,on_lock)
 except RuntimeError as e:
     raise SystemExit(f'{e}. Results: {root}') from e
 # Retest only the fully locked configuration; an earlier candidate may
@@ -222,7 +307,7 @@ clean=fixed.copy()
 if '--api-key' in clean:
     i=clean.index('--api-key'); del clean[i:i+2]
 args=clean+winner.args()
-switches={'--dynamic-kv','--no-mmproj','--save-prefixes','--repack','-nr'}
+switches={'--dynamic-kv','--no-mmproj','--no-ui','--cache-prompt','--metrics','--no-cont-batching','--repack','-nr'}
 groups=[shlex.join(base)]
 i=0
 while i<len(args):
