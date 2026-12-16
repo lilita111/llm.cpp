@@ -28,7 +28,7 @@ root.mkdir(parents=True,exist_ok=False)
 help_run=subprocess.run(base+['--help'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=60)
 help_text=help_run.stdout
 (root/'help.txt').write_text(help_text)
-for flag in ['--dynamic-kv','--cache-disk','--cache-ram','--load-mode','--lazy-mode','--repack']:
+for flag in ['--dynamic-kv','--cache-disk','--load-mode','--lazy-mode','--repack']:
     if flag not in help_text: P.error(f'{flag} not found in server --help; see {root}/help.txt')
 extra=['--save-prefixes'] if '--save-prefixes' in help_text else []
 if a.api_key and '--api-key ' in help_text: extra+=['--api-key',a.api_key]
@@ -38,9 +38,9 @@ cpus=len(os.sched_getaffinity(0)); thread_values=sorted({min(cpus,x) for x in [1
 @dataclass(frozen=True)
 class Config:
     t:int=min(8,cpus); tb:int=min(8,cpus); b:int=512; ub:int=128
-    repack:bool=True; ram:int=512
+    repack:bool=True
     def args(self):
-        return ['-t',str(self.t),'-tb',str(self.tb),'-b',str(self.b),'-ub',str(self.ub),'--cache-ram',str(self.ram)]+(['--repack'] if self.repack else ['-nr'])
+        return ['-t',str(self.t),'-tb',str(self.tb),'-b',str(self.b),'-ub',str(self.ub)]+(['--repack'] if self.repack else ['-nr'])
 
 def throughput(cold,warm):
     n=cold['generated']; m=a.followups*warm['generated']
@@ -196,7 +196,6 @@ axes={
     'b':lambda c:[replace(c,b=b) for b in [128,256,512,1024,2048] if b>=c.ub],
     'ub':lambda c:[replace(c,ub=u) for u in [64,128,256,512,1024] if u<=c.b],
     'repack':lambda c:[replace(c,repack=v) for v in [True,False]],
-    'ram':lambda c:[replace(c,ram=v) for v in [128,512,1024]],
 }
 locks=[]
 def on_lock(name,cfg,score,spread,remaining):
