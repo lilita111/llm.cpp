@@ -12,7 +12,7 @@ namespace server_qode_turns {
 namespace fs = std::filesystem;
 
 inline std::vector<server_external_turn> read(const std::string & dir, const std::string & identity,
-        const std::string & session, size_t cap) {
+        const std::string & session, size_t cap, const json * allowed_sessions = nullptr) {
     std::vector<server_external_turn> result;
     std::vector<std::pair<fs::file_time_type, fs::path>> files;
     std::error_code ec;
@@ -26,7 +26,7 @@ inline std::vector<server_external_turn> read(const std::string & dir, const std
         }
     }
     std::sort(files.begin(), files.end());
-    size_t incompatible = 0, local = 0, invalid = 0, over_budget = 0;
+    size_t incompatible = 0, local = 0, invalid = 0, over_budget = 0, excluded = 0;
     for (const auto & file : files) {
         try {
             if (fs::file_size(file.second) > 64*1024*1024) {
@@ -44,6 +44,13 @@ inline std::vector<server_external_turn> read(const std::string & dir, const std
                 ++local;
                 continue;
             }
+            // New native clients supply an authoritative active-session allowlist.
+            // A malformed or empty list must never broaden sharing.
+            if (allowed_sessions && (!allowed_sessions->is_array() ||
+                    std::find(allowed_sessions->begin(), allowed_sessions->end(), data.at("session")) == allowed_sessions->end())) {
+                ++excluded;
+                continue;
+            }
             const auto n = data.at("rows").get<uint32_t>();
             auto path = file.second;
             path.replace_extension(".fp16");
@@ -58,8 +65,8 @@ inline std::vector<server_external_turn> read(const std::string & dir, const std
             ++invalid;
         }
     }
-    SRV_INF("dynamic KV: disk scan files=%zu eligible=%zu current_session=%zu incompatible=%zu invalid=%zu over_budget=%zu scan_error=%d\n",
-            files.size(), result.size(), local, incompatible, invalid, over_budget, ec.value());
+    SRV_INF("dynamic KV: disk scan files=%zu eligible=%zu current_session=%zu incompatible=%zu invalid=%zu over_budget=%zu excluded_session=%zu scan_error=%d\n",
+            files.size(), result.size(), local, incompatible, invalid, over_budget, excluded, ec.value());
     return result;
 }
 

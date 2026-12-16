@@ -119,6 +119,7 @@ int emit(emit_fn cb, void * user, int kind, int status, const std::string & data
 
 extern "C" {
 QODE_EXPORT int qode_inference_abi_version() { return 1; }
+QODE_EXPORT int qode_inference_session_filter_version() { return 1; }
 QODE_EXPORT const char * qode_inference_last_error() { return last_error.c_str(); }
 
 QODE_EXPORT void * qode_inference_open(int argc, const char * const * argv) {

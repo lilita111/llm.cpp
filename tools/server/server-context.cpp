@@ -5858,7 +5858,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                             shared ? "shared" : "chat-only", !task.qode_response_session.empty(), ids.size());
                     if (!task.qode_response_session.empty() && shared) {
                         external = server_qode_turns::read(params.qode_response_dir, params.qode_response_identity,
-                                task.qode_response_session, params.dynamic_kv_cap ? params.dynamic_kv_cap : params.turn_prefix_budget);
+                                task.qode_response_session, params.dynamic_kv_cap ? params.dynamic_kv_cap : params.turn_prefix_budget,
+                                chat_body->contains("dynamic_kv_allowed_sessions") ? &chat_body->at("dynamic_kv_allowed_sessions") : nullptr);
                     }
                 }
                 size_t selected = 0, pinned = 0;
