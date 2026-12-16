@@ -6,6 +6,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 
 namespace server_qode_turns {
 namespace fs = std::filesystem;
@@ -33,7 +34,8 @@ inline std::vector<server_external_turn> read(const std::string & dir, const std
                 continue;
             }
             std::ifstream in(file.second);
-            const auto data = json::parse(in);
+            const std::string contents((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            const auto data = json::parse(contents);
             if (data.at("identity") != identity) {
                 ++incompatible;
                 continue;
@@ -73,7 +75,7 @@ inline bool write(const std::string & dir, const std::string & identity, const s
         if (llama_export_turn_rows(ctx, seq, first, end, payload_tmp.c_str())) {
             std::ofstream out(manifest_tmp);
             out << json{{"identity", identity}, {"session", session}, {"query", query},
-                {"answer", answer}, {"rows", end-first}}.dump(-1, ' ', false, json::error_handler_t::replace);
+                {"answer", answer}, {"rows", end-first}}.dump_safe();
             out.close();
             if (out) {
                 fs::rename(payload_tmp, payload);
