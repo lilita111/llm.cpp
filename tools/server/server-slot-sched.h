@@ -11,8 +11,6 @@
 #include <string>
 #include <vector>
 
-llama_tokens server_turn_prefixes(const std::string & dir, const llama_tokens & query, size_t budget, int32_t vocab_size);
-
 // which prompt goes to which slot: slot prompt state, prompt cache and slot selection
 
 // what a cached prompt can give to a new prompt
@@ -56,6 +54,23 @@ struct server_prompt {
         };
     }
 
+    // Keep the initial rollback anchor and the most recent checkpoints.
+    // Never discard the oldest checkpoint merely because the conversation grew.
+    void trim_checkpoints(size_t limit) {
+        if (!limit) {
+            checkpoints.clear();
+            return;
+        }
+        while (checkpoints.size() > limit) {
+            if (limit == 1) {
+                checkpoints.pop_back();
+            } else {
+                auto it = checkpoints.begin();
+                checkpoints.erase(++it);
+            }
+        }
+    }
+
     // n_prefix: tokens shared with the new prompt, must be > 0
     // has_new_tokens: the new prompt is longer than n_prefix
     // n_swa: 0 if a state must end right before the next token (no SWA, or recurrent)
@@ -86,6 +101,9 @@ struct server_prompt_cache_state {
     // the state was already applied to the target context via direct attention
     bool da_applied = false;
 
+    // An independently restorable root must survive a fully matching extension.
+    bool system_anchor = false;
+
     size_t size() const {
         size_t res = data.size();
 
@@ -97,15 +115,16 @@ struct server_prompt_cache_state {
     }
 };
 
-// model-{id hash}/{quant}/{config}/{compat}-{prompt hash}.cache, unsorted entries from older versions have no {quant}/{config} levels
+// model-{id hash}/{config}/{compat}-{prompt hash}.cache; older layouts are indexed recursively
 // file: header | hash chain | tokens | state | draft state | checkpoints
 // the directory can be shared by many servers, every operation holds a lock on it
 
 struct server_prompt_cache_disk_entry {
     std::string model_code; // empty for a legacy file in the root
     std::string quant;      // empty for an unsorted file directly under the model folder
-    std::string config_dir; // per-config subfolder under quant, empty for an unsorted file
+    std::string config_dir; // flattened writer configuration, including weight quant
     std::string name;
+    std::string indexed_path; // actual relative path for arbitrary legacy layouts
 
     // the file was saved under another compat key, used only as a fallback
     bool foreign = false;
@@ -135,12 +154,12 @@ struct server_prompt_cache_disk_entry {
     std::vector<server_tokens::prefix_hash> hashes;
 
     std::string rel_path() const {
+        if (!indexed_path.empty()) {
+            return indexed_path;
+        }
         std::string p;
         if (!model_code.empty()) {
             p += model_code + "/";
-        }
-        if (!quant.empty()) {
-            p += quant + "/";
         }
         if (!config_dir.empty()) {
             p += config_dir + "/";
@@ -151,7 +170,7 @@ struct server_prompt_cache_disk_entry {
 
 struct server_prompt_cache_disk {
     // compat: 16 hex chars, changes when the saved states can no longer be used (other model, mmproj, etc.)
-    // quant: folder level inside the model folder, only the matching one is indexed
+    // quant: writer's storage label, not a lookup filter
     // limit_size: in bytes, 0 = no limit
     server_prompt_cache_disk(const std::string & dir, const std::string & compat, const std::string & quant, size_t limit_size, bool has_mtmd,
                              const std::string & model_id, bool per_model, bool force_read, const std::string & config,
@@ -182,7 +201,8 @@ struct server_prompt_cache_disk {
     // load_draft: false skips the draft state and checkpoint draft blobs on disk
     bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state,
               std::string * size_on_disk = nullptr, std::string * src_key = nullptr, bool load_draft = true,
-              llama_context * ctx_tgt = nullptr, int32_t id_slot = 0);
+              llama_context * ctx_tgt = nullptr, int32_t id_slot = 0, llama_context * empty_slot = nullptr,
+              const std::vector<std::string> * excluded = nullptr, bool checkpoint_aware = false);
 
     // all eligible entries sharing a prefix with tokens, longest match first
     std::vector<server_prompt_cache_disk_entry> find_candidates(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max) const;
@@ -211,7 +231,8 @@ private:
     void refresh();
 
     // the prompts are compared by their hashes, no file is read
-    entry_list::iterator find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max);
+    entry_list::iterator find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max,
+                              const std::vector<std::string> * excluded = nullptr, bool checkpoint_aware = false);
 
     // a file that cannot be read is removed
     bool read(entry_list::iterator it, server_prompt_cache_state & state, bool load_draft);
@@ -234,7 +255,6 @@ private:
     std::vector<std::string> force_files; // loaded on demand, bypassing the index and the guards
     size_t limit_size;
     bool has_mtmd;
-    bool per_model;
     bool force_read;
     bool force_mtp_off = false;
 
@@ -249,10 +269,11 @@ private:
 // id of everything that makes a saved state unusable when it changes
 std::string server_prompt_cache_disk_compat(const common_params & params);
 
-// relaxed variant used when --per-model is off, see the .cpp for the difference
+// shared cache compatibility label; foreign labels are eligible
 std::string server_prompt_cache_disk_compat_shared(const llama_model * model, const common_params & params);
 
 struct server_prompt_cache {
+    bool dynamic_kv = false;
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
@@ -280,7 +301,8 @@ struct server_prompt_cache {
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
     // lora_new: the lora config of the new prompt, the states made with another config are skipped
-    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const;
+    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp,
+            bool checkpoint_aware = false, llama_pos live_pos_min = -1) const;
 
     bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
 

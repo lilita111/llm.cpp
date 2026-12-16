@@ -18,8 +18,7 @@ cleanup() { [ -f "$PIDFILE" ] && kill -TERM "$(cat "$PIDFILE")" 2>/dev/null; }
 trap cleanup EXIT
 
 start_server() {
-  ./build/bin/llama serve -hf "$MODEL" \
-    --save-prefixes --save-partial-prefixes \
+  LLAMA_ARG_SAVE_PARTIAL_PREFIXES=1 ./build/bin/llama serve -hf "$MODEL" \
     -c 262000 -np 1 -t "$THREADS" --host 127.0.0.1 --cache-disk "$DIR" --cache-ram 512 \
     --port $PORT -v > "$LOG" 2>&1 &
   echo $! > "$PIDFILE"

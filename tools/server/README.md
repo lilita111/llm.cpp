@@ -70,6 +70,8 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--no-host` | bypass host buffer allowing extra buffers to be used<br/>(env: LLAMA_ARG_NO_HOST) |
 | `-ctk, --cache-type-k TYPE` | KV cache data type for K<br/>allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1<br/>(default: f16)<br/>(env: LLAMA_ARG_CACHE_TYPE_K) |
 | `-ctv, --cache-type-v TYPE` | KV cache data type for V<br/>allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1<br/>(default: f16)<br/>(env: LLAMA_ARG_CACHE_TYPE_V) |
+| `--cache-type-k-swa TYPE` | KV cache data type for K of the sliding-window cache<br/>allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1<br/>(default: same as --cache-type-k)<br/>no effect unless the model keeps a separate sliding-window KV cache<br/>(env: LLAMA_ARG_CACHE_TYPE_K_SWA) |
+| `--cache-type-v-swa TYPE` | KV cache data type for V of the sliding-window cache<br/>allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1<br/>(default: same as --cache-type-v)<br/>no effect unless the model keeps a separate sliding-window KV cache<br/>(env: LLAMA_ARG_CACHE_TYPE_V_SWA) |
 | `--rpc SERVERS` | comma-separated list of RPC servers (host:port)<br/>(env: LLAMA_ARG_RPC) |
 | `-lm, --load-mode MODE` | model loading mode (default: auto)<br/>- auto: mmap, unless a device does not support it<br/>- none: no special loading mode<br/>- mmap: memory-map model (if mmap disabled, slower load but may reduce pageouts if not using mlock)<br/>- mlock: force system to keep model in RAM rather than swapping or compressing<br/>- mmap+mlock: mmap + force system to keep model in RAM rather than swapping or compressing<br/>- dio: use DirectIO if available<br/><br/>(env: LLAMA_ARG_LOAD_MODE) |
 | `-lzm, --lazy-mode MODE` | on-demand reading of certain tensors, for example per-layer embeddings (default: auto)<br/>- on: read the rows of such tensors from disk on demand instead of keeping them resident (requires mmap)<br/>- auto: on, but only for tensors larger than 4 GiB<br/>- off: always keep them resident<br/>(env: LLAMA_ARG_LAZY_MODE) |
@@ -167,13 +169,11 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `-ctxcp, --ctx-checkpoints, --swa-checkpoints N` | max number of context checkpoints to create per slot (default: 32)[(more info)](https://github.com/ggml-org/llama.cpp/pull/15293)<br/>(env: LLAMA_ARG_CTX_CHECKPOINTS) |
 | `-cms, --checkpoint-min-step N` | minimum spacing between context checkpoints in tokens (default: 8192, 0 = no minimum)<br/>(env: LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT) |
 | `-cram, --cache-ram N` | set the maximum cache size in MiB (default: 8192, 0 for decision models, -1 - no limit, 0 - disable)[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)<br/>(env: LLAMA_ARG_CACHE_RAM) |
-| `--index-prefixes, --save-prefixes` | save and reuse token prefixes on disk (default: disabled, requires `--cache-disk PATH` and the RAM prompt cache)<br/>(env: LLAMA_ARG_SAVE_PREFIXES) |
-| `-cdisk, --cache-disk PATH` | existing directory for the disk prompt cache (used with `--index-prefixes`)<br/>(env: LLAMA_ARG_CACHE_DISK) |
-| `--cache-disk-max-size N` | set the maximum size of the disk prompt cache directory in MiB, the oldest files are removed first (default: -1, -1 - no limit)<br/>(env: LLAMA_ARG_CACHE_DISK_MAX_SIZE) |
-| `--per-model` | restrict disk prompt-cache lookup to the active model ID's folder (default: search all compatible folders)<br/>(env: LLAMA_ARG_CACHE_DISK_PER_MODEL) |
+| `--dynamic-kv` | Match FP16 rows over quantized CPU history. See [requirements](../../docs/matched-turn-rows.md). |
+| `--cache-disk PATH` | Save and reuse prefix snapshots in an existing directory with RAM caching enabled (env LLAMA_ARG_CACHE_DISK). |
 | `-kvu, --kv-unified, -no-kvu, --no-kv-unified` | use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)<br/>(env: LLAMA_ARG_KV_UNIFIED) |
 | `--cache-idle-slots, --no-cache-idle-slots` | save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_IDLE_SLOTS) |
-| `--context-shift, --no-context-shift` | whether to use context shift on infinite text generation (default: disabled)<br/>(env: LLAMA_ARG_CONTEXT_SHIFT) |
+| `--context-shift, --no-context-shift` | deprecated and ignored (context shifting is always disabled)<br/>(env: LLAMA_ARG_CONTEXT_SHIFT) |
 | `-r, --reverse-prompt PROMPT` | halt generation at PROMPT, return control in interactive mode |
 | `-sp, --special` | special tokens output enabled (default: false) |
 | `--warmup, --no-warmup` | whether to perform warmup with an empty run (default: enabled) |
@@ -214,7 +214,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--mcp-servers-config PATH` | experimental: path to JSON file with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: none)<br/>note: for security reasons, this will limit --cors-origins to localhost by default<br/>(env: LLAMA_ARG_MCP_SERVERS_CONFIG) |
 | `--mcp-servers-json JSON` | experimental: inline JSON with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: none)<br/>note: for security reasons, this will limit --cors-origins to localhost by default<br/>(env: LLAMA_ARG_MCP_SERVERS_JSON) |
 | `-ag, --agent, -no-ag, --no-agent` | whether to enable CORS proxy and all built-in tools - do not enable in untrusted environments (default: disabled)<br/>note: for security reasons, this will limit --cors-origins to localhost by default<br/>(env: LLAMA_ARG_AGENT) |
-| `--ui-agent` | enable agent mode in Llama Chat with nothing enabled on the server: the tools that run in the browser and MCP servers the browser reaches itself, no server tools and no MCP proxy (default: disabled)<br/>note: not needed with --agent, --tools or --ui-mcp-proxy, they enable agent mode in Llama Chat too<br/>(env: LLAMA_ARG_UI_AGENT) |
+| `--ui-agent` | deprecated and ignored: Llama Chat offers the browser's tools and MCP servers on any llama-server<br/>(env: LLAMA_ARG_UI_AGENT) |
 | `--ui, --webui, --no-ui, --no-webui` | whether to enable Llama Chat, the built-in chat app (default: enabled)<br/>(env: LLAMA_ARG_UI) |
 | `--connect` | (experimental) open a peer-to-peer tunnel for server using llama-connect (default: disabled)<br/>(env: LLAMA_ARG_CONNECT) |
 | `--connect-code CODE` | manually specify a 40-character code for --connect (default: generate a new one for each run)<br/>(env: LLAMA_ARG_CONNECT_CODE) |
@@ -240,6 +240,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--models-preset PATH` | path to INI file containing model presets for the router server (default: disabled)<br/>(env: LLAMA_ARG_MODELS_PRESET) |
 | `--models-max N` | for router server, maximum number of models to load simultaneously (default: 4, 0 = unlimited)<br/>(env: LLAMA_ARG_MODELS_MAX) |
 | `--models-memory-margin N` | for router server, MiB of device memory to keep free per device, unload LRU models until a new one fits (default: 0, 0 = disabled)<br/>(env: LLAMA_ARG_MODELS_MEMORY_MARGIN) |
+| `--service-sock PATH` | for router server, UNIX socket (ending in .sock) of the service API used by 'llama service' (default: disabled)<br/>(env: LLAMA_ARG_SERVICE_SOCK) |
 | `--models-autoload, --no-models-autoload` | for router server, whether to automatically load models (default: enabled)<br/>(env: LLAMA_ARG_MODELS_AUTOLOAD) |
 | `--jinja, --no-jinja` | whether to use jinja template engine for chat (default: enabled)<br/>(env: LLAMA_ARG_JINJA) |
 | `--reasoning-format FORMAT` | controls whether thought tags are allowed and/or extracted from the response, and in which format they're returned; one of:<br/>- none: leaves thoughts unparsed in `message.content`<br/>- deepseek: puts thoughts in `message.reasoning_content`<br/>- deepseek-legacy: keeps `<think>` tags in `message.content` while also populating `message.reasoning_content`<br/>(default: auto)<br/>(env: LLAMA_ARG_THINK) |
@@ -252,6 +253,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--chat-template-file JINJA_TEMPLATE_FILE` | set custom jinja chat template file (default: template taken from model's metadata)<br/>if suffix/prefix are specified, template will be disabled<br/>only commonly used templates are accepted (unless --jinja is set before this flag):<br/>list of built-in templates:<br/>bailing, bailing-think, bailing2, chatglm3, chatglm4, chatml, command-r, deepseek, deepseek-ocr, deepseek2, deepseek3, exaone-moe, exaone3, exaone4, falcon3, gemma, gigachat, glmedge, gpt-oss, granite, granite-4.0, granite-4.1, grok-2, hunyuan-dense, hunyuan-moe, hunyuan-vl, kimi-k2, llama2, llama2-sys, llama2-sys-bos, llama2-sys-strip, llama3, llama4, megrez, minicpm, mistral-v1, mistral-v3, mistral-v3-tekken, mistral-v7, mistral-v7-tekken, monarch, openchat, orion, pangu-embedded, phi3, phi4, rwkv-world, seed_oss, smolvlm, solar-open, vicuna, vicuna-orca, yandex, zephyr<br/>(env: LLAMA_ARG_CHAT_TEMPLATE_FILE) |
 | `--skip-chat-parsing, --no-skip-chat-parsing` | force a pure content parser, even if a Jinja template is specified; model will output everything in the content section, including any reasoning and/or tool calls (default: disabled)<br/>(env: LLAMA_ARG_SKIP_CHAT_PARSING) |
 | `--prefill-assistant, --no-prefill-assistant` | whether to prefill the assistant's response if the last message is an assistant message (default: prefill enabled)<br/>when this flag is set, if the last message is an assistant message then it will be treated as a full message and not prefilled<br/><br/>(env: LLAMA_ARG_PREFILL_ASSISTANT) |
+| `--chat-input-special, --no-chat-input-special` | experimental: whether to parse special tokens from user input messages in chat completions, does not affect the raw /completions endpoint (default: enabled)<br/>note: this is not a security feature, do not rely on it to prevent prompt injection<br/>(env: LLAMA_ARG_CHAT_INPUT_SPECIAL) |
 | `-sps, --slot-prompt-similarity SIMILARITY` | how much the prompt of a request must match the prompt of a slot in order to use that slot (default: 0.10, 0.0 = disabled) |
 | `--lora-init-without-apply` | load LoRA adapters without applying them (apply later via POST /lora-adapters) (default: disabled) |
 | `--sleep-idle-seconds SECONDS` | number of seconds of idleness after which the server will sleep (default: -1; -1 = disabled) |
@@ -355,16 +357,18 @@ services:
 
 This feature is experimental: its behavior, options and file format can change.
 
-With `--index-prefixes` (also available as `--save-prefixes`), prompts can be saved and reused after a restart. Set `--cache-disk PATH` to an existing directory and keep the RAM prompt cache (`--cache-ram`) enabled. Disk persistence stays disabled if either option is missing. There is no default directory.
+Use an existing private directory and keep the RAM prompt cache enabled.
 
 ```sh
-llama-server -m model.gguf --index-prefixes --cache-disk /path/to/cache --cache-disk-max-size 32768
+llama-server -m model.gguf --cache-disk /path/to/cache
 ```
 
-- **Saving:** a prompt is saved when the RAM cache drops it, and when the server shuts down or goes to sleep (idle slots included). Files are stored in a `model-<code>` folder derived from the API model ID. A server that is killed loses the prompts that were only in RAM.
+Add `--dynamic-kv` on a [compatible CPU configuration](../../docs/matched-turn-rows.md) to persist the shared sequence on release, including interrupted prefills. Disk snapshots contain quantized state and checkpoints. The temporary FP16 archive belongs to the live sequence only. After a full restore, previously processed rows use the quantized base until recomputed.
+
+- **Saving:** Ordinary disk mode writes on RAM eviction, sleep and shutdown. Set `LLAMA_ARG_SAVE_PARTIAL_PREFIXES=1` for additional prefill and release saves.
 - **Loading:** for each request, the saved prompt that shares the longest prefix with it is loaded, if it shares more than the slot and the RAM cache do. It does not need to be a full prefix: the state is cut where the prompts differ. Context checkpoints are saved too.
-- **Lookup scope:** by default the server searches all model folders and any older cache files at the root. Pass `--per-model` to search only the active model's folder. The same state compatibility checks apply in either mode.
-- **Size:** a file is about as large as the same prompt in the RAM cache. With `--cache-disk-max-size N`, the least recently used files are removed to stay under `N` MiB. There is no limit by default.
+- **Lookup scope:** by default the server searches all model folders and any older cache files at the root. Set `LLAMA_ARG_CACHE_DISK_PER_MODEL=1` to search only the active model's folder. The same state compatibility checks apply in either mode.
+- **Size:** a file is about as large as the same prompt in the RAM cache. Set `LLAMA_ARG_CACHE_DISK_MAX_SIZE=N` to stop new writes past N MiB. There is no limit by default.
 - **Logging:** when a saved prefix is selected for reuse, the server logs its disk size. With `-v`, startup also reports allocated GiB and distinct saved prefixes per model and in total. The active model is labeled with its ID and code. Other models use their stored codes. Logical size is shown separately when it differs or filesystem allocation is unavailable.
 - **Compatibility:** a file is only used with the same model, mmproj, draft model, LoRA adapters, control vectors, KV cache types, `--swa-full` and RoPE/YaRN options. Other files are ignored, but they count in the size limit.
 - **Not saved:** prompts shorter than 64 tokens, prompts processed with a LoRA configuration other than the one given at startup, and prompts restored from a slot file.
@@ -373,7 +377,7 @@ Notes:
 
 - The files hold the prompt tokens as they are, so anyone who can read the directory can read the prompts.
 - While a large state is written or read, the other requests wait.
-- Several servers can share the directory, for example the models of a router, and `--cache-disk-max-size` then applies to all of them together. They take turns: while one reads or writes a file, the others wait.
+- Several servers can share the directory, for example the models of a router, and `LLAMA_ARG_CACHE_DISK_MAX_SIZE` then applies to all of them together. They take turns: while one reads or writes a file, the others wait.
 - In router mode, a model that is unloaded has `stop-timeout` seconds to save its prompts.
 - With `--metrics`, see the `llamacpp:prompt_cache_disk_*` metrics in [`/metrics`](#get-metrics-prometheus-compatible-metrics-exporter).
 
@@ -393,7 +397,7 @@ The server includes a set of server tools that enable the LLM to access the loca
 
 To use this feature, start the server with `--tools all`. You can also enable only specific tools by passing a comma-separated list: `--tools name1,name2,...`. Run `--help` for the full list of available tool names.
 
-To use the agent mode of Llama Chat with no access to the machine the server runs on, start the server with `--ui-agent` instead. The LLM then gets the tools that run in the browser (current time, JavaScript sandbox, ...) and the MCP servers the browser reaches itself.
+Llama Chat offers its tools that run in the browser (current time, JavaScript sandbox, ...) when the server runs with `--agent` or `--tools`, or when the user turns on **Enable MCP and browser tools** in Settings. They have no access to the machine the server runs on. To turn that setting on for new users, start the server with `--ui-config '{"enableMcp": true}'`.
 
 ### MCP servers
 
@@ -1303,7 +1307,7 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 | `llamacpp:prompt_cache_disk_loads_total` | Counter | Number of prompts loaded from the disk prompt cache. |
 | `llamacpp:prompt_cache_disk_load_bytes_total` | Counter | Number of bytes read from the disk prompt cache. |
 | `llamacpp:prompt_cache_disk_load_seconds_total` | Counter | Time spent loading prompts from the disk prompt cache in seconds. |
-| `llamacpp:prompt_cache_disk_evictions_total` | Counter | Number of files removed from the disk prompt cache to stay under `--cache-disk-max-size`. |
+| `llamacpp:prompt_cache_disk_evictions_total` | Counter | Number of files removed from the disk prompt cache to stay under `LLAMA_ARG_CACHE_DISK_MAX_SIZE`. |
 | `llamacpp:prompt_cache_disk_files` | Gauge | Number of files in the disk prompt cache directory, the files of other models included. |
 | `llamacpp:prompt_cache_disk_bytes` | Gauge | Size of the disk prompt cache directory in bytes, the files of other models included. |
 | `llamacpp:spec_decode_num_accepted_tokens_per_pos_total` | Counter | Accepted tokens per draft position (labeled `position="N"`; absent when spec-decode is off or before the first completed speculative request). |
@@ -1520,7 +1524,7 @@ The `response_format` parameter supports both plain JSON output (e.g. `{"type": 
 For multimodal input (typed content, `messages[i].content[j]`):
 - If `type == "image_url"`:
     - `image_url.url` can be a remote URL, base64 (raw or URI-encoded via `data:image/...;base64`) or path to local file
-    - Accepts formats supported by `stb_image` (jpeg, png, tga, bmp, gif, ...)
+    - Accepts jpeg, png, gif, bmp, tga and pnm (decoded by `Wuffs`); webp needs ffmpeg in PATH
 - If `type == "input_audio"`:
     - Either `input_audio.data` or `input_audio.url` can be specified, can be a remote URL, raw base64 or path to local file
     - Accepts formats supported by `miniaudio` (mp3, wav, flac)
@@ -1749,6 +1753,17 @@ curl http://127.0.0.1:8080/v1/audio/speech \
 See [OpenAI Responses API documentation](https://platform.openai.com/docs/api-reference/responses).
 
 `extra_params`: llama.cpp parameters that the Responses API has no field for, such as `seed`, `min_p` or `repeat_penalty`, as an object (e.g. `{"seed": 42, "min_p": 0.05}`). Its keys are merged into the converted request and behave as on `/v1/chat/completions`.
+
+When generation hits a limit, the response has `status: "incomplete"` with `incomplete_details.reason` set to one of:
+
+| `incomplete_details.reason` | Return Conditions | Interoperability |
+| --- | --- | --- |
+| `max_output_tokens` | The output token budget was exhausted | OpenAI-defined |
+| `context_limit` | The context window reached limit (when context shifting disabled) | llama.cpp extension |
+| `indentation_limit` | A generated line fell below `n_indent` | llama.cpp extension |
+| `time_limit` | Generation reached a newline after exceeding `t_max_predict_ms` | llama.cpp extension |
+
+The llama.cpp-specific extensions are not part of OpenAI's `incomplete_details.reason` enum. Clients that strictly validate that enum must allow these values when using this endpoint.
 
 *Examples:*
 
@@ -2002,6 +2017,8 @@ Images can be given in two ways, and both can be used in the same request:
 - A `state` made of chat messages, either an array of messages or an object with a `messages` array. An `image_url` part in the `content` of a message is taken as an image, in the same format as chat completions. Only data URLs are accepted. For lfm2-d1-omni, an `input_audio` part is taken as an audio clip, as base64 data.
 
 All the images are placed before the state in the prompt, the ones from `files`, `images` and `audio` first. The image parts are removed from the state.
+
+For lfm3-d1 and lfm3-d1-omni, the media are prepared as the reference does: an image above 1638400 pixels is first downscaled to it (with a multimodal projector converted with `image_input_max_pixels`), audio at another sample rate is resampled with a windowed sinc, and the frames of a video keep their stored size, without the pixel aspect ratio.
 
 For clef and cloudflare-clef-omni, the files are grouped by kind, as the models were trained: images, then audio clips, then videos. A video is rejected by cloudflare-clef-omni.
 
@@ -2461,7 +2478,7 @@ Response:
 
 ### POST `/models/unload`: Unload a model
 
-Unload a model
+Unload a model. By default, the response is sent once the model is asked to stop, while its process may still be running and holding its slot. With `?wait=1`, the response is sent once the process has exited, so a load sent right after does not hit the `--models-max` limit.
 
 Payload:
 
@@ -2630,6 +2647,31 @@ Response:
   "success": true
 }
 ```
+
+### Running as a service
+
+The `llama` binary can keep a router running in the background and manage it with `llama service`:
+
+```sh
+llama service start [--port 9931] [--host 127.0.0.1] [--models-max 4] ...
+llama service status
+llama service stop      # stops every model it runs, like a container daemon
+llama service restart   # same options as the last start
+llama service run       # in the foreground, for systemd or launchd
+```
+
+The service is a router that also listens on a UNIX socket, `service.sock` in the user config directory (`~/.config/llama.cpp` on Linux and macOS, `%APPDATA%\llama.cpp` on Windows). The socket serves the whole router API without an API key, plus a few routes only available there:
+
+- `GET /service/status`: pid, address, build and the running models
+- `POST /service/spawn`: start a model with its own arguments, as `llama serve` would. Body: `{"args": ["-hf", "...", "-c", "8192"], "cwd": "...", "env": {...}, "name": "...", "replace": false}`. The arguments win over the ones the service was started with; the router-controlled ones (host, port, API key, SSL, `--models-*`) are dropped. Relative model paths are resolved against `cwd`, and only these environment variables are forwarded: the ones known to the argument table (`LLAMA_ARG_*`, `HF_TOKEN`, `LLAMA_CACHE`) and the backend and device selection ones (`GGML_*`, `CUDA_*`, `HIP_*`, `ROCR_*`, `HSA_*`, `MUSA_*`, `SYCL_*`, `ONEAPI_*`, `ZE_*`, for ex. `CUDA_VISIBLE_DEVICES`). The others are ignored with a warning in the service log. A running model of the same name is an error unless `replace` is set.
+- `POST /service/stop`: shut the service down
+- `GET /service/logs?model=NAME&follow=1`: the recent output of a model, streamed while it runs
+
+A spawned model is listed with `"source": "spawned"`. As for any router, a request must name its model. Like other models, an idle spawned model is unloaded to make room under `--models-max` and `--models-memory-margin`; it keeps its entry, so the next request for it starts it again with the same arguments. When it exits for another reason (unload, crash), the cache or preset entry of the same name, if any, is listed again.
+
+Next to the socket, `service.json` records the pid, address and arguments of the running service, and `service.log` keeps its output when started in the background. Any `llama-server` started with `--service-sock PATH` offers the same socket. The service is always a router: model options such as `-m` are refused, spawn the models through the socket instead.
+
+On Windows, a service started from an SSH session stops when the session ends, as OpenSSH kills every process of the session. Start it from a local console instead.
 
 ## API errors
 

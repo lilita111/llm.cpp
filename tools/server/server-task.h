@@ -50,7 +50,10 @@ enum stop_type {
     STOP_TYPE_NONE,
     STOP_TYPE_EOS,
     STOP_TYPE_WORD,
-    STOP_TYPE_LIMIT,
+    STOP_TYPE_LIMIT_TOKEN,       // Output token budget exhausted.
+    STOP_TYPE_LIMIT_CONTEXT,     // Context is full and context shifting is disabled.
+    STOP_TYPE_LIMIT_INDENTATION, // A generated line does not meet the minimum indentation.
+    STOP_TYPE_LIMIT_TIME,        // Generation time limit reached at a newline.
 };
 
 enum server_control_action {
@@ -147,6 +150,9 @@ struct task_result_state {
     bool thinking_block_started = false;
     bool text_block_started = false;
 
+    // transcriptions API: true if a non-space char was sent
+    bool asr_text_started = false;
+
     // for OpenAI Responses streaming API
     bool oai_resp_created = false;
     const std::string oai_resp_id;
@@ -184,8 +190,8 @@ struct server_task {
 
     // used by SERVER_TASK_TYPE_INFERENCE
     task_params   params;
+    std::vector<uint32_t> matched_rows;
     server_tokens tokens;
-    uint32_t turn_prefix_count = 0;
 
     // only used by CLI, this allow tokenizing CLI inputs on server side
     // we need this because mtmd_context and vocab are not accessible outside of server_context
@@ -514,6 +520,7 @@ struct server_task_result_cmpl_partial : server_task_result {
     // Streaming state copied from task_result_state for this chunk
     bool thinking_block_started = false;
     bool text_block_started     = false;
+    bool asr_text_started       = false;
 
     // for OpenAI Responses API
     bool oai_resp_created = false;

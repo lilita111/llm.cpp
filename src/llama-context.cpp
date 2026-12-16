@@ -161,6 +161,12 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
+    /*.op               =*/ LLM_FUSED_OP_CONV_2D_DW,
+    /*.name             =*/ "direct depthwise conv",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -257,6 +263,37 @@ llama_context::llama_context(
             // used to read the target's layer input device buffer
             cparams.ctx_other = params.ctx_other;
         }
+
+        // draft reads the concatenated target layer features
+        if (params.ctx_other) {
+            const auto & hparams_tgt = llama_get_model(params.ctx_other)->hparams;
+
+            for (const auto id : model.target_layer_ids) {
+                if (id < 0 || (uint32_t) id > hparams_tgt.n_layer()) {
+                    throw std::runtime_error(format("%s target layer id %d is out of range [0, %u]",
+                                                    model.arch_name().c_str(), id, hparams_tgt.n_layer()));
+                }
+            }
+
+            const uint64_t n_embd_inp_enc = (uint64_t) model.target_layer_ids.size() * hparams_tgt.n_embd;
+            if (n_embd_inp_enc != hparams.n_embd_inp_enc()) {
+                throw std::runtime_error(model.arch_name() + " encoder width mismatch: draft " +
+                                         std::to_string(hparams.n_embd_inp_enc()) + " != target " + std::to_string(n_embd_inp_enc));
+            }
+        }
+    }
+
+    // older DFlash GGUFs for M-RoPE targets have no rope sections
+    // NeoX rope == degenerate M-RoPE [n_rot/2, 0, 0, 0], so switch the draft to M-RoPE to follow the target positions
+    if (model.arch == LLM_ARCH_DFLASH && params.ctx_other != nullptr &&
+            params.ctx_other->get_model().hparams.n_pos_per_embd() > 1 &&
+            hparams.rope_type == LLAMA_ROPE_TYPE_NEOX && model.layers[0].rope_freqs == nullptr) {
+        LLAMA_LOG_WARN("%s: DFlash draft has no rope sections but the target uses M-RoPE, using [%u, 0, 0, 0]\n", __func__, hparams.n_rot_full / 2);
+        auto & hparams_mut = const_cast<llama_model &>(model).hparams;
+        hparams_mut.rope_sections = { (int) hparams.n_rot_full / 2, 0, 0, 0 };
+        hparams_mut.rope_type     = llama_model_rope_type(&model);
+        GGML_ASSERT(hparams.rope_type == LLAMA_ROPE_TYPE_MROPE);
+        balloc = std::make_unique<llama_batch_allocr>(hparams.n_pos_per_embd(), llm_arch_supports_mixed_batch(model.arch) && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT);
     }
 
     if (cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED) {
@@ -318,6 +355,10 @@ llama_context::llama_context(
     cparams.fused_top_k_mask = true;
     cparams.auto_ftkm        = hparams.indexer_top_k > 0;
 
+    // only the PLE conv uses it, skip the probe for the other models
+    cparams.fused_conv_2d_dw = true;
+    cparams.auto_fcdw        = hparams.ple_conv_kernel > 0;
+
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
@@ -365,7 +406,9 @@ llama_context::llama_context(
 
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
         if (!LLAMA_KV_ROWS_DISABLE) {
-            cparams.auto_fkvr = cparams.kv_unified;
+            // a unified cache attends to the cells of each sequence only
+            // the k-pool (QSA) selection attends through row lists whenever the cache has a single stream
+            cparams.auto_fkvr = cparams.kv_unified || (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1);
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
             cparams.auto_fkvr = false;
@@ -522,9 +565,11 @@ llama_context::llama_context(
     // init the memory module
     if (!hparams.vocab_only) {
         llama_memory_params params_mem = {
-            /*.type_k    =*/ params.type_k,
-            /*.type_v    =*/ params.type_v,
-            /*.swa_full  =*/ params.swa_full,
+            /*.type_k     =*/ params.type_k,
+            /*.type_v     =*/ params.type_v,
+            /*.type_k_swa =*/ params.type_k_swa,
+            /*.type_v_swa =*/ params.type_v_swa,
+            /*.swa_full   =*/ params.swa_full,
             /*.ctx_type  =*/ cparams.ctx_type,
             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
             /*.no_alloc  =*/ model.no_alloc(),
@@ -604,7 +649,9 @@ llama_context::llama_context(
         sched_reserve();
 
         if (!cparams.flash_attn) {
-            if (ggml_is_quantized(params.type_v)) {
+            const bool quant_v = ggml_is_quantized(params.type_v) ||
+                (model.hparams.is_swa_any() && ggml_is_quantized(params.type_v_swa));
+            if (quant_v) {
                 throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");
             }
         }
@@ -624,6 +671,9 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    // the MoE cache reads its counters from the devices
+    moe_cache.reset();
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -719,6 +769,11 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         LLAMA_LOG_INFO("%s: resolving fused top-k mask support:\n", func);
         resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
         cparams.auto_ftkm = false;
+    }
+
+    if (cparams.auto_fcdw) {
+        resolve(llm_fused_op_conv_2d_dw_probe, cparams.fused_conv_2d_dw);
+        cparams.auto_fcdw = false;
     }
 }
 
@@ -1920,8 +1975,9 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
-    if (llm_graph_pools_spans(cparams) && balloc->get_n_spans() > LLAMA_MAX_POOL_SPANS) {
-        LLAMA_LOG_ERROR("%s: too many spans to pool, n_spans = %u > %d\n", __func__, balloc->get_n_spans(), LLAMA_MAX_POOL_SPANS);
+    const uint32_t n_spans_max = llm_graph_n_spans_max(cparams);
+    if (balloc->get_n_spans() > n_spans_max) {
+        LLAMA_LOG_ERROR("%s: too many spans, n_spans = %u > %u\n", __func__, balloc->get_n_spans(), n_spans_max);
         return -1;
     }
 
@@ -2073,7 +2129,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     }
 
     // TODO: hacky solution
-    if (model.arch == LLM_ARCH_T5 && t_embd) {
+    if ((model.arch == LLM_ARCH_T5 || model.arch == LLM_ARCH_COHERE_ASR_V2) && t_embd) {
         //cross.t_embd = t_embd;
 
         synchronize();
@@ -2246,8 +2302,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
-    if (llm_graph_pools_spans(cparams) && balloc->get_n_spans() > LLAMA_MAX_POOL_SPANS) {
-        LLAMA_LOG_ERROR("%s: too many spans to pool, n_spans = %u > %d\n", __func__, balloc->get_n_spans(), LLAMA_MAX_POOL_SPANS);
+    const uint32_t n_spans_max = llm_graph_n_spans_max(cparams);
+    if (balloc->get_n_spans() > n_spans_max) {
+        LLAMA_LOG_ERROR("%s: too many spans, n_spans = %u > %u\n", __func__, balloc->get_n_spans(), n_spans_max);
         return -1;
     }
 
@@ -2671,7 +2728,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     bool has_embd_nextn = cparams.embeddings_nextn;
 
     // TODO: hacky enc-dec support
-    if (model.arch == LLM_ARCH_T5) {
+    if (model.arch == LLM_ARCH_T5 || model.arch == LLM_ARCH_COHERE_ASR_V2) {
         has_logits = true;
         has_embd   = true;
     }
@@ -3212,9 +3269,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     }
 
-    // Later loop passes can select different experts from the same device copy.
-    // TODO: copy only the experts needed by each pass (see #32807 and #32809).
-    if (lctx->model.arch == LLM_ARCH_INKLING2_LOOP) {
+    // with n_copies > 1, the scheduler shares one device copy across splits, so later passes would miss experts
+    if (ggml_backend_sched_get_n_copies(lctx->sched.get()) > 1) {
         return false;
     }
 
@@ -4506,6 +4562,8 @@ llama_context_params llama_context_default_params() {
         /*.cb_eval_user_data           =*/ nullptr,
         /*.type_k                      =*/ GGML_TYPE_F16,
         /*.type_v                      =*/ GGML_TYPE_F16,
+        /*.type_k_swa                  =*/ GGML_TYPE_COUNT,
+        /*.type_v_swa                  =*/ GGML_TYPE_COUNT,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.abort_callback              =*/ nullptr,
@@ -4562,12 +4620,26 @@ llama_context * llama_init_from_model(
         }
     }
 
-    if ((model->hparams.is_mla() || model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_DEEPSEEK41) && params.type_k != params.type_v) {
+    // GGML_TYPE_COUNT: sliding-window cache uses the same type as the full-attention cache
+    if (params.type_k_swa == GGML_TYPE_COUNT) {
+        params.type_k_swa = params.type_k;
+    }
+    if (params.type_v_swa == GGML_TYPE_COUNT) {
+        params.type_v_swa = params.type_v;
+    }
+
+    const bool mla_kv = model->hparams.is_mla() || model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_DEEPSEEK41;
+    if (mla_kv && params.type_k != params.type_v) {
         LLAMA_LOG_ERROR("%s: model does not support different K (%s) and V (%s) cache types\n", __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_v));
         return nullptr;
     }
+    if (mla_kv && model->hparams.is_swa_any() && params.type_k_swa != params.type_v_swa) {
+        LLAMA_LOG_ERROR("%s: model does not support different SWA K (%s) and V (%s) cache types\n", __func__, ggml_type_name(params.type_k_swa), ggml_type_name(params.type_v_swa));
+        return nullptr;
+    }
 
-    const bool fp8_cache = params.type_k == GGML_TYPE_F8_E4M3 || params.type_v == GGML_TYPE_F8_E4M3;
+    const bool fp8_cache = params.type_k == GGML_TYPE_F8_E4M3 || params.type_v == GGML_TYPE_F8_E4M3 ||
+        (model->hparams.is_swa_any() && (params.type_k_swa == GGML_TYPE_F8_E4M3 || params.type_v_swa == GGML_TYPE_F8_E4M3));
     // Direct cache consumers do not use the shared attention scaling helpers.
     if (fp8_cache && (model->hparams.is_mla() ||
             model->arch == LLM_ARCH_DEEPSEEK32 ||
@@ -4582,6 +4654,12 @@ llama_context * llama_init_from_model(
             model->arch == LLM_ARCH_QWEN4EXP ||
             model->arch == LLM_ARCH_DFLASH)) {
         LLAMA_LOG_ERROR("%s: FP8 cache is not supported for architecture '%s'\n", __func__, llm_arch_name(model->arch));
+        return nullptr;
+    }
+
+    // DeepSeek-V4 concatenates raw and compressed KV without a type conversion.
+    if (model->arch == LLM_ARCH_DEEPSEEK4 && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP && params.type_k != params.type_k_swa) {
+        LLAMA_LOG_ERROR("%s: model does not support different full-attention and SWA cache types (%s and %s)\n", __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_k_swa));
         return nullptr;
     }
 
@@ -4606,7 +4684,9 @@ llama_context * llama_init_from_model(
         }
     }
 
-    if (ggml_is_quantized(params.type_v) && params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
+    const bool quant_v = ggml_is_quantized(params.type_v) ||
+        (model->hparams.is_swa_any() && ggml_is_quantized(params.type_v_swa));
+    if (quant_v && params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
         if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
             LLAMA_LOG_INFO("%s: enabling flash_attn since it is required for quantized V cache\n", __func__);
             params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -4617,23 +4697,37 @@ llama_context * llama_init_from_model(
         }
     }
 
-    if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_k)) {
-        const uint32_t blck_size = ggml_blck_size(params.type_k);
+    // swa_sel: 0 = every layer, 1 = SWA layers, 2 = full-attention layers
+    const auto type_divides_heads = [&](ggml_type type, bool is_k, int swa_sel) {
+        if (!ggml_is_quantized(type)) {
+            return true;
+        }
+        const uint32_t blck_size = ggml_blck_size(type);
         for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
-            if (model->hparams.n_embd_head_k(il) % blck_size != 0) {
-                LLAMA_LOG_ERROR("%s: K cache type %s with block size %u does not divide n_embd_head_k=%u\n",
-                    __func__, ggml_type_name(params.type_k), blck_size, model->hparams.n_embd_head_k(il));
-                return nullptr;
+            const bool swa = model->hparams.is_swa(il);
+            if ((swa_sel == 1 && !swa) || (swa_sel == 2 && swa)) {
+                continue;
+            }
+            const uint32_t n_embd = is_k ? model->hparams.n_embd_head_k(il) : model->hparams.n_embd_head_v(il);
+            if (n_embd % blck_size != 0) {
+                LLAMA_LOG_ERROR("%s: %s cache type %s with block size %u does not divide n_embd_head_%s=%u\n",
+                    __func__, is_k ? "K" : "V", ggml_type_name(type), blck_size, is_k ? "k" : "v", n_embd);
+                return false;
             }
         }
-    }
+        return true;
+    };
 
-    if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_v)) {
-        const uint32_t blck_size = ggml_blck_size(params.type_v);
-        for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
-            if (model->hparams.n_embd_head_v(il) % blck_size != 0) {
-                LLAMA_LOG_ERROR("%s: V cache type %s with block size %u does not divide n_embd_head_v=%u\n",
-                    __func__, ggml_type_name(params.type_v), blck_size, model->hparams.n_embd_head_v(il));
+    if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED) {
+        const bool split = model->hparams.is_swa_any() &&
+            (params.type_k != params.type_k_swa || params.type_v != params.type_v_swa);
+        if (!split) {
+            if (!type_divides_heads(params.type_k, true, 0) || !type_divides_heads(params.type_v, false, 0)) {
+                return nullptr;
+            }
+        } else {
+            if (!type_divides_heads(params.type_k, true, 2) || !type_divides_heads(params.type_v, false, 2) ||
+                !type_divides_heads(params.type_k_swa, true, 1) || !type_divides_heads(params.type_v_swa, false, 1)) {
                 return nullptr;
             }
         }
@@ -4751,31 +4845,58 @@ bool llama_get_causal_attn(const llama_context * ctx) {
     return ctx->get_causal_attn();
 }
 
-bool llama_context::begin_prefix_turn(uint32_t count) {
-    if (!get_memory() || count > cparams.n_ctx || cparams.n_seq_max != 1 ||
-            !cparams.flash_attn || model.hparams.is_swa_any() || model.hparams.is_mla()) {
+bool llama_context::begin_prefix_turn(uint32_t count, const uint32_t * positions, uint32_t past, bool dynamic, llama_seq_id seq) {
+    if (!get_memory() || seq < 0 || uint32_t(seq) >= cparams.n_seq_max || count > cparams.n_ctx_seq ||
+            (cparams.n_seq_max != 1 && (!dynamic || cparams.kv_unified)) ||
+            !cparams.flash_attn || model.hparams.is_mla()) {
         return false;
     }
+    if (past > cparams.n_ctx_seq || (count && !positions)) {
+        return false;
+    }
+    auto selected = std::make_shared<std::vector<uint32_t>>();
+    for (uint32_t i = 0; i < count; ++i) {
+        if (positions[i] >= cparams.n_ctx_seq || (i && positions[i] <= positions[i-1])) {
+            return false;
+        }
+        selected->push_back(positions[i]);
+    }
     synchronize();
-    llama_memory_clear(get_memory(), true);
-    if (count && !cparams.turn_rows) {
-        cparams.turn_rows = std::make_shared<std::vector<llama_turn_rows>>(2 * model.hparams.n_layer());
+    if (!dynamic) {
+        llama_memory_clear(get_memory(), true);
+    }
+    if ((dynamic || count) && !cparams.turn_rows) {
+        cparams.turn_rows = std::make_shared<std::vector<std::vector<llama_turn_rows>>>(2 * model.hparams.n_layer());
+        for (auto & layer : *cparams.turn_rows) {
+            layer.resize(cparams.n_seq_max);
+        }
         sched_need_reserve = true;
-    } else if (!count && cparams.turn_rows) {
+    } else if (!dynamic && !count && cparams.turn_rows) {
         cparams.turn_rows.reset();
         sched_need_reserve = true;
     }
+    size_t restored = 0;
     if (cparams.turn_rows) {
         for (auto & rows : *cparams.turn_rows) {
-            rows.count = count;
-            rows.data.clear();
+            restored += rows[seq].refresh(selected, past, dynamic);
         }
+    }
+    if (dynamic) {
+        LLAMA_LOG_INFO("dynamic KV: reused=%u selected=%u restored_projection_rows=%zu slot=%d\n", past, count, restored, seq);
     }
     return true;
 }
 
-bool llama_begin_prefix_turn(llama_context * ctx, uint32_t count) {
-    return ctx->begin_prefix_turn(count);
+bool llama_begin_matched_turn(llama_context * ctx, const uint32_t * positions, uint32_t count) {
+    return ctx->begin_prefix_turn(count, positions, 0, false);
+}
+
+bool llama_refresh_dynamic_kv_seq(llama_context * ctx, llama_seq_id seq, const uint32_t * positions, uint32_t count, uint32_t past) {
+    return ctx->begin_prefix_turn(count, positions, past, true, seq);
+}
+
+bool llama_refresh_dynamic_kv(llama_context * ctx, const uint32_t * positions, uint32_t count, uint32_t past) {
+    return ctx->begin_prefix_turn(count, positions, past, true);
 }
 
 void llama_synchronize(llama_context * ctx) {
@@ -4818,6 +4939,10 @@ float * llama_get_embeddings_seq(llama_context * ctx, llama_seq_id seq_id) {
     ctx->synchronize();
 
     return ctx->get_embeddings_seq(seq_id);
+}
+
+uint32_t llama_n_spans_max(const llama_context * ctx) {
+    return llm_graph_n_spans_max(ctx->get_cparams());
 }
 
 float * llama_get_embeddings_pool_span(llama_context * ctx, int32_t span) {
@@ -5200,7 +5325,11 @@ size_t llama_state_seq_read_da_file(llama_context * ctx, const char * filepath, 
     ctx->synchronize();
 
     auto * hyb = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx));
-    if (!hyb) {
+    auto * kv = dynamic_cast<llama_kv_cache *>(llama_get_memory(ctx));
+    // Plain KV supports an exact leading range only. Sparse retrieval
+    // remains specific to the indexed hybrid implementation.
+    if (!hyb && (!kv || n_spans != 1 || !spans || spans[0].p0 != 0 ||
+            spans[0].p1 <= 0 || spans[0].shift != 0)) {
         return 0;
     }
 
@@ -5221,7 +5350,11 @@ size_t llama_state_seq_read_da_file(llama_context * ctx, const char * filepath, 
         if (n_spans > 0) {
             span_vec.assign(spans, spans + n_spans);
         }
-        hyb->state_read_da(io, seq_id, 0, span_vec);
+        if (kv) {
+            kv->state_read_da(io, seq_id, 0, span_vec, nullptr, nullptr);
+        } else {
+            hyb->state_read_da(io, seq_id, 0, span_vec);
+        }
         return io.n_bytes();
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading direct-attention file state: %s\n", __func__, err.what());

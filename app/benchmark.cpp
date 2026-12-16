@@ -38,7 +38,6 @@ json benchmark_model(const std::string & model, const std::string & prompt, cons
     params.cache_ram_mib = 1024;
     params.cache_ram_explicit = true;
     params.save_prefixes = true;
-    params.cache_disk_per_model = true;
     params.cache_disk_path = cache.string();
     postprocess_cpu_params(params.cpuparams);
     postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);

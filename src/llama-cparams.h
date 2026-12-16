@@ -6,16 +6,13 @@
 #include <vector>
 #include <memory>
 
-struct llama_turn_rows {
-    uint32_t count = 0;
-    std::vector<ggml_fp16_t> data;
-};
+#include "llama-turn-rows.h"
 
 #define LLAMA_MAX_SEQ 256
 
 struct llama_cparams {
     // Shared with graph copies. One K and one V store per attention layer.
-    std::shared_ptr<std::vector<llama_turn_rows>> turn_rows;
+    std::shared_ptr<std::vector<std::vector<llama_turn_rows>>> turn_rows;
     uint32_t n_ctx;           // context size used during inference
     uint32_t n_ctx_seq;       // context for a single sequence
     uint32_t n_batch;
@@ -55,7 +52,9 @@ struct llama_cparams {
     bool auto_fhc;
     bool fused_top_k_mask;   // use fused top-k sparse attention mask
     bool auto_ftkm;
-    bool fused_kv_rows;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
+    bool fused_conv_2d_dw;   // use the direct depthwise conv instead of im2col + mul_mat
+    bool auto_fcdw;
+    bool fused_kv_rows;      // flash attention over K/V row lists (ggml_flash_attn_ext_rows): per-sequence cells of a unified cache, k-pool selections
     bool auto_fkvr;
     bool no_perf;
     bool op_offload;

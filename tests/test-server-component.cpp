@@ -1,3 +1,5 @@
+#include "../src/llama-turn-rows.h"
+#include "../tools/server/server-turn-rows.h"
 #include "testing.h"
 
 #include "../tools/server/server-chat.h"
@@ -6,6 +8,7 @@
 #include "../tools/server/server-queue.h"
 #include "../tools/server/server-schema.h"
 #include "../tools/server/server-slot-sched.h"
+#include "../tools/server/server-task.h"
 
 #include <algorithm>
 #include <chrono>
@@ -335,12 +338,6 @@ static void test_server_prompt_cache_disk(testing & t) {
         // same length, other last token: both are kept
         t.assert_true("save other", disk.save(make_cache_state(n_tok, 2, 1000)));
         t.assert_equal("two files", (size_t) 2, disk.get_entries().size());
-        const auto replay = server_turn_prefixes(dir.string(), {100, 101}, 2*n_tok, 1000);
-        t.assert_equal("two matching snapshots", 2*n_tok, replay.size());
-        t.assert_true("two distinct tails", replay.at(n_tok-1) != replay.back());
-        t.assert_equal("whole snapshot budget", n_tok, server_turn_prefixes(dir.string(), {100, 101}, 2*n_tok-1, 1000).size());
-        t.assert_true("no match", server_turn_prefixes(dir.string(), {101, 100}, 2*n_tok, 1000).empty());
-        t.assert_true("reject out-of-vocabulary", server_turn_prefixes(dir.string(), {100, 101}, 2*n_tok, 110).empty());
 
         // a longer prompt is kept together with the prompts that are its prefix
         auto longer = make_cache_state(n_tok, 1, 1000);
@@ -378,7 +375,7 @@ static void test_server_prompt_cache_disk(testing & t) {
     }
 
     {
-        // a broken file is removed
+        // A broken file is skipped but never removed by indexing.
         server_prompt_cache_disk disk(dir.string(), compat, quant, 0, false, "a", false, false, config);
         const auto & entry = disk.get_entries().front();
         const fs::path path = dir / entry.rel_path();
@@ -387,20 +384,199 @@ static void test_server_prompt_cache_disk(testing & t) {
         // the other file matches the same prompt and is loaded in its place
         server_prompt_cache_state loaded;
         t.assert_true("load with a broken file", disk.load(tokens, 0, 100000, loaded));
-        t.assert_equal("broken file removed", (size_t) 2, disk.get_entries().size());
-        t.assert_true("broken file deleted", !fs::exists(path));
+        t.assert_equal("broken file excluded", (size_t) 2, disk.get_entries().size());
+        t.assert_true("broken file preserved", fs::exists(path));
 
         const fs::path path_last = dir / disk.get_entries().front().rel_path();
         fs::resize_file(path_last, fs::file_size(path_last) - 1);
         server_prompt_cache_disk disk_new(dir.string(), compat, quant, 0, false, "a", false, false, config);
-        t.assert_equal("broken file removed by the scan", (size_t) 1, disk_new.get_entries().size());
+        t.assert_equal("broken file excluded by the scan", (size_t) 1, disk_new.get_entries().size());
+    }
+
+    {
+        // Recurrent lookup ranks the rollback point, not the raw token match.
+        // A longer unusable branch must never be read before the shorter root.
+        const auto root = (dir / "metadata-ranking").string();
+        server_prompt_cache_disk disk(root, compat, quant, 0, false, "a", false, false, config);
+        auto unusable = make_cache_state(5*n_blk, 1, 1000);
+        unusable.prompt.checkpoints.clear();
+        auto usable = make_cache_state(4*n_blk, 2, 1000);
+        usable.prompt.checkpoints.clear();
+        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        ckpt->n_tokens = 2*n_blk;
+        ckpt->pos_min = 2*n_blk - 1;
+        ckpt->pos_max = 2*n_blk - 1;
+        ckpt->data_tgt = {1};
+        usable.prompt.checkpoints.push_back(ckpt);
+        t.assert_true("save unusable long branch", disk.save(unusable));
+        t.assert_true("save usable shorter branch", disk.save(usable));
+        auto incoming = make_cache_state(6*n_blk, 3, 1000);
+        server_prompt_cache_state result;
+        const auto before = disk.get_stats().n_loads;
+        t.assert_true("metadata chooses usable branch", disk.load(incoming.prompt.tokens, 0, 8192, result,
+                nullptr, nullptr, true, nullptr, 0, nullptr, nullptr, true));
+        t.assert_equal("only one full payload loaded", before + 1, disk.get_stats().n_loads);
+        t.assert_equal("chosen branch length", usable.prompt.tokens.size(), result.prompt.tokens.size());
+        t.assert_true("live prefix wins without payload read", !disk.load(incoming.prompt.tokens, 2*n_blk, 8192, result,
+                nullptr, nullptr, true, nullptr, 0, nullptr, nullptr, true));
+        t.assert_equal("no unnecessary payload reads", before + 1, disk.get_stats().n_loads);
+
+        auto extension = usable.prompt.tokens.clone();
+        extension.push_back(999);
+        t.assert_true("exact extension is restorable", disk.load(extension, 2*n_blk, 8192, result,
+                nullptr, nullptr, true, nullptr, 0, nullptr, nullptr, true));
+        t.assert_equal("exact extension wins", usable.prompt.tokens.size(), result.prompt.tokens.size());
+    }
+
+    {
+        // Metadata-first recurrent lookup must obey the same shared-prefix
+        // policy as the ordinary lookup, including a foreign compatibility key.
+        const auto root = (dir / "metadata-shared").string();
+        server_prompt_cache_disk writer(root, compat, quant, 0, false, "a", false, false, config);
+        auto original = make_cache_state(n_tok, 1, 1000);
+        std::string source;
+        t.assert_true("save shared source", writer.save(original, &source));
+        auto incoming = make_cache_state(n_tok, 1, 1000);
+        incoming.prompt.tokens.push_back(999);
+        const std::string other_config = "arch=llama slots=2 n_ctx=16384 kv_unified=1 cache_k=f16 cache_v=f16 rs_seq=0";
+        server_prompt_cache_disk shared(root, "fedcba9876543210", quant, 0, false, "b", false, false, other_config);
+        server_prompt_cache_state result;
+        std::string loaded_key;
+        const auto before = shared.get_stats().n_loads;
+        t.assert_true("foreign model and config metadata restore", shared.load(incoming.prompt.tokens, 0, 8192, result,
+                nullptr, &loaded_key, true, nullptr, 0, nullptr, nullptr, true));
+        t.assert_equal("shared source selected", source, loaded_key);
+        t.assert_equal("one shared payload read", before + 1, shared.get_stats().n_loads);
+        t.assert_true("shared payload intact", original.data.main == result.data.main);
+        incoming.disk_from = loaded_key;
+        t.assert_true("save shared extension", shared.save(incoming));
+        t.assert_true("foreign source preserved", fs::exists(fs::path(root) / source));
+
+        server_prompt_cache_disk isolated(root, "fedcba9876543210", quant, 0, false, "c", true, false, other_config);
+        t.assert_true("obsolete isolation argument does not filter", isolated.load(incoming.prompt.tokens, 0, 8192, result,
+                nullptr, nullptr, true, nullptr, 0, nullptr, nullptr, true));
+    }
+
+    {
+        // A protected cold-start root is a full recurrent state, even
+        // when a longer rolling prompt has no usable early checkpoint.
+        const auto root = (dir / "cold-root-rollback").string();
+        server_prompt_cache_disk disk(root, compat, quant, 0, false, "a", false, false, config);
+        auto system = make_cache_state(3*n_blk, 100 + 3*n_blk - 1, 1000);
+        system.system_anchor = true;
+        system.prompt.checkpoints.clear();
+        auto old = make_cache_state(5*n_blk, 1, 1000);
+        old.prompt.checkpoints.clear();
+        std::string key;
+        t.assert_true("save complete cold-start root", disk.save(system, &key));
+        t.assert_true("save longer rolling prompt", disk.save(old));
+        auto incoming = make_cache_state(5*n_blk, 2, 1000);
+        incoming.prompt.tokens.set_token(3*n_blk, 999);
+        server_prompt_cache_state loaded;
+        std::string chosen;
+        const auto before = disk.get_stats().n_loads;
+        t.assert_true("new session reuses system state", disk.load(incoming.prompt.tokens, 0, 8192, loaded,
+                nullptr, &chosen, true, nullptr, 0, nullptr, nullptr, true));
+        t.assert_equal("cold root selected", key, chosen);
+        t.assert_equal("system tokens reused", system.prompt.tokens.size(), loaded.prompt.tokens.size());
+        t.assert_equal("one payload loaded", before + 1, disk.get_stats().n_loads);
+    }
+
+    {
+        // The model's weight quant is not the KV cache quant. Shared lookup
+        // must search other model/weight-quant folders, but not incompatible KV.
+        const auto root = (dir / "shared-weight-quants").string();
+        const std::string cfg_a = "model=a arch=llama quant=Q4_0 slots=1 n_ctx=8192 kv_unified=0 cache_k=f16 cache_v=f16 rs_seq=0";
+        const std::string cfg_b = "model=b arch=llama quant=Q8_0 slots=2 n_ctx=16384 kv_unified=1 cache_k=f16 cache_v=f16 rs_seq=0";
+        server_prompt_cache_disk writer(root, compat, "Q4_0", 0, false, "a", false, false, cfg_a);
+        auto original = make_cache_state(n_tok, 1, 8192);
+        std::string source;
+        t.assert_true("save other weight quant", writer.save(original, &source));
+        auto incoming = original.prompt.tokens.clone();
+        incoming.push_back(999);
+        server_prompt_cache_disk shared(root, "fedcba9876543210", "Q8_0", 0, false, "b", false, false, cfg_b);
+        server_prompt_cache_state result;
+        std::string selected;
+        t.assert_true("shared recurrent lookup ignores model and weight quant", shared.load(incoming, 0, 8192, result,
+                nullptr, &selected, true, nullptr, 0, nullptr, nullptr, true));
+        t.assert_equal("foreign weight quant selected", source, selected);
+        const fs::path selected_path(selected);
+        t.assert_equal("flat model/config/cache depth", (size_t) 3,
+                (size_t) std::distance(selected_path.begin(), selected_path.end()));
+        t.assert_true("shared ordinary lookup ignores model and weight quant", shared.load(incoming, 0, 8192, result));
+        const std::string cfg_bad = "model=b arch=llama quant=Q8_0 slots=2 n_ctx=16384 kv_unified=1 cache_k=q8_0 cache_v=f16 rs_seq=0";
+        server_prompt_cache_disk incompatible(root, "fedcba9876543210", "Q8_0", 0, false, "b", false, false, cfg_bad);
+        t.assert_true("actual KV quant mismatch rejected", !incompatible.load(incoming, 0, 8192, result,
+                nullptr, nullptr, true, nullptr, 0, nullptr, nullptr, true));
+        server_prompt_cache_disk isolated(root, compat, "Q8_0", 0, false, "a", true, false, cfg_b);
+        t.assert_true("weight quant ignored even with obsolete isolation argument", isolated.load(incoming, 0, 8192, result,
+                nullptr, nullptr, true, nullptr, 0, nullptr, nullptr, true));
+    }
+
+    {
+        const auto root = dir / "recursive-legacy";
+        const auto nested = root / "arbitrary" / "old" / "layout" / "deeper";
+        fs::create_directories(nested);
+        server_prompt_cache_disk writer(root.string(), compat, quant, 0, false, "a", false, false, config);
+        auto original = make_cache_state(n_tok, 1, 8192);
+        original.system_anchor = true;
+        std::string key;
+        t.assert_true("save legacy fixture", writer.save(original, &key));
+        fs::rename(root / key, nested / "system-unnamed.cache");
+        std::ofstream(nested / "unrelated.cache") << "not a snapshot";
+        server_prompt_cache_disk reader(root.string(), "fedcba9876543210", "Q8_0", 0, false, "b", false, false, config);
+        auto incoming = original.prompt.tokens.clone();
+        incoming.push_back(999);
+        server_prompt_cache_state loaded;
+        std::string migrated;
+        t.assert_true("discover and restore unnamed nested snapshot", reader.load(incoming, 0, 8192, loaded,
+                nullptr, &migrated, true, nullptr, 0, nullptr, nullptr, true));
+        t.assert_true("legacy root keeps system tag", migrated.find("/system-") != std::string::npos);
+        t.assert_true("legacy root renamed to canonical schema", fs::exists(root / migrated) &&
+                !fs::exists(nested / "system-unnamed.cache"));
+        t.assert_true("unrelated file preserved", fs::exists(nested / "unrelated.cache"));
+        t.assert_true("legacy payload unchanged", loaded.data.main == original.data.main);
+        const fs::path migrated_path(migrated);
+        t.assert_equal("migrated path has three components", (size_t) 3,
+                (size_t) std::distance(migrated_path.begin(), migrated_path.end()));
     }
 
     t.assert_true("other file is kept", fs::exists(dir / "notes.cache"));
 
     {
         // two servers with different models share the directory, both started on an empty directory
-        fs::remove_all(dir);
+        {
+        const auto root = (dir / "cold").string();
+        auto cold = make_cache_state(n_tok, 100 + n_tok - 1, 5000);
+        cold.system_anchor = true;
+        std::string key;
+        {
+            server_prompt_cache_disk disk(root, compat, quant, 0, false, "a", false, false, config);
+            t.assert_true("save cold root", disk.save(cold, &key));
+            t.assert_true("system filename", key.find("/system-") != std::string::npos);
+        }
+        server_prompt_cache_disk disk(root, compat, quant, 0, false, "a", false, false, config);
+        auto next = make_cache_state(n_tok + 3, 100 + n_tok + 2, 5000);
+        server_prompt_cache_state loaded;
+        t.assert_true("reload system snapshot", disk.load(next.prompt.tokens, 0, 8192, loaded));
+        t.assert_equal("root retains checkpoints", cold.prompt.checkpoints.size(), loaded.prompt.checkpoints.size());
+        next.disk_from = key;
+        std::string branch;
+        t.assert_true("save ordinary extension", disk.save(next, &branch));
+        t.assert_true("ordinary filename", branch.find("system-") == std::string::npos);
+        auto longer = make_cache_state(n_tok + 128, 2, 5000);
+        server_prompt_cache_state selected;
+        t.assert_true("load short extension", disk.load(longer.prompt.tokens, 0, 8192, selected));
+        t.assert_equal("prefer exact tail over root", n_tok + 3, selected.prompt.tokens.size());
+        longer.disk_from = branch;
+        t.assert_true("advance ordinary extension", disk.save(longer));
+        t.assert_equal("only root and latest extension", (size_t) 2, disk.get_entries().size());
+        std::string found;
+        t.assert_true("original system root remains", disk.has_exact(cold.prompt.tokens, &found) && found == key);
+        t.assert_true("ordinary source retired", !disk.has_exact(next.prompt.tokens));
+    }
+
+    fs::remove_all(dir);
         fs::create_directories(dir);
 
         server_prompt_cache_disk disk_a(dir.string(), compat, quant, 0, false, "a", false, false, config);
@@ -444,9 +620,9 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("shared lookup finds a new file from model a", disk_b.load(tokens, 0, 100000, loaded));
 
         server_prompt_cache_disk strict_b(dir_models.string(), compat, quant, 0, false, "b", true, false, config);
-        t.assert_true("per-model lookup excludes model a", !strict_b.load(tokens, 0, 100000, loaded));
+        t.assert_true("all lookups include model a", strict_b.load(tokens, 0, 100000, loaded));
         t.assert_true("model b saves", strict_b.save(state));
-        const fs::path path_b = dir_models / strict_b.get_model_code() / entry.quant / entry.config_dir / path_a.filename();
+        const fs::path path_b = dir_models / strict_b.get_model_code() / entry.config_dir / path_a.filename();
         t.assert_true("both models store the same prompt separately", fs::exists(path_a) && fs::exists(path_b));
 
         server_prompt_cache_disk reopened_b(dir_models.string(), compat, quant, 0, false, "b", true, false, config);
@@ -458,7 +634,7 @@ static void test_server_prompt_cache_disk(testing & t) {
         server_prompt_cache_disk legacy_shared(dir_legacy.string(), compat, quant, 0, false, "a", false, false, config);
         t.assert_true("shared lookup includes flat files", legacy_shared.load(tokens, 0, 100000, loaded));
         server_prompt_cache_disk legacy_strict(dir_legacy.string(), compat, quant, 0, false, "a", true, false, config);
-        t.assert_true("per-model lookup excludes flat files", !legacy_strict.load(tokens, 0, 100000, loaded));
+        t.assert_true("all lookups include legacy files", legacy_strict.load(tokens, 0, 100000, loaded));
     }
 
     fs::remove_all(dir);
@@ -471,7 +647,6 @@ static void test_server_tokens(testing & t) {
     t.test("common_prefix", test_server_tokens_common_prefix);
     t.test("serialize",     test_server_tokens_serialize);
     t.test("clone",         test_server_tokens_clone);
-    t.test("prefix_hashes", test_server_tokens_prefix_hashes);
 }
 
 //
@@ -615,6 +790,21 @@ static void test_server_prompt_reuse(testing & t) {
         t.assert_true("cut at 50, no checkpoint", res.ckpt == nullptr);
         t.assert_equal("cut at 50, n_past", 0, res.n_past);
         t.assert_equal("cut at 50, pos_next", 0, res.pos_next);
+    });
+
+    t.test("trim preserves initial recurrent anchor", [&](testing & t) {
+        auto prompt = make_prompt({{19, 19}, {39, 39}, {59, 59}, {79, 79}, {99, 99}, {105, 105}});
+        prompt.trim_checkpoints(4);
+        t.assert_equal("four checkpoints retained", size_t(4), prompt.checkpoints.size());
+        t.assert_equal("initial checkpoint retained", int64_t(20), prompt.checkpoints.front()->n_tokens);
+        t.assert_equal("latest checkpoint retained", int64_t(106), prompt.checkpoints.back()->n_tokens);
+        const auto res = prompt.get_reuse(25, true, 0, 109);
+        t.assert_true("compacted prompt reuses initial anchor", res.ckpt != nullptr);
+        t.assert_equal("initial reusable tokens", 20, res.n_past);
+        prompt.trim_checkpoints(1);
+        t.assert_equal("one checkpoint keeps initial anchor", int64_t(20), prompt.checkpoints.front()->n_tokens);
+        prompt.trim_checkpoints(0);
+        t.assert_true("zero checkpoints clears all", prompt.checkpoints.empty());
     });
 
     t.test("swa", [&](testing & t) {
@@ -1120,7 +1310,7 @@ static void test_decision_media_order(testing & t) {
     static int decoder_state = 0;
     mtmd_helper_video_decoder decoder = {};
     decoder.open = [](void *, const char *, const unsigned char *, size_t, mtmd_helper_video_stream_info * info) -> void * {
-        *info = {16, 16, 2.0f, 4, 2.0f};
+        *info = {16, 16, 2.0f, 4, 2.0f, 0, 0};
         return &decoder_state;
     };
     decoder.read_frame = [](void *, unsigned char *, uint32_t, uint32_t) { return false; };
@@ -1297,6 +1487,79 @@ static void test_speech_convert(testing & t) {
     t.assert_true ("instructions",      !rejected("instructions", "whisper"));
 }
 
+static void test_anthropic_text_content(testing & t) {
+    auto convert = [](const char * role, const json & content) {
+        return server_chat_convert_anthropic_to_oai({
+            {"messages", json::array({{{"role", role}, {"content", content}}})}
+        }).at("messages");
+    };
+    const json cache_control = {{"type", "ephemeral"}, {"ttl", "1h"}};
+
+    t.test("single_text", [&](testing & t) {
+        for (const char * role : {"system", "user", "assistant"}) {
+            for (const char * text : {"# Environment\nKeep this prefix unchanged.", ""}) {
+                json block = {{"type", "text"}, {"text", text}};
+                const json expected = convert(role, text);
+                t.assert_equal("plain block", expected.dump(), convert(role, json::array({block})).dump());
+                block["cache_control"] = cache_control;
+                t.assert_equal("cached block", expected.dump(), convert(role, json::array({block})).dump());
+            }
+        }
+    });
+
+    t.test("system_parameter", [&](testing & t) {
+        json body = {{"system", "Environment"}, {"messages", json::array({{{"role", "user"}, {"content", "Hello"}}})}};
+        const json expected = server_chat_convert_anthropic_to_oai(body);
+        body["system"] = json::array({{{"type", "text"}, {"text", "Environment"}, {"cache_control", cache_control}}});
+        t.assert_equal("system block", expected.dump(), server_chat_convert_anthropic_to_oai(body).dump());
+    });
+
+    t.test("multipart_text", [&](testing & t) {
+        const json expected = json::array({
+            {{"type", "text"}, {"text", "First"}},
+            {{"type", "text"}, {"text", "Second"}}
+        });
+        json content = expected;
+        content[0]["cache_control"] = cache_control;
+        content[1]["cache_control"] = cache_control;
+        const json messages = convert("user", content);
+        t.assert_equal("parts preserved without metadata", expected.dump(), messages.at(0).at("content").dump());
+    });
+
+    t.test("image", [&](testing & t) {
+        const json image = {{"type", "image"}, {"source", {{"type", "url"}, {"url", "https://example.com/image.png"}}}};
+        const json expected_image = {{"type", "image_url"}, {"image_url", {{"url", "https://example.com/image.png"}}}};
+        const json text = {{"type", "text"}, {"text", "Describe this"}};
+        json cached_text = text;
+        cached_text["cache_control"] = cache_control;
+        const json messages = convert("user", json::array({cached_text, image}));
+        t.assert_equal("text and image preserved", json::array({text, expected_image}).dump(), messages.at(0).at("content").dump());
+        const json image_only = convert("user", json::array({image}));
+        t.assert_equal("single image stays an array", json::array({expected_image}).dump(), image_only.at(0).at("content").dump());
+    });
+
+    t.test("thinking_and_tool_use", [&](testing & t) {
+        const json messages = convert("assistant", json::array({
+            {{"type", "thinking"}, {"thinking", "Check the weather"}},
+            {{"type", "text"}, {"text", "Looking it up"}, {"cache_control", cache_control}},
+            {{"type", "tool_use"}, {"id", "call_1"}, {"name", "weather"}, {"input", {{"city", "Chicago"}}}}
+        }));
+        const json expected = json::array({{
+            {"role", "assistant"},
+            {"content", "Looking it up"},
+            {"reasoning_content", "Check the weather"},
+            {"tool_calls", json::array({{
+                {"id", "call_1"}, {"type", "function"},
+                {"function", {{"name", "weather"}, {"arguments", "{\"city\":\"Chicago\"}"}}}
+            }})}
+        }});
+        t.assert_equal("one assistant message", expected.size(), messages.size());
+        for (const char * field : {"role", "content", "reasoning_content", "tool_calls"}) {
+            t.assert_equal(field, expected.at(0).at(field).dump(), messages.at(0).at(field).dump());
+        }
+    });
+}
+
 static void test_pcm_f32_to_s16(testing & t) {
     auto sample = [](const std::string & bytes, size_t i) {
         int16_t v;
@@ -1316,6 +1579,120 @@ static void test_pcm_f32_to_s16(testing & t) {
     t.assert_true ("empty",          pcm_f32_to_s16(nullptr, 0).empty());
 }
 
+static void test_responses_tool_output_items(testing & t, stop_type stop, size_t expected_arguments_done) {
+    server_task_result_cmpl_final result{};
+    result.oaicompat_msg.role              = "assistant";
+    result.oaicompat_msg.reasoning_content = "Choose the tools.";
+    result.oaicompat_msg.content           = "Checking.";
+    const char * clock_args = stop == STOP_TYPE_LIMIT_TOKEN ? "{\"zone\":" : "{}";
+    result.oaicompat_msg.tool_calls = {
+        {"weather", "{\"city\":\"Paris\"}", "weather_id"},
+        {"clock",   clock_args,             "clock_id"},
+    };
+    result.stop = stop;
+
+    const json events = result.to_json_oaicompat_resp_stream();
+    const json & terminal = events.at(events.size() - 1);
+    const char * terminal_type = stop == STOP_TYPE_LIMIT_TOKEN ? "response.incomplete" : "response.completed";
+    t.assert_true("response ends last", terminal.at("event") == terminal_type);
+    const json & output = terminal.at("data").at("response").at("output");
+
+    size_t count = 0;
+    size_t arguments_done = 0;
+    for (size_t i = 0; i < events.size(); ++i) {
+        const auto & event = events[i];
+        if (event.at("event") == "response.function_call_arguments.done") {
+            ++arguments_done;
+        }
+        if (event.at("event") != "response.output_item.done") {
+            continue;
+        }
+        const json & data = event.at("data");
+        const json & item = data.at("item");
+        if (item.at("type") != "function_call") {
+            continue;
+        }
+        const auto & call = result.oaicompat_msg.tool_calls.at(count);
+        const size_t index = 2 + count; // Reasoning and text already occupy two output slots.
+        // The index is in the whole response, not just the list of tool calls.
+        t.assert_equal("index", index, data.at("output_index").get<size_t>());
+        // Associate each call with its own item and argument payload, in call order.
+        t.assert_true("item id", item.at("id") == "fc_" + call.id);
+        t.assert_true("arguments", item.at("arguments") == call.arguments);
+        // The event and terminal response must describe the same item at that index.
+        t.assert_true("same final item", item == output.at(index));
+        const bool call_completed = count < expected_arguments_done;
+        t.assert_true("tool item status", item.at("status") == (call_completed ? "completed" : "incomplete"));
+        const bool has_arguments_done = i > 0 && events.at(i - 1).at("event") == "response.function_call_arguments.done";
+        if (call_completed && t.assert_true("arguments done before item done", has_arguments_done)) {
+            const auto & args = events.at(i - 1).at("data");
+            t.assert_true("arguments event type", args.at("type") == "response.function_call_arguments.done");
+            t.assert_true("arguments item id", args.at("item_id") == item.at("id"));
+            t.assert_true("arguments output index", args.at("output_index") == data.at("output_index"));
+            t.assert_true("final arguments", args.at("arguments") == call.arguments);
+        }
+        ++count;
+    }
+    // A truncated call still has an output item, but no arguments.done event.
+    t.assert_equal("one done event per tool call", result.oaicompat_msg.tool_calls.size(), count);
+    t.assert_equal("one arguments done per completed call", expected_arguments_done, arguments_done);
+}
+
+static void test_responses_truncated_item_status(testing & t) {
+    for (const std::string last_type : {"reasoning", "message", "function_call"}) {
+        t.test(last_type, [&](testing & t) {
+            server_task_result_cmpl_final result{};
+            result.stop = STOP_TYPE_LIMIT_TOKEN;
+            result.oaicompat_msg.role = "assistant";
+            if (last_type == "reasoning" || last_type == "function_call") {
+                result.oaicompat_msg.reasoning_content = "Thinking.";
+            }
+            if (last_type != "reasoning") {
+                result.oaicompat_msg.content = "Checking.";
+            }
+            if (last_type == "function_call") {
+                result.oaicompat_msg.tool_calls = {{"clock", "{\"zone\":", "clock_id"}};
+            }
+
+            const auto response = result.to_json_oaicompat_resp();
+            const auto events = result.to_json_oaicompat_resp_stream();
+            const auto & terminal = events.back();
+            const auto & output = response.at("output");
+            const auto & streamed = terminal.at("data").at("response").at("output");
+            const std::vector<std::string> types = last_type == "function_call"
+                ? std::vector<std::string>{"reasoning", "message", "function_call"}
+                : std::vector<std::string>{last_type};
+            t.assert_true("JSON incomplete", response.at("status") == "incomplete");
+            t.assert_true("SSE incomplete", terminal.at("event") == "response.incomplete");
+            t.assert_equal("JSON item count", types.size(), output.size());
+            t.assert_equal("SSE item count", types.size(), streamed.size());
+            for (size_t i = 0; i < types.size(); ++i) {
+                const char * status = i + 1 == types.size() ? "incomplete" : "completed";
+                t.assert_true("JSON item type", output.at(i).at("type") == types[i]);
+                t.assert_true("SSE item type", streamed.at(i).at("type") == types[i]);
+                t.assert_true("JSON item status", output.at(i).at("status") == status);
+                t.assert_true("SSE item status", streamed.at(i).at("status") == status);
+            }
+        });
+    }
+}
+
+static void test_responses_time_limit(testing & t) {
+    server_task_result_cmpl_final result{};
+    result.stop = STOP_TYPE_LIMIT_TIME;
+
+    // Verify the wire mapping without depending on a real-time deadline during generation.
+    const auto   response = result.to_json_oaicompat_resp();
+    const auto   events   = result.to_json_oaicompat_resp_stream();
+    const auto & terminal = events.back();
+    const auto & streamed = terminal.at("data").at("response");
+    t.assert_true("JSON incomplete", response.at("status") == "incomplete");
+    t.assert_true("JSON time limit", response.at("incomplete_details").at("reason") == "time_limit");
+    t.assert_true("SSE incomplete event", terminal.at("event") == "response.incomplete");
+    t.assert_true("SSE matching status", streamed.at("status") == response.at("status"));
+    t.assert_true("SSE matching reason", streamed.at("incomplete_details") == response.at("incomplete_details"));
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1328,27 +1705,169 @@ int main(int argc, char ** argv) {
         t.set_filter(argv[1]);
     }
 
-    t.test("server_tokens", test_server_tokens);
+    t.test("server_tokens",                   test_server_tokens);
+    t.test("utf8",                            test_utf8);
+    t.test("sse",                             test_sse);
+    t.test("json_helpers",                    test_json_helpers);
+    t.test("lora_helpers",                    test_lora_helpers);
+    t.test("server_prompt_reuse",             test_server_prompt_reuse);
+    t.test("server_pipe",                     test_server_pipe);
+    t.test("server_response_terminate",       test_server_response_terminate);
+    t.test("decision_escape",                 test_decision_escape);
+    t.test("rerank_template",                 test_rerank_template);
+    t.test("decision_class_scores",           test_decision_class_scores);
+    t.test("decision_ocr_jev_validation",     test_decision_ocr_jev_validation);
+    t.test("decision_media_fields",           test_decision_media_fields);
+    t.test("decision_depth",                  test_decision_depth);
+    t.test("decision_media_order",            test_decision_media_order);
+    t.test("glob_match",                      test_glob_match);
+    t.test("dry_sequence_breakers",           test_dry_sequence_breakers);
+    t.test("stop_strings",                    test_stop_strings);
+    t.test("speech_convert",                  test_speech_convert);
+    t.test("anthropic_text_content",          test_anthropic_text_content);
+    t.test("dynamic KV precision and rollback", [&](testing & t) {
+        llama_turn_rows rows;
+        auto select = [&](std::vector<uint32_t> indices, size_t past) {
+            return rows.refresh(std::make_shared<const std::vector<uint32_t>>(indices), past, true);
+        };
+        const int32_t pos[] = {0, 1, 2};
+        const int64_t idx[] = {2, 0, 1};
+        const float values[] = {1.125f, -0.5f, 0.333f, 4.0f, 0.75f, 2.0f};
+        ggml_fp16_t original[6];
+        ggml_fp32_to_fp16_row(values, original, 6);
+        select({0}, 0);
+        rows.capture(pos, idx, reinterpret_cast<const char *>(values), 2*sizeof(float), 3, 2);
+        ggml_fp16_t out[6] = {};
+        rows.overlay(out, 3);
+        t.assert_true("position maps to physical cell", out[4] == original[0] && out[5] == original[1]);
+        t.assert_equal("promoted rows", size_t(2), select({1, 2}, 3));
+        std::fill_n(out, 6, ggml_fp16_t{});
+        rows.overlay(out, 3);
+        t.assert_true("bit-exact archived values", std::equal(out, out + 4, original + 2));
+        t.assert_true("demotion leaves quantized base intact", out[4] == 0 && out[5] == 0);
+        t.assert_equal("retain hot row", size_t(0), select({1}, 3));
+        t.assert_equal("rollback invalidates tail", size_t(0), select({2}, 2));
+        std::fill_n(out, 6, ggml_fp16_t{});
+        rows.overlay(out, 3);
+        t.assert_true("no stale restore", out[2] == 0 && out[3] == 0);
+        rows.capture(pos + 2, idx + 2, reinterpret_cast<const char *>(values), 2*sizeof(float), 1, 2);
+        select({}, 3);
+        t.assert_equal("edited row archived", size_t(1), select({2}, 3));
+        rows.overlay(out, 3);
+        t.assert_true("edited row replaces old values", out[2] == original[0] && out[3] == original[1]);
+        select({}, 0);
+        t.assert_true("reset discards archive", !rows.file && rows.cells.empty());
+    });
+    t.test("matched history rows", [&](testing & t) {
+        const std::string rendered = "Xred|yes|blue|tan|red fox|ok|red fox?|tool";
+        std::vector<size_t> ends;
+        for (size_t i = 1; i <= rendered.size(); ++i) {
+            ends.push_back(i);
+        }
+        std::vector<server_turn_message> history = {
+            {"user", "red"}, {"assistant", "yes"}, {"user", "blue"}, {"assistant", "tan"},
+            {"user", "red fox"}, {"assistant", "ok"}, {"user", "red fox?"}, {"tool", "tool"},
+        };
+        const std::vector<uint32_t> best = {18,19,20,21,22,23,24,26,27};
+        const std::vector<uint32_t> both = {1,2,3,5,6,7,18,19,20,21,22,23,24,26,27};
+        t.assert_true("highest scoring complete pair", server_match_turn_rows(rendered, ends, history, 9, nullptr, false) == best);
+        t.assert_true("disjoint matches in place", server_match_turn_rows(rendered, ends, history, 15, nullptr, false) == both);
+        t.assert_true("no partial pair", server_match_turn_rows(rendered, ends, history, 5, nullptr, false).empty());
+        t.assert_true("unmatched active tool stays quantized",
+                server_match_turn_rows(rendered, ends, history, 12, nullptr, false) == best);
+        const auto pinned = server_match_turn_rows(rendered, ends, history, 0);
+        t.assert_true("latest user outside budget", pinned == std::vector<uint32_t>({29,30,31,32,33,34,35,36}));
+        auto capped = pinned;
+        capped.insert(capped.end(), best.begin(), best.end());
+        std::sort(capped.begin(), capped.end());
+        t.assert_true("total cap includes pinned rows and exact fit",
+                server_match_turn_rows(rendered, ends, history, 2048, nullptr, true, 17) == capped);
+        t.assert_true("cap drops overflowing entry and stops before smaller lower-ranked entry",
+                server_match_turn_rows(rendered, ends, history, 2048, nullptr, true, 16) == pinned);
+        t.assert_true("cap ignores legacy history budget",
+                server_match_turn_rows(rendered, ends, history, 0, nullptr, true, 17) == capped);
+        bool cap_rejected = false;
+        try {
+            server_match_turn_rows(rendered, ends, history, 2048, nullptr, true, 7);
+        } catch (const std::invalid_argument &) {
+            cap_rejected = true;
+        }
+        t.assert_true("cap below mandatory rows rejected", cap_rejected);
+        size_t pinned_count = 0;
+        t.assert_true("dynamic cap and overall context bound are separate",
+                server_match_turn_rows(rendered, ends, history, 2048, nullptr, true, 17,
+                        rendered.size(), &pinned_count) == capped);
+        t.assert_equal("pinned rows counted separately", pinned.size(), pinned_count);
+        t.assert_true("large dynamic cap cannot select more than the logical context",
+                server_match_turn_rows(rendered, ends, history, 2048, nullptr, true, 1000,
+                        rendered.size()).size() <= rendered.size());
+        bool context_rejected = false;
+        try {
+            server_match_turn_rows(rendered, ends, history, 2048, nullptr, true, 1000, rendered.size() - 1);
+        } catch (const std::invalid_argument &) {
+            context_rejected = true;
+        }
+        t.assert_true("oversized logical prompt rejected independently of dynamic cap", context_rejected);
+        history[6].text = "missing";
+        t.assert_true("template mismatch", server_match_turn_rows(rendered, ends, history, 15, nullptr, false).empty());
+    });
+    t.test("matched agent segments", [&](testing & t) {
+        using messages = std::vector<server_turn_message>;
+        const auto pick = [](const messages & history, size_t budget = 256) {
+            std::string text;
+            for (const auto & m : history) {
+                text += "|" + m.text;
+            }
+            std::vector<size_t> ends;
+            for (size_t i = 1; i <= text.size(); ++i) {
+                ends.push_back(i);
+            }
+            std::string result;
+            for (auto pos : server_match_turn_rows(text, ends, history, budget, nullptr, false)) {
+                result += text.at(pos);
+            }
+            return result;
+        };
+        messages history = {
+            {"user", "start"}, {"assistant", ""},
+            {"tool", "violet", "scan"}, {"assistant", "first"},
+            {"tool", "gold", "read"}, {"assistant", "second"},
+            {"user", "read gold"},
+        };
+        t.assert_equal("tool with following output", std::string("goldsecond"), pick(history));
+        history.back().text = "second";
+        t.assert_equal("reply-only match", std::string("goldsecond"), pick(history));
+        history.back().text = "scan";
+        t.assert_equal("call metadata selects result", std::string("violetfirst"), pick(history));
+        history.back().text = "gold violet scan";
+        t.assert_equal("highest overlap first", std::string("violetfirst"), pick(history, 11));
+        t.assert_equal("disjoint slots in causal order", std::string("violetfirstgoldsecond"), pick(history));
+        history.back().text = "nothing";
+        t.assert_true("no overlap", pick(history).empty());
+        messages docs = {
+            {"user", "start<document id='a'>violet</document><document>gold</document>"},
+            {"assistant", "report"}, {"user", "gold"},
+        };
+        t.assert_equal("one document", std::string("goldreport"), pick(docs));
+        t.assert_true("no truncated reply", pick(docs, 9).empty());
+        docs.back().text = "gold violet";
+        t.assert_equal("shared reply counted once", std::string("violetgoldreport"), pick(docs, 16));
+        docs.back().text = "gold <document>violet</document>";
+        t.assert_equal("document excluded from query", std::string("goldreport"), pick(docs));
+        t.assert_equal("parallel tool results", std::string("redblueanswer"),
+                pick({{"user","before"},{"tool","red"},{"tool","blue"},{"assistant","answer"},{"user","red blue"}}, 13));
+        t.assert_equal("current tool result", std::string("status"),
+                pick({{"user","status"},{"assistant",""},{"tool","status"}}));
+        t.assert_true("never cross a user boundary",
+                pick({{"user","before"},{"tool","gold"},{"user","gold"},{"assistant","later"},{"user","unrelated"}}).empty());
+    });
+    t.test("pcm_f32_to_s16",                  test_pcm_f32_to_s16);
+    t.test("responses_tool_output_items",     [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_EOS, 2); });
+    t.test("responses_truncated_tool",        [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_LIMIT_TOKEN, 1); });
+    t.test("responses_truncated_item_status", test_responses_truncated_item_status);
+    t.test("responses_time_limit",            test_responses_time_limit);
+    t.test("prefix_hashes", test_server_tokens_prefix_hashes);
     t.test("server_prompt_cache_disk", test_server_prompt_cache_disk);
-    t.test("utf8",          test_utf8);
-    t.test("sse",           test_sse);
-    t.test("json_helpers",  test_json_helpers);
-    t.test("lora_helpers",  test_lora_helpers);
-    t.test("server_prompt_reuse", test_server_prompt_reuse);
-    t.test("server_pipe",   test_server_pipe);
-    t.test("server_response_terminate", test_server_response_terminate);
-    t.test("decision_escape", test_decision_escape);
-    t.test("rerank_template", test_rerank_template);
-    t.test("decision_class_scores", test_decision_class_scores);
-    t.test("decision_ocr_jev_validation", test_decision_ocr_jev_validation);
-    t.test("decision_media_fields", test_decision_media_fields);
-    t.test("decision_depth",  test_decision_depth);
-    t.test("decision_media_order", test_decision_media_order);
-    t.test("glob_match",      test_glob_match);
-    t.test("dry_sequence_breakers", test_dry_sequence_breakers);
-    t.test("stop_strings",    test_stop_strings);
-    t.test("speech_convert",  test_speech_convert);
-    t.test("pcm_f32_to_s16",  test_pcm_f32_to_s16);
 
     return t.summary();
 }

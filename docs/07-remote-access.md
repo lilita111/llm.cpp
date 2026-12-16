@@ -39,7 +39,7 @@ VPS server command (Q4_K_M, with partial-prefix save):
 
 ```bash
 ./build/bin/llama serve -hf OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:q4_k_m \
-  --api-key $(cat ../../key) --save-prefixes --save-partial-prefixes \
+  --api-key $(cat ../../key) \
   -c 262000 -np 1 -t 8 -v --host 10.66.0.1 --cache-disk /tmp/lcp-e2e/ \
   --cache-ram 512 --port 9931 --cors-origins localhost 2>&1 | tee outputNN.log
 ```
@@ -51,4 +51,4 @@ via `llama serve`); `llama` alone builds only the library.
 
 - `benchmark` on origin = 360a9c228 (pre-reasoning-fix)
 - `fix/responses-reasoning-content` = 93402d127 (benchmark + reasoning fix)
-- (pending) benchmark + --save-partial-prefixes
+- (pending) benchmark + LLAMA_ARG_SAVE_PARTIAL_PREFIXES=1

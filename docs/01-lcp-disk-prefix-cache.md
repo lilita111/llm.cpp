@@ -10,11 +10,11 @@ acceptance spec).
 
 | Flag | Env | Default | Purpose |
 |---|---|---|---|
-| `--index-prefixes` / `--save-prefixes` | LLAMA_ARG_SAVE_PREFIXES | off | master switch, needs --cache-disk + RAM cache |
-| `-cdisk` / `--cache-disk PATH` | LLAMA_ARG_CACHE_DISK | - | cache dir (must exist) |
-| `--cache-disk-max-size N` | LLAMA_ARG_CACHE_DISK_MAX_SIZE | -1 | MiB cap, oldest evicted first |
-| `--per-model` | LLAMA_ARG_CACHE_DISK_PER_MODEL | off | restrict lookup to model-<hash32> folder |
-| `--save-partial-prefixes` | LLAMA_ARG_SAVE_PARTIAL_PREFIXES | off | save prefix of prompts interrupted mid-prefill |
+| `--dynamic-kv` | - | off | select FP16 rows on a live quantized sequence |
+| `--cache-disk PATH` | LLAMA_ARG_CACHE_DISK | - | cache dir (must exist) |
+| - | LLAMA_ARG_CACHE_DISK_MAX_SIZE | -1 | MiB cap, stop saving when full |
+| - | LLAMA_ARG_CACHE_DISK_PER_MODEL | off | restrict lookup to model-<hash32> folder |
+| - | LLAMA_ARG_SAVE_PARTIAL_PREFIXES | off | save prefix of prompts interrupted mid-prefill |
 | `-cram` / `--cache-ram N` | LLAMA_ARG_CACHE_RAM | 8192 | RAM cache MiB |
 | `--cache-idle-slots` / `--no-` | LLAMA_ARG_CACHE_IDLE_SLOTS | on | save idle slots on new task |
 
@@ -38,13 +38,13 @@ acceptance spec).
 - `tools/server/server-context.cpp`
   - `server_slot::prompt_save()` (l.355): snapshot KV seq into RAM cache
   - `flush_prompt_cache()` (l.1172): on shutdown saves all idle slots then
-    flushes RAM cache to disk; with --save-partial-prefixes also saves
+    flushes RAM cache to disk; with LLAMA_ARG_SAVE_PARTIAL_PREFIXES=1 also saves
     mid-prefill slots (their prompt IS the processed prefix)
   - `slot.callback_on_release` (l.1611): with the flag, a task released with
     `prompt.tokens.size() < task_prev->n_tokens()` (interrupted prefill) is
     saved; post-generation releases are skipped by the same check
   - Save triggers: pre-launch, idle-slot on new task, RAM eviction
-    (pop_oldest -> disk), shutdown flush. With --save-partial-prefixes also:
+    (pop_oldest -> disk), shutdown flush. With LLAMA_ARG_SAVE_PARTIAL_PREFIXES=1 also:
     post_decode at DONE_PROMPT (prompt fully processed, before the first
     generated token) and slot release after an interrupted prefill.
     Nothing reaches disk mid-request while the state fits in the RAM cache;

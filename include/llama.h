@@ -406,6 +406,11 @@ extern "C" {
         enum ggml_type type_k; // data type for K cache [EXPERIMENTAL]
         enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
 
+        // GGML_TYPE_COUNT: same as type_k / type_v. Used by the sliding-window cache
+        // of models that keep a separate SWA KV cache. Ignored otherwise. [EXPERIMENTAL]
+        enum ggml_type type_k_swa;
+        enum ggml_type type_v_swa;
+
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
 
@@ -605,6 +610,7 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
+    LLAMA_API int32_t llama_model_n_layer_swa  (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
@@ -1140,8 +1146,11 @@ extern "C" {
     // Set abort callback
     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
 
-    // Experimental single-stream CPU replay. Clears all sequences before the new turn.
-    LLAMA_API bool llama_begin_prefix_turn(struct llama_context * ctx, uint32_t count);
+    // Preserve the validated prefix and change precision of selected logical rows.
+    LLAMA_API bool llama_refresh_dynamic_kv(struct llama_context * ctx, const uint32_t * positions, uint32_t count, uint32_t past);
+
+    // Clear a single CPU stream and preserve sorted, unique positions at F16 during replay.
+    LLAMA_API bool llama_begin_matched_turn(struct llama_context * ctx, const uint32_t * positions, uint32_t count);
 
     // Wait until all computations are finished
     // This is automatically done when using one of the functions below to obtain the computation results
@@ -1343,6 +1352,7 @@ extern "C" {
     /// @param text The char pointer must be large enough to hold the resulting text.
     /// @return Returns the number of chars/bytes on success, no more than text_len_max.
     /// @return Returns a negative number on failure - the number of chars/bytes that would have been returned.
+    /// @return Returns INT32_MIN on overflow (e.g., detokenization result size exceeds int32_t limit)
     /// @param remove_special Allow to remove BOS and EOS tokens if model is configured to do so.
     /// @param unparse_special If true, special tokens are rendered in the output.
     LLAMA_API int32_t llama_detokenize(

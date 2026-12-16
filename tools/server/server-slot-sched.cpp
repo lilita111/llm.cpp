@@ -1,5 +1,4 @@
 #include "server-slot-sched.h"
-#include <set>
 
 #include "common.h"
 #include "hash/hash.h"
@@ -56,7 +55,7 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
             // guarantee that a checkpoint will result in at least one token being processed [TAG_PROMPT_LOGITS]
             SRV_TRC("checking checkpoint with [%d, %d] against %d...\n", cur.pos_min, cur.pos_max, pos_min_thold);
             // workaround for [TAG_CHECKPOINTS_FIX_POS_MIN]
-            if (cur.pos_max > res.pos_next) {
+            if (cur.pos_max > res.pos_next || cur.n_tokens > n_prefix) {
                 return false;
             }
             return cur.pos_min < pos_min_thold || cur.pos_min == 0;
@@ -88,8 +87,8 @@ static const char * FILE_EXT     = ".cache";
 static const char * FILE_EXT_TMP = ".tmp";
 
 // of any compat id, other files in the directory are left alone
-static const std::regex re_file_name("[0-9a-f]{16}-[0-9a-f]{32}\\.cache");
-static const std::regex re_file_name_tmp("[0-9a-f]{16}-[0-9a-f]{32}\\.cache\\.tmp");
+static const std::regex re_file_name("(system-)?[0-9a-f]{16}-[0-9a-f]{32}\\.cache");
+static const std::regex re_file_name_tmp("(system-)?[0-9a-f]{16}-[0-9a-f]{32}\\.cache\\.tmp");
 static const std::regex re_model_code("model-[0-9a-f]{32}");
 
 static bool is_cache_path(const fs::path & path, fs::file_type type) {
@@ -168,17 +167,7 @@ struct server_cache_disk_lock {
 
 // on-disk location of a cache entry, unsorted entries have no quant or config folder
 static fs::path cache_entry_path(const fs::path & dir, const server_prompt_cache_disk_entry & entry) {
-    fs::path p = dir;
-    if (!entry.model_code.empty()) {
-        p /= entry.model_code;
-    }
-    if (!entry.quant.empty()) {
-        p /= entry.quant;
-    }
-    if (!entry.config_dir.empty()) {
-        p /= entry.config_dir;
-    }
-    return p / entry.name;
+    return dir / entry.rel_path();
 }
 
 #if defined(__linux__)
@@ -214,14 +203,14 @@ static std::string config_field(const std::string & config, const char * key) {
     return config.substr(start, end == std::string::npos ? end : end - start);
 }
 
-// the load-bearing fields must match: pool count, context size, kv types, recurrent rollback depth
+// the load-bearing fields must match: architecture, kv types, recurrent rollback depth
 // draft presence is not checked: unused draft blobs are skipped on read, a missing draft starts cold
 static bool config_compatible(const std::string & saved, const std::string & current, bool force_mtp_off = false) {
     if (saved.empty()) {
         return true; // older files carry no config, the runtime quarantine covers them
     }
     // a field missing in an older config line is a wildcard, it cannot speak to the difference
-    for (const char * field : {"arch=", "slots=", "n_ctx=", "kv_unified=", "cache_k=", "cache_v=", "rs_seq="}) {
+    for (const char * field : {"arch=", "cache_k=", "cache_v=", "rs_seq="}) {
         if (force_mtp_off && strcmp(field, "rs_seq=") == 0 && config_field(current, field) == "0") {
             continue; // rs_replay blobs are converted on load into the non-MTP context
         }
@@ -233,7 +222,7 @@ static bool config_compatible(const std::string & saved, const std::string & cur
     return true;
 }
 
-// hash only the fields checked by config_compatible() so optional parts like draft= do not split folders
+// Preserve existing folder names, including the original pool layout.
 static std::string config_folder_name(const std::string & config) {
     if (config.empty()) {
         return "unknown";
@@ -253,46 +242,15 @@ static std::string config_folder_name(const std::string & config) {
             config_marker_id(key).substr(0, 8).c_str());
 }
 
-// folders of other configs are skipped without opening their blobs
-static bool config_folder_matches(const std::string & folder, const std::string & current, bool force_mtp_off) {
-    if (folder == config_folder_name(current)) {
-        return true;
-    }
-    if (force_mtp_off && config_field(current, "rs_seq=") == "0") {
-        const std::string prefix = string_format("np%s-ctx%s-k%s-v%s-rs",
-                config_field(current, "slots=").c_str(),
-                config_field(current, "n_ctx=").c_str(),
-                config_field(current, "cache_k=").c_str(),
-                config_field(current, "cache_v=").c_str());
-        if (string_starts_with(folder, prefix) && !string_starts_with(folder, prefix + "0-")) {
-            return true;
-        }
-    }
-    return false;
+// Flatten the former weight-quant directory into the config label.
+// The label is for provenance and save deduplication, never eligibility.
+static std::string flat_config_name(const std::string & weight_quant, const std::string & cfg) {
+    return "w" + weight_quant + "__" + cfg;
 }
 
 // stable identity of an entry, used for lineage tracking
 static std::string cache_entry_key(const server_prompt_cache_disk_entry & entry) {
-    return entry.model_code + "/" + entry.quant + "/" + entry.config_dir + "/" + entry.name;
-}
-
-static bool split_entry_key(const std::string & key, std::string & code, std::string & quant, std::string & cfg, std::string & name) {
-    const auto p1 = key.find('/');
-    const auto p2 = key.find('/', p1 + 1);
-    const auto p3 = key.find('/', p2 + 1);
-    if (p1 == std::string::npos || p2 == std::string::npos) {
-        return false;
-    }
-    code  = key.substr(0, p1);
-    quant = key.substr(p1 + 1, p2 - p1 - 1);
-    if (p3 == std::string::npos) {
-        cfg  = {};
-        name = key.substr(p2 + 1);
-    } else {
-        cfg  = key.substr(p2 + 1, p3 - p2 - 1);
-        name = key.substr(p3 + 1);
-    }
-    return true;
+    return entry.rel_path();
 }
 
 // version 1 layout, kept for reading files saved by older builds
@@ -357,6 +315,16 @@ static std::string server_prompt_cache_id(const server_tokens::prefix_hash & has
         res += hex[hash[i] & 0xf];
     }
     return res;
+}
+
+// Both kinds of snapshot carry the same compatibility key and token hash.
+static std::string snapshot_id(const std::string & name) {
+    return string_starts_with(name, "system-") ? name.substr(7) : name;
+}
+
+static std::string snapshot_compat(const std::string & name) {
+    const auto id = snapshot_id(name);
+    return id.substr(0, id.find('-'));
 }
 
 static std::string make_name(const std::string & compat, const server_tokens::prefix_hash & hash) {
@@ -425,13 +393,23 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
 
     const size_t size_header = header.version == 1 ? sizeof(server_cache_disk_header_v1) : sizeof(server_cache_disk_header);
     const uint64_t size_hashes = header.n_hashes * sizeof(server_tokens::prefix_hash);
-    const uint64_t size_file   = size_header + size_hashes + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints + header.size_config;
+    // Reject overflowing section sizes before allocating or seeking.
+    if (header.n_hashes > entry.size / sizeof(server_tokens::prefix_hash) || size_header > entry.size) {
+        throw std::runtime_error("invalid hash chain size");
+    }
+    uint64_t remaining = entry.size - size_header;
+    for (uint64_t section : {size_hashes, header.size_tokens, header.size_main, header.size_drft, header.size_checkpoints, header.size_config}) {
+        if (section > remaining) {
+            throw std::runtime_error("invalid section size");
+        }
+        remaining -= section;
+    }
+    const uint64_t size_file = entry.size - remaining;
 
-    if (header.n_hashes > entry.size / sizeof(server_tokens::prefix_hash) ||
-            header.n_hashes != header.n_tokens / server_tokens::hash_block_size ||
+    if (header.n_hashes != header.n_tokens / server_tokens::hash_block_size ||
             header.size_tokens % sizeof(llama_token) != 0 ||
             size_file != entry.size ||
-            make_name(compat, header.hash) != entry.name) {
+            (std::regex_match(entry.name, re_file_name) && make_name(compat, header.hash) != snapshot_id(entry.name))) {
         throw std::runtime_error("invalid header");
     }
 
@@ -445,103 +423,14 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
     return header;
 }
 
-llama_tokens server_turn_prefixes(const std::string & dir, const llama_tokens & query, size_t budget, int32_t vocab_size) {
-    if (query.empty() || !budget) {
-        return {};
-    }
-    // Read only the token section. Raw KV tensors have positions and causal
-    // histories that are invalid after composing two independent snapshots.
-    auto read = [&](const fs::path & path) -> llama_tokens {
-        try {
-            if (!is_cache_path(path, fs::file_type::regular)) {
-                return {};
-            }
-            server_prompt_cache_disk_entry entry;
-            entry.name = path.filename().string();
-            entry.size = fs::file_size(path);
-            std::ifstream in(path, std::ios::binary);
-            const auto h = read_header(in, entry.name.substr(0, 16), entry);
-            if (!h.n_tokens || h.n_tokens > budget || h.size_tokens / sizeof(llama_token) > budget + 4) {
-                return {};
-            }
-            llama_tokens packed(h.size_tokens / sizeof(llama_token));
-            read_bytes(in, packed.data(), h.size_tokens);
-            const auto state = server_tokens::deserialize(packed, false);
-            if (state.size() != h.n_tokens || state.get_hash(state.size()) != h.hash) {
-                return {};
-            }
-            auto ids = state.get_text_tokens();
-            for (auto id : ids) {
-                if (id < 0 || id >= vocab_size) {
-                    return {};
-                }
-            }
-            return ids;
-        } catch (const std::exception & e) {
-            SRV_WRN("turn prefix skipped: %s\n", e.what());
-            return {};
-        }
-    };
-
-    using pair = std::pair<llama_token, llama_token>;
-    const auto pairs = [](const llama_tokens & ids) {
-        std::set<pair> result;
-        for (size_t i = 1; i < ids.size(); ++i) {
-            result.emplace(ids[i-1], ids[i]);
-        }
-        return result;
-    };
-    const auto wanted = pairs(query);
-    struct candidate {
-        size_t score;
-        fs::path path;
-    };
-    std::vector<candidate> ranked;
-    for (const auto & file : fs::recursive_directory_iterator(dir)) {
-        if (!std::regex_match(file.path().filename().string(), re_file_name)) {
-            continue;
-        }
-        auto ids = read(file.path());
-        size_t score = 0;
-        if (query.size() == 1) {
-            score = std::find(ids.begin(), ids.end(), query.front()) != ids.end();
-        } else {
-            for (const auto & p : pairs(ids)) {
-                score += wanted.count(p);
-            }
-        }
-        if (score) {
-            ranked.push_back({score, file.path()});
-        }
-    }
-    std::sort(ranked.begin(), ranked.end(), [](const candidate & a, const candidate & b) {
-        return a.score != b.score ? a.score > b.score : a.path < b.path;
-    });
-    llama_tokens result;
-    std::set<std::string> hashes;
-    for (const auto & item : ranked) {
-        auto ids = read(item.path);
-        if (ids.empty() || ids.size() > budget - result.size() ||
-                !hashes.insert(item.path.filename().string().substr(17)).second) {
-            continue;
-        }
-        result.insert(result.end(), ids.begin(), ids.end());
-        if (result.size() == budget) {
-            break;
-        }
-    }
-    SRV_INF("turn prefixes: matched=%zu selected=%zu replay=%zu budget=%zu\n",
-            ranked.size(), hashes.size(), result.size(), budget);
-    return result;
-}
-
 server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, const std::string & compat, const std::string & quant, size_t limit_size, bool has_mtmd,
                                                    const std::string & model_id, bool per_model, bool force_read, const std::string & config,
                                                    const std::vector<std::string> & force_files, bool log_startup, bool force_mtp_off)
         : dir(dir), model_code("model-" + hash_sha256_hex(model_id.data(), model_id.size()).substr(0, 32)),
-          compat(compat), quant(quant), config(config), config_dir(config_folder_name(config)), force_files(force_files),
-          limit_size(limit_size), has_mtmd(has_mtmd), per_model(per_model), force_read(force_read), force_mtp_off(force_mtp_off),
+          compat(compat), quant(quant), config(config), config_dir(flat_config_name(quant, config_folder_name(config))), force_files(force_files),
+          limit_size(limit_size), has_mtmd(has_mtmd), force_read(force_read), force_mtp_off(force_mtp_off),
           lock((this->dir / ".lock").string()) {
+    GGML_UNUSED(per_model); // obsolete internal constructor argument
     server_cache_disk_lock guard(lock);
     if (guard.acquired) {
         refresh();
@@ -558,9 +447,9 @@ void server_prompt_cache_disk::lcp_index(const std::string & model_id) const {
     };
     std::map<std::string, model_usage> models;
     for (const auto & entry : entries) {
-        const size_t split = entry.name.find('-');
-        const auto code = entry.rel_path().substr(0, entry.rel_path().size() - entry.name.size() - 1);
-        auto & model = models[code.empty() ? "legacy-" + entry.name.substr(0, split) : code];
+        const size_t split = entry.name.rfind('-');
+        const auto code = fs::path(entry.rel_path()).parent_path().generic_string();
+        auto & model = models[code.empty() ? "legacy-" + snapshot_compat(entry.name) : code];
         model.storage.add(entry.size, cache_allocated_bytes(cache_entry_path(dir, entry)));
         // Compatibility variants have the same prefix hash in the file name.
         model.prefixes.insert(std::string_view(entry.name).substr(split + 1, entry.name.rfind('.') - split - 1));
@@ -605,193 +494,188 @@ void server_prompt_cache_disk::lcp_index(const std::string & model_id) const {
 void server_prompt_cache_disk::refresh() {
     entry_list known = std::move(entries);
     entries.clear();
-
-    std::unordered_map<fs::path, server_prompt_cache_disk_entry *> known_files;
-    known_files.reserve(known.size());
+    std::unordered_map<std::string, server_prompt_cache_disk_entry *> known_files;
     for (auto & entry : known) {
-        known_files.emplace(fs::path(entry.model_code) / entry.quant / entry.config_dir / entry.name, &entry);
+        known_files.emplace(entry.rel_path(), &entry);
     }
 
-    auto move_to_config = [&](server_prompt_cache_disk_entry & entry, const fs::path & src) {
-        if (entry.saved_config.empty()) {
-            return;
-        }
-        // compatible blobs live in this server's folder; incompatible ones are labelled with their own config
-        const bool compat = config_compatible(entry.saved_config, config, force_mtp_off);
-        const std::string own_cfg = config_folder_name(entry.saved_config);
-        const std::string target_cfg = compat && own_cfg != config_dir && config_field(entry.saved_config, "rs_seq=") == config_field(config, "rs_seq=")
-            ? config_dir
-            : own_cfg;
-        if (entry.config_dir == target_cfg && !entry.quant.empty()) {
-            return;
-        }
-
-        std::error_code ec;
-        const std::string target_quant = entry.quant.empty() ? quant : entry.quant;
-        const fs::path dst_dir = dir / entry.model_code / target_quant / target_cfg;
-        fs::create_directories(dst_dir, ec);
-        const fs::path dst = dst_dir / entry.name;
-        if (!ec && fs::symlink_status(dst, ec).type() == fs::file_type::not_found) {
-            ec.clear();
-            fs::rename(src, dst, ec);
+    // Collect before renaming: moving a file while traversing can skip entries
+    // or visit the same snapshot twice. Never follow symlinks or junctions.
+    std::vector<fs::path> files;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
+            !ec && it != end; it.increment(ec)) {
+        const auto & path = it->path();
+        if (!is_cache_path(path, fs::file_type::directory) && it->is_directory(ec)) {
+            it.disable_recursion_pending();
         }
         if (ec) {
-            SRV_WRN("failed to sort '%s' into '%s': %s\n", entry.name.c_str(), target_cfg.c_str(), ec.message().c_str());
-            return;
+            ec.clear();
         }
+        if (is_cache_path(path, fs::file_type::regular)) {
+            const auto name = path.filename().string();
+            if (path.extension() == FILE_EXT) {
+                files.push_back(path);
+            } else if (std::regex_match(name, re_file_name_tmp)) {
+                std::error_code tmp_ec;
+                fs::remove(path, tmp_ec);
+            }
+        }
+    }
+    if (ec) {
+        SRV_WRN("lcp_disk: directory scan incomplete: %s\n", ec.message().c_str());
+    }
 
-        SRV_INF("lcp_disk: sorted '%s' into config folder '%s/%s'\n", entry.name.c_str(), target_quant.c_str(), target_cfg.c_str());
-        entry.quant      = target_quant;
-        entry.config_dir = target_cfg;
-        entry.incompatible = !compat;
+    const auto label = [](std::string value) {
+        for (char & ch : value) {
+            if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                    (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.')) {
+                ch = '_';
+            }
+        }
+        return value.empty() || value == "." || value == ".." ? std::string("unknown") : value;
     };
 
-    auto scan_file = [&](const fs::directory_entry & file, const std::string & code, const std::string & quant_dir,
-                         const std::string & cfg_dir, bool other_config) {
-        const std::string name = file.path().filename().string();
-        const bool is_snapshot = std::regex_match(name, re_file_name);
-        if ((!is_snapshot && !std::regex_match(name, re_file_name_tmp)) ||
-                !is_cache_path(file.path(), fs::file_type::regular)) {
-            return;
-        }
-
-        std::error_code ec;
-        if (!is_snapshot) {
-            // A temp file still present under the lock was left by a stopped writer.
-            fs::remove(file.path(), ec);
-            return;
-        }
-
+    for (const auto & path : files) {
         server_prompt_cache_disk_entry entry;
-        entry.model_code = code;
-        entry.quant      = quant_dir;
-        entry.config_dir = cfg_dir;
-        entry.name       = name;
-        entry.size       = file.file_size(ec);
+        entry.name = path.filename().string();
+        entry.indexed_path = path.lexically_relative(dir).generic_string();
+        entry.size = fs::file_size(path, ec);
         if (ec) {
-            return;
+            continue;
         }
-        entry.t_used = file.last_write_time(ec);
+        entry.t_used = fs::last_write_time(path, ec);
         if (ec) {
-            return;
+            continue;
         }
-        if (const auto alloc = cache_allocated_bytes(file.path())) {
+        if (const auto alloc = cache_allocated_bytes(path)) {
             entry.size_allocated = *alloc;
         }
 
-        if (!per_model || code.empty() || code == model_code) {
-            if (other_config) {
-                // another config's folder: account for its size without opening the blob
-                entry.incompatible = true;
-                entries.push_back(std::move(entry));
-                return;
-            }
+        const bool named = std::regex_match(entry.name, re_file_name);
+        const auto old = known_files.find(entry.indexed_path);
+        const bool unchanged = old != known_files.end() && old->second->size == entry.size &&
+                old->second->t_used == entry.t_used;
+        if (unchanged) {
+            entry = *old->second;
+        } else {
+            try {
+                std::ifstream in(path, std::ios::binary);
+                const auto header = read_header(in, snapshot_compat(entry.name), entry);
+                entry.version = header.version;
+                entry.n_checkpoints = header.n_checkpoints;
+                entry.size_main = header.size_main;
+                entry.size_drft = header.size_drft;
+                entry.size_checkpoints = header.size_checkpoints;
 
-            // backwards compat: every snapshot is indexed, also the ones saved under another compat key
-            entry.foreign = !string_starts_with(name, compat + "-");
-
-            const auto it = known_files.find(fs::path(code) / quant_dir / cfg_dir / name);
-            const bool unchanged = it != known_files.end() && it->second->size == entry.size && it->second->t_used == entry.t_used;
-            if (unchanged) {
-                entry.n_tokens         = it->second->n_tokens;
-                entry.hash             = it->second->hash;
-                entry.saved_config     = it->second->saved_config;
-                entry.incompatible     = it->second->incompatible;
-                entry.has_skip_marker  = it->second->has_skip_marker;
-                entry.version          = it->second->version;
-                entry.n_checkpoints    = it->second->n_checkpoints;
-                entry.size_main        = it->second->size_main;
-                entry.size_drft        = it->second->size_drft;
-                entry.size_checkpoints = it->second->size_checkpoints;
-            }
-
-            std::error_code mec;
-            if (fs::exists(file.path().parent_path() / (name + ".skip-" + config_marker_id(config)), mec)) {
-                entry.incompatible    = true;
-                entry.has_skip_marker = true;
-                entries.push_back(std::move(entry));
-                return;
-            }
-            if (unchanged) {
-                entry.hashes = std::move(it->second->hashes);
-            } else {
-                try {
-                    // a foreign file is validated against the compat key in its own name
-                    const std::string file_compat = entry.foreign ? name.substr(0, name.find('-')) : compat;
-                    std::ifstream in(file.path(), std::ios::binary);
-                    const auto header = read_header(in, file_compat, entry);
-
-                    entry.version         = header.version;
-                    entry.n_checkpoints   = header.n_checkpoints;
-                    entry.size_main       = header.size_main;
-                    entry.size_drft       = header.size_drft;
-                    entry.size_checkpoints = header.size_checkpoints;
-
-                    // the config trailer of version 2 files tells us upfront if the state can apply here
-                    if (header.version >= 2 && header.size_config > 0 && header.size_config + 4096 < entry.size) {
-                        in.seekg((std::streamoff) entry.size - (std::streamoff) header.size_config);
-                        entry.saved_config.resize(header.size_config);
-                        read_bytes(in, entry.saved_config.data(), header.size_config);
-                        entry.incompatible = !config_compatible(entry.saved_config, config, force_mtp_off);
+                if (!named) {
+                    // Unknown names are accepted only after verifying the
+                    // actual token stream and its complete hash and hash chain.
+                    llama_tokens packed(header.size_tokens / sizeof(llama_token));
+                    read_bytes(in, packed.data(), header.size_tokens);
+                    const auto tokens = server_tokens::deserialize(packed, has_mtmd);
+                    if (tokens.size() != entry.n_tokens || tokens.get_hash(tokens.size()) != entry.hash ||
+                            tokens.get_prefix_hashes() != entry.hashes) {
+                        throw std::runtime_error("legacy token hash mismatch");
                     }
-                } catch (const std::exception & e) {
-                    SRV_WRN("removing '%s': %s\n", name.c_str(), e.what());
-                    fs::remove(file.path(), ec);
-                    return;
                 }
-            }
-
-            if (!entry.saved_config.empty()) {
-                move_to_config(entry, file.path());
-                if (!config_folder_matches(entry.config_dir, config, force_mtp_off)) {
-                    entry.incompatible = true;
-                    entry.n_tokens     = 0;
-                    entry.hashes.clear();
+                if (header.size_config > 0 && header.size_config <= 1024*1024) {
+                    in.seekg((std::streamoff) entry.size - (std::streamoff) header.size_config);
+                    entry.saved_config.resize(header.size_config);
+                    read_bytes(in, entry.saved_config.data(), header.size_config);
                 }
-            }
-        }
-
-        entries.push_back(std::move(entry));
-    };
-
-    std::error_code ec;
-    for (const auto & file : fs::directory_iterator(dir, ec)) {
-        const std::string code = file.path().filename().string();
-        if (std::regex_match(code, re_model_code) && is_cache_path(file.path(), fs::file_type::directory)) {
-            if (per_model && code != model_code) {
-                // other model folders are out of scope
+            } catch (const std::exception & e) {
+                // A .cache extension alone does not make a file ours. Leave
+                // invalid/unsupported files untouched, including future formats.
+                SRV_WRN("lcp_disk: ignoring '%s': %s\n", entry.indexed_path.c_str(), e.what());
                 continue;
             }
-            std::error_code child_ec;
-            for (const auto & child : fs::directory_iterator(file.path(), child_ec)) {
-                std::error_code qec;
-                if (is_cache_path(child.path(), fs::file_type::directory)) {
-                    // a sorted quant folder, only the matching one is indexed
-                    const std::string q = child.path().filename().string();
-                    if (q != quant) {
-                        continue;
-                    }
-                    for (const auto & qf : fs::directory_iterator(child.path(), qec)) {
-                        if (is_cache_path(qf.path(), fs::file_type::directory)) {
-                            const std::string cfg = qf.path().filename().string();
-                            const bool other = !force_read && !config_folder_matches(cfg, config, force_mtp_off);
-                            std::error_code cec;
-                            for (const auto & cf : fs::directory_iterator(qf.path(), cec)) {
-                                scan_file(cf, code, q, cfg, other);
-                            }
-                        } else {
-                            // an unsorted file directly under the quant folder, sorted by its config trailer
-                            scan_file(qf, code, q, "", false);
-                        }
-                    }
-                } else {
-                    // an unsorted file directly under the model folder, the compat check decides
-                    scan_file(child, code, "", "", false);
+        }
+
+        // Keep known provenance, but never invent a producer model/config for
+        // a legacy file. Model/quant folders are labels only.
+        const auto relative = fs::path(entry.indexed_path);
+        const auto parent = relative.parent_path();
+        std::vector<std::string> components;
+        for (const auto & part : parent) {
+            components.push_back(part.string());
+        }
+        const auto producer = config_field(entry.saved_config, "model=");
+        const std::string legacy_model = "legacy-unknown";
+        entry.model_code = !components.empty() && std::regex_match(components[0], re_model_code)
+                ? components[0] : "model-" + hash_sha256_hex(
+                        producer.empty() ? legacy_model.data() : producer.data(),
+                        producer.empty() ? legacy_model.size() : producer.size()).substr(0, 32);
+        const auto producer_quant = config_field(entry.saved_config, "quant=");
+        std::string old_quant = "unknown";
+        std::string old_cfg = "unknown";
+        if (components.size() >= 2 && std::regex_match(components[0], re_model_code)) {
+            const auto & first = components[1];
+            const auto split = first.find("__");
+            if (components.size() == 2 && string_starts_with(first, "w") && split != std::string::npos) {
+                old_quant = first.substr(1, split - 1);
+                old_cfg = first.substr(split + 2);
+            } else if (components.size() == 2 && (string_starts_with(first, "np") || first == "unknown")) {
+                old_cfg = first;
+            } else {
+                old_quant = first;
+                if (components.size() >= 3) {
+                    old_cfg = components[2];
                 }
             }
-        } else if (!per_model && !is_cache_path(file.path(), fs::file_type::directory)) {
-            scan_file(file, "", "", "", false);
         }
+        entry.quant = label(producer_quant.empty() ? old_quant : producer_quant);
+        entry.config_dir = flat_config_name(entry.quant,
+                label(entry.saved_config.empty() ? old_cfg : config_folder_name(entry.saved_config)));
+
+        // Preserve an existing system tag or historical anchor marker. An
+        // untagged older file has no evidence that it was a cold-start root.
+        const bool system = string_starts_with(entry.name, "system-") ||
+                is_cache_path(dir / (entry.name + ".anchor"), fs::file_type::regular) ||
+                is_cache_path(path.string() + ".anchor", fs::file_type::regular);
+        const std::string canonical = (system ? "system-" : "") +
+                make_name(named ? snapshot_compat(entry.name) : "0000000000000000", entry.hash);
+        const fs::path dest_rel = fs::path(entry.model_code) / entry.config_dir / canonical;
+        const fs::path dest = dir / dest_rel;
+        const auto marker = path.string() + ".skip-" + config_marker_id(config);
+        const bool skipped = is_cache_path(marker, fs::file_type::regular);
+
+        if (relative != dest_rel) {
+            // No overwrite on collision, and no migration through symlinked
+            // directories. A file that cannot be moved remains indexed in place.
+            bool safe = true;
+            fs::path ancestor = dir;
+            for (const auto & part : dest_rel.parent_path()) {
+                ancestor /= part;
+                std::error_code se;
+                const auto type = fs::symlink_status(ancestor, se).type();
+                if (type != fs::file_type::not_found && !is_cache_path(ancestor, fs::file_type::directory)) {
+                    safe = false;
+                    break;
+                }
+            }
+            std::error_code me;
+            if (safe) {
+                fs::create_directories(dest.parent_path(), me);
+                if (!me && fs::symlink_status(dest, me).type() == fs::file_type::not_found) {
+                    me.clear();
+                    fs::rename(path, dest, me);
+                    if (!me) {
+                        if (skipped) {
+                            std::ofstream(dest.string() + ".skip-" + config_marker_id(config));
+                        }
+                        SRV_INF("lcp_disk: migrated '%s' -> '%s'\n", entry.indexed_path.c_str(), dest_rel.generic_string().c_str());
+                        entry.indexed_path = dest_rel.generic_string();
+                        entry.name = canonical;
+                    }
+                }
+            }
+        }
+
+        entry.foreign = snapshot_compat(entry.name) != compat;
+        entry.has_skip_marker = skipped || is_cache_path(cache_entry_path(dir, entry).string() + ".skip-" + config_marker_id(config), fs::file_type::regular);
+        entry.incompatible = entry.has_skip_marker || !config_compatible(entry.saved_config, config, force_mtp_off);
+        entries.push_back(std::move(entry));
     }
 
     entries.sort([](const auto & a, const auto & b) {
@@ -819,6 +703,11 @@ server_prompt_cache_disk_stats server_prompt_cache_disk::get_stats() const {
 bool server_prompt_cache_disk::remove(entry_list::iterator it) {
     std::error_code ec;
     const auto path = cache_entry_path(dir, *it);
+    if (string_starts_with(it->name, "system-") ||
+            is_cache_path(dir / (it->name + ".anchor"), fs::file_type::regular) ||
+            is_cache_path(path.string() + ".anchor", fs::file_type::regular)) {
+        return false;
+    }
     fs::remove(path, ec);
     if (ec) {
         SRV_WRN("failed to remove '%s': %s\n", path.string().c_str(), ec.message().c_str());
@@ -851,7 +740,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
     server_cache_disk_header header;
     header.hash = tokens.get_hash(tokens.size());
 
-    const std::string name = make_name(compat, header.hash);
+    const std::string name = (state.system_anchor ? "system-" : "") + make_name(compat, header.hash);
 
     std::vector<char> tokens_data;
     try {
@@ -889,7 +778,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
         return false;
     }
 
-    const fs::path model_dir = dir / model_code / quant / config_dir;
+    const fs::path model_dir = dir / model_code / config_dir;
     std::error_code ec;
     fs::create_directories(model_dir, ec);
     if (ec || !is_cache_path(model_dir, fs::file_type::directory)) {
@@ -897,34 +786,58 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
         return false;
     }
 
-    // fast path: an unchanged state already indexed in this config folder needs no directory rescan
-    for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (it->model_code == model_code && it->quant == quant && it->config_dir == config_dir && it->name == name &&
-                fs::is_regular_file(model_dir / name, ec)) {
-            SRV_TRC(" - prompt is already on disk, '%s'\n", name.c_str());
-            touch(it);
-            if (!state.disk_from.empty() && state.disk_from != cache_entry_key(*it)) {
-                remove_by_key(state.disk_from);
-            }
-            if (written_key) {
-                *written_key = cache_entry_key(*it);
-            }
-            return true;
-        }
-    }
-
+    // A partial LCP is a branch, not a replacement. Check the current index
+    // under the directory lock, including the source's partial final block.
     refresh();
 
+    const auto retire_source = [&](const std::string & new_key) {
+        if (state.disk_from.empty() || state.disk_from == new_key) {
+            return;
+        }
+
+        const auto source = std::find_if(entries.begin(), entries.end(), [&](const auto & entry) {
+            return cache_entry_key(entry) == state.disk_from;
+        });
+
+        if (source == entries.end() || source->incompatible || source->n_tokens == 0) {
+            SRV_INF("lcp_disk: keeping unverified source '%s', new branch '%s'\n",
+                    state.disk_from.c_str(), new_key.c_str());
+            return;
+        }
+
+        if (string_starts_with(source->name, "system-") ||
+                is_cache_path(dir / (source->name + ".anchor"), fs::file_type::regular)) {
+            SRV_INF("lcp_disk: retaining system anchor '%s' (%zu tokens)\n",
+                    state.disk_from.c_str(), source->n_tokens);
+            return;
+        }
+
+        // A shared prefix used for a different model or configuration is a
+        // branch, even if its complete token sequence is reused.
+        if (source->model_code != model_code || source->foreign || source->config_dir != config_dir) {
+            SRV_INF("lcp_disk: retaining source from another model/config '%s'\n", state.disk_from.c_str());
+            return;
+        }
+
+        if (source->n_tokens > tokens.size() || tokens.get_hash(source->n_tokens) != source->hash) {
+            SRV_INF("lcp_disk: partial prefix, keeping '%s' (%zu tokens), new branch '%s' (%zu tokens)\n",
+                    state.disk_from.c_str(), source->n_tokens, new_key.c_str(), tokens.size());
+            return;
+        }
+
+        SRV_INF("lcp_disk: full prefix, replacing '%s' (%zu tokens) -> '%s' (%zu tokens)\n",
+                state.disk_from.c_str(), source->n_tokens, new_key.c_str(), tokens.size());
+        remove(source);
+    };
+
     for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (it->model_code == model_code && it->quant == quant && it->name == name) {
+        if (it->model_code == model_code && it->config_dir == config_dir && (it->name == name || it->name == "system-" + name) && !it->incompatible) {
             SRV_TRC(" - prompt is already on disk, '%s'\n", name.c_str());
             touch(it);
-            if (!state.disk_from.empty() && state.disk_from != cache_entry_key(*it)) {
-                // the lineage now lives under this existing entry
-                remove_by_key(state.disk_from);
-            }
+            const std::string key = cache_entry_key(*it);
+            retire_source(key);
             if (written_key) {
-                *written_key = cache_entry_key(*it);
+                *written_key = key;
             }
             return true;
         }
@@ -940,10 +853,11 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
 
     // over the limit: keep the existing prefixes, skip the new save
     if (limit_size > 0 && size() + size_file > limit_size) {
-        SRV_WRN(" - prompt size %.3f MiB does not fit the disk cache limit %.3f MiB (used %.3f MiB), not saving - free space manually or raise --cache-disk-max-size\n",
+        SRV_WRN(" - prompt size %.3f MiB does not fit the disk cache limit %.3f MiB (used %.3f MiB), not saving - free space manually or raise LLAMA_ARG_CACHE_DISK_MAX_SIZE\n",
                 size_file / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0), size() / (1024.0 * 1024.0));
         return false;
     }
+
 
     const int64_t t_start = ggml_time_us();
 
@@ -1002,6 +916,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
     entry.n_tokens         = tokens.size();
     entry.hash             = header.hash;
     entry.hashes           = hashes;
+    entry.saved_config     = config;
     entry.version          = header.version;
     entry.n_checkpoints    = header.n_checkpoints;
     entry.size_main        = header.size_main;
@@ -1020,27 +935,9 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
         *written_key = cache_entry_key(entries.back());
     }
 
-    // lineage tracking: the entry the state was restored from is replaced by this one
-    if (!state.disk_from.empty() && state.disk_from != cache_entry_key(entries.back())) {
-        SRV_INF(" - replaced restored prefix '%s' -> '%s'\n", state.disk_from.c_str(), cache_entry_key(entries.back()).c_str());
-        remove_by_key(state.disk_from);
-    }
-
-    // drop block-aligned entries fully contained in the new state, they are superseded
-    // (entries with a partial tail are kept: their uncovered tokens may diverge)
-    for (auto it = entries.begin(); it != entries.end();) {
-        const bool superseded = it->name != name && it->quant == quant && !it->incompatible &&
-                it->n_tokens > 0 && it->n_tokens % server_tokens::hash_block_size == 0 &&
-                it->n_tokens < tokens.size() && it->hashes.size() <= hashes.size() &&
-                std::equal(it->hashes.begin(), it->hashes.end(), hashes.begin());
-        if (superseded) {
-            SRV_INF(" - removing superseded prefix '%s' (covered by '%s')\n", it->name.c_str(), name.c_str());
-            auto old = it++;
-            remove(old);
-        } else {
-            ++it;
-        }
-    }
+    // Publish the new snapshot first; only then retire its fully covered source.
+    // Unrelated entries can be shared roots or independent session branches.
+    retire_source(cache_entry_key(entries.back()));
 
     SRV_INF("lcp_disk: saved %zu tokens, %.1f MiB in %.2f s (%.1f MiB/s), '%s' (main=%.1f MiB, drft=%.1f MiB, ckpts=%" PRIu64 "/%.1f MiB, cfg=%zu B)\n",
             tokens.size(), size_file / 1048576.0, (ggml_time_us() - t_start) / 1000000.0,
@@ -1052,88 +949,160 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
 }
 
 void server_prompt_cache_disk::quarantine(const std::string & key) {
-    std::string code, q, cfg, name;
-    if (!split_entry_key(key, code, q, cfg, name)) {
-        return;
-    }
-
     for (auto & entry : entries) {
-        if (entry.model_code == code && entry.quant == q && entry.config_dir == cfg && entry.name == name) {
-            entry.n_tokens     = 0;
+        if (cache_entry_key(entry) == key) {
             entry.incompatible = true;
-            entry.hashes.clear();
-
-            const fs::path old_blob = cache_entry_path(dir, entry);
-
-            // a known foreign config is sorted into its own folder so future scans skip the folder entirely
-            std::string target_cfg = !entry.saved_config.empty() ? config_folder_name(entry.saved_config) : std::string("unknown");
-            if (target_cfg == cfg) {
-                target_cfg = cfg;
-            }
-
-            std::error_code ec;
-            const fs::path dst_dir = dir / code / q / target_cfg;
-            fs::create_directories(dst_dir, ec);
-            const fs::path blob = dst_dir / name;
-            if (!ec && target_cfg != cfg && fs::symlink_status(blob, ec).type() == fs::file_type::not_found) {
-                ec.clear();
-                fs::rename(old_blob, blob, ec);
-            }
-            if (ec) {
-                SRV_WRN("failed to move quarantined '%s': %s\n", name.c_str(), ec.message().c_str());
-                std::ofstream marker(old_blob.string() + ".skip-" + config_marker_id(config));
-                return;
-            }
-
-            entry.config_dir = target_cfg;
-            if (entry.saved_config.empty()) {
-                // unknown-config blob: remember per config so other configs can still try it
-                entry.has_skip_marker = true;
-                std::ofstream marker(blob.string() + ".skip-" + config_marker_id(config));
-                if (!marker.good()) {
-                    SRV_WRN("failed to write skip marker for '%s'\n", blob.string().c_str());
-                }
-            }
-            SRV_INF("lcp_disk: quarantined '%s' into '%s'\n", name.c_str(), target_cfg.c_str());
+            entry.has_skip_marker = true;
+            // Scope failures to this runtime configuration. Do not relocate or
+            // delete a source that another configuration might still use.
+            std::ofstream marker(cache_entry_path(dir, entry).string() + ".skip-" + config_marker_id(config));
+            SRV_INF("lcp_disk: excluded '%s' for this configuration\n", key.c_str());
             return;
         }
     }
 }
 
 bool server_prompt_cache_disk::remove_by_key(const std::string & key) {
-    std::string code, q, cfg, name;
-    if (!split_entry_key(key, code, q, cfg, name)) {
-        return false;
-    }
-
     for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (it->model_code == code && it->quant == q && it->config_dir == cfg && it->name == name) {
+        if (cache_entry_key(*it) == key) {
             return remove(it);
         }
     }
-
-    // the entry is not tracked here (e.g. removed by another server), drop the file anyway
-    std::error_code ec;
-    server_prompt_cache_disk_entry entry;
-    entry.model_code = code;
-    entry.quant      = q;
-    entry.config_dir = cfg;
-    entry.name       = name;
-    fs::remove(cache_entry_path(dir, entry), ec);
-
-    return !ec;
+    return false;
 }
 
-server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max) {
+// Inspect only token IDs and checkpoint headers. Never read the state blobs
+// until the usable recurrent prefix has won the lookup.
+static size_t disk_reusable_prefix(std::ifstream & in, const server_cache_disk_header & header,
+        const server_prompt_cache_disk_entry & entry, const server_tokens & incoming, bool has_mtmd, size_t * raw_match = nullptr) {
+    llama_tokens packed(header.size_tokens / sizeof(llama_token));
+    read_bytes(in, packed.data(), header.size_tokens);
+    server_prompt prompt;
+    prompt.tokens = server_tokens::deserialize(packed, has_mtmd);
+    if (prompt.tokens.size() != entry.n_tokens || prompt.tokens.get_hash(entry.n_tokens) != entry.hash) {
+        throw std::runtime_error("the tokens do not match the hash");
+    }
+    const int32_t raw = prompt.tokens.get_common_prefix(incoming);
+    if (raw_match) {
+        *raw_match = raw > 0 ? size_t(raw) : 0;
+    }
+    if (raw <= 0) {
+        return 0;
+    }
+
+    // A complete saved prefix followed by new input needs no rollback.
+    if (size_t(raw) == prompt.tokens.size() && size_t(raw) < incoming.size()) {
+        return raw;
+    }
+
+    skip_bytes(in, header.size_main);
+    skip_bytes(in, header.size_drft);
+    uint64_t remaining = header.size_checkpoints;
+    for (uint64_t i = 0; i < header.n_checkpoints; ++i) {
+        server_cache_disk_checkpoint ckpt_header;
+        if (remaining < sizeof(ckpt_header)) {
+            throw std::runtime_error("invalid checkpoint header size");
+        }
+        read_bytes(in, &ckpt_header, sizeof(ckpt_header));
+        remaining -= sizeof(ckpt_header);
+
+        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        ckpt->n_tokens = ckpt_header.n_tokens;
+        ckpt->pos_min = ckpt_header.pos_min;
+        ckpt->pos_max = ckpt_header.pos_max;
+        prompt.checkpoints.push_back(std::move(ckpt));
+
+        for (const uint64_t size : {ckpt_header.size_tgt, ckpt_header.size_dft, ckpt_header.size_spec}) {
+            if (size > remaining) {
+                throw std::runtime_error("invalid checkpoint payload size");
+            }
+            skip_bytes(in, size);
+            remaining -= size;
+        }
+    }
+    if (remaining != 0) {
+        throw std::runtime_error("invalid checkpoint section size");
+    }
+    return prompt.get_reuse(raw, size_t(raw) < incoming.size(), 0, prompt.tokens.pos_next() - 1).n_past;
+}
+
+server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max,
+        const std::vector<std::string> * excluded, bool checkpoint_aware) {
     auto   it_best       = entries.end();
     size_t n_prefix_best = n_prefix_min;
 
+    if (checkpoint_aware) {
+        const int64_t started = ggml_time_us();
+        size_t checked = 0;
+        size_t rejected = 0;
+        size_t raw_best = 0;
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            if (it->incompatible || !it->n_tokens || it->n_tokens > n_tokens_max ||
+                    (excluded && std::find(excluded->begin(), excluded->end(), cache_entry_key(*it)) != excluded->end())) {
+                continue;
+            }
+            // Respect the shared-cache policy used by refresh(): foreign keys
+            // and other model directories are eligible when indexed. Do not
+            // add identity restrictions specific to metadata-first lookup.
+
+            const size_t lower = tokens.get_common_prefix_lower(it->hashes);
+            // At most one partial hash block remains unknown.
+            const size_t upper = std::min({it->n_tokens, tokens.size(),
+                    lower + server_tokens::hash_block_size - 1});
+            if (!lower || upper <= n_prefix_best) {
+                continue;
+            }
+
+            size_t usable = 0;
+            size_t raw = lower;
+            try {
+                // Exact extensions can be ranked from the complete token hash
+                // alone. No checkpoint, token or KV payload read is required.
+                if (!tokens.has_mtmd && it->n_tokens < tokens.size() &&
+                        tokens.get_hash(it->n_tokens) == it->hash) {
+                    usable = it->n_tokens;
+                    raw = usable;
+                } else {
+                    ++checked;
+                    std::ifstream in(cache_entry_path(dir, *it), std::ios::binary);
+                    auto cur = *it;
+                    const auto header = read_header(in, snapshot_compat(it->name), cur);
+                    usable = disk_reusable_prefix(in, header, cur, tokens, has_mtmd, &raw);
+                }
+            } catch (const std::exception & e) {
+                SRV_WRN("lcp_disk: metadata lookup skipped '%s': %s\n", it->name.c_str(), e.what());
+                continue;
+            }
+            raw_best = std::max(raw_best, raw);
+            SRV_DBG("lcp_disk: candidate '%s' producer=%s raw=%zu usable=%zu\n",
+                    it->rel_path().c_str(), config_field(it->saved_config, "model=").c_str(), raw, usable);
+            if (usable > n_prefix_best) {
+                n_prefix_best = usable;
+                it_best = it;
+            } else {
+                ++rejected;
+            }
+        }
+        SRV_INF("lcp_disk: metadata lookup checked=%zu rejected=%zu raw_best=%zu usable=%zu baseline=%zu in %.2f ms; %s\n",
+                checked, rejected, raw_best, n_prefix_best, n_prefix_min, (ggml_time_us() - started) / 1000.0,
+                it_best == entries.end() ? "no better disk state, no payload read" : it_best->rel_path().c_str());
+        if (it_best != entries.end()) {
+            SRV_INF("lcp_disk: selected producer=%s current=%s model_id_match=%s usable=%zu\n",
+                    config_field(it_best->saved_config, "model=").c_str(), config_field(config, "model=").c_str(),
+                    it_best->model_code == model_code ? "yes" : "no", n_prefix_best);
+        }
+        return it_best;
+    }
+
     SRV_INF("lcp_disk: lookup incoming=%zu entries=%zu min=%zu max=%zu config=[%s]\n", tokens.size(), entries.size(), n_prefix_min, n_tokens_max, config.c_str());
 
-    size_t n_incompat_skip = 0, n_incompat_cfg = 0, n_over_ctx = 0, n_guard = 0, n_shorter = 0;
+    size_t n_incompat_skip = 0, n_incompat_cfg = 0, n_over_ctx = 0, n_shorter = 0;
     uintmax_t bytes_incompat = 0, bytes_eligible = 0;
 
     for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if (excluded && std::find(excluded->begin(), excluded->end(), cache_entry_key(*it)) != excluded->end()) {
+            continue;
+        }
         const std::string tag = it->foreign ? " (foreign key)" : "";
         const char * key_str  = it->foreign ? "foreign" : "match";
 
@@ -1156,26 +1125,22 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
 
         if (it->n_tokens > n_tokens_max) {
             n_over_ctx++;
-            SRV_INF("lcp_disk: '%s' stored=%zu matched>=0 ver=%u key=%s size=%.2f MiB cfg=[%s] -> rejected: longer than slot context (%zu)%s\n",
+            SRV_INF("lcp_disk: '%s' stored=%zu matched>=0 ver=%u key=%s size=%.2f MiB cfg=[%s] -> full restore skipped: longer than slot context (%zu)%s\n",
                     it->name.c_str(), it->n_tokens, it->version, key_str, it->size / 1048576.0,
                     it->saved_config.c_str(), n_tokens_max, tag.c_str());
             continue;
         }
 
-        // only the hashes are known here, so this is a lower bound
-        const size_t n_prefix_cur = tokens.get_common_prefix_lower(it->hashes);
+        // A short reply can share the last complete hash block with its
+        // system root. Check the tail so an exact extension wins that tie.
+        size_t n_prefix_cur = tokens.get_common_prefix_lower(it->hashes);
+        if (!tokens.has_mtmd && it->n_tokens <= tokens.size() && it->n_tokens > n_prefix_cur &&
+                it->n_tokens - n_prefix_cur < server_tokens::hash_block_size &&
+                tokens.get_hash(it->n_tokens) == it->hash) {
+            n_prefix_cur = it->n_tokens;
+        }
         const double pct_stored   = it->n_tokens > 0 ? 100.0 * n_prefix_cur / it->n_tokens : 0.0;
         const double pct_in       = tokens.size() > 0 ? 100.0 * n_prefix_cur / tokens.size() : 0.0;
-
-        // don't trash large prompts
-        if (n_prefix_cur < 0.25f * it->n_tokens) {
-            n_guard++;
-            SRV_INF("lcp_disk: '%s' stored=%zu matched>=%zu (%.1f%% of stored, %.1f%% in, below the 25%% guard) ver=%u key=%s size=%.2f MiB main=%.2f drft=%.2f ckpts=%" PRIu64 "/%.2f cfg=[%s] -> rejected%s\n",
-                    it->name.c_str(), it->n_tokens, n_prefix_cur, pct_stored, pct_in, it->version, key_str, it->size / 1048576.0,
-                    it->size_main / 1048576.0, it->size_drft / 1048576.0, it->n_checkpoints, it->size_checkpoints / 1048576.0,
-                    it->saved_config.empty() ? "unknown" : it->saved_config.c_str(), tag.c_str());
-            continue;
-        }
 
         if (n_prefix_cur > n_prefix_best) {
             SRV_INF("lcp_disk: '%s' stored=%zu matched>=%zu (%.1f%% of stored, %.1f%% in) ver=%u key=%s size=%.2f MiB (alloc=%.2f MiB) main=%.2f drft=%.2f ckpts=%" PRIu64 "/%.2f cfg=[%s] -> new best%s\n",
@@ -1208,18 +1173,22 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
         SRV_INF("%s", "lcp_disk: no eligible prefix, cold start\n");
     }
 
-    SRV_INF("lcp_disk: lookup summary: listed=%zu selected=%d rejected{incompatible=%zu (skip=%zu cfg=%zu), over_ctx=%zu, guard=%zu, shorter=%zu} MiB{eligible=%.1f, incompatible=%.1f}\n",
+    SRV_INF("lcp_disk: lookup summary: listed=%zu selected=%d rejected{incompatible=%zu (skip=%zu cfg=%zu), over_ctx=%zu, shorter=%zu} MiB{eligible=%.1f, incompatible=%.1f}\n",
             entries.size(), it_best != entries.end() ? 1 : 0,
-            n_incompat_skip + n_incompat_cfg, n_incompat_skip, n_incompat_cfg, n_over_ctx, n_guard, n_shorter,
+            n_incompat_skip + n_incompat_cfg, n_incompat_skip, n_incompat_cfg, n_over_ctx, n_shorter,
             bytes_eligible / 1048576.0, bytes_incompat / 1048576.0);
 
     return it_best;
 }
 
 bool server_prompt_cache_disk::has_better(const server_tokens & tokens, size_t n_prefix_min) const {
-    // entries without hashes are incompatible, they can never match
     for (const auto & entry : entries) {
-        if (entry.n_tokens > 0 && tokens.get_common_prefix_lower(entry.hashes) > n_prefix_min) {
+        if (entry.incompatible || !entry.n_tokens) {
+            continue;
+        }
+        if (tokens.get_common_prefix_lower(entry.hashes) > n_prefix_min ||
+                (!tokens.has_mtmd && entry.n_tokens > n_prefix_min && entry.n_tokens <= tokens.size() &&
+                 tokens.get_hash(entry.n_tokens) == entry.hash)) {
             return true;
         }
     }
@@ -1233,7 +1202,7 @@ bool server_prompt_cache_disk::has_exact(const server_tokens & tokens, std::stri
     }
     const std::string name = make_name(compat, tokens.get_hash(tokens.size()));
     for (const auto & entry : entries) {
-        if (entry.model_code == model_code && entry.quant == quant && entry.name == name) {
+        if (entry.model_code == model_code && entry.config_dir == config_dir && !entry.incompatible && snapshot_id(entry.name) == name) {
             if (key) {
                 *key = cache_entry_key(entry);
             }
@@ -1259,7 +1228,7 @@ std::vector<server_prompt_cache_disk_entry> server_prompt_cache_disk::find_candi
             continue;
         }
         const size_t lcp = tokens.get_common_prefix_lower(entry.hashes);
-        if (lcp > n_prefix_min && lcp >= entry.n_tokens / 4) {
+        if (lcp > n_prefix_min) {
             res.push_back(entry);
         }
     }
@@ -1276,7 +1245,7 @@ bool server_prompt_cache_disk::read_da(entry_list::iterator it, llama_context * 
 
     try {
         std::ifstream in(path, std::ios::binary);
-        const std::string file_compat = it->foreign ? it->name.substr(0, it->name.find('-')) : compat;
+        const std::string file_compat = it->foreign ? snapshot_compat(it->name) : compat;
         const auto header = read_header(in, file_compat, *it);
 
         llama_tokens tokens_data(header.size_tokens / sizeof(llama_token));
@@ -1390,7 +1359,8 @@ bool server_prompt_cache_disk::read_da(entry_list::iterator it, llama_context * 
 
 bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state,
                                     std::string * size_on_disk, std::string * src_key, bool load_draft,
-                                    llama_context * ctx_tgt, int32_t id_slot) {
+                                    llama_context * ctx_tgt, int32_t id_slot, llama_context * empty_slot,
+                                    const std::vector<std::string> * excluded, bool checkpoint_aware) {
     if (src_key) {
         src_key->clear();
     }
@@ -1402,6 +1372,9 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
 
     // hard force load: read the named files directly, bypassing the index, the compat key and the guards
     for (const auto & file : force_files) {
+        if (excluded && std::find(excluded->begin(), excluded->end(), "force:" + file) != excluded->end()) {
+            continue;
+        }
         std::error_code fec;
         if (!fs::is_regular_file(file, fec)) {
             SRV_WRN("force load: '%s' is not a regular file, skipped\n", file.c_str());
@@ -1413,7 +1386,7 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
             cur.size = fs::file_size(file, fec);
             cur.t_used = fs::last_write_time(file, fec);
 
-            const std::string file_compat = cur.name.substr(0, cur.name.find('-'));
+            const std::string file_compat = snapshot_compat(cur.name);
 
             std::ifstream in(file, std::ios::binary);
             const auto header = read_header(in, file_compat, cur);
@@ -1424,6 +1397,17 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
                 continue;
             }
 
+            if (checkpoint_aware) {
+                const auto token_start = in.tellg();
+                const size_t usable = disk_reusable_prefix(in, header, cur, tokens, has_mtmd);
+                if (usable <= n_prefix_min) {
+                    continue;
+                }
+                in.seekg(token_start);
+                if (!in.good()) {
+                    throw std::runtime_error("failed to rewind snapshot");
+                }
+            }
             SRV_INF("force load: '%s' matches %zu tokens, loading\n", file.c_str(), n_prefix);
             srv_stages().banner("32", "MAIN LOOP : CACHE RESTORED FROM DISK");
 
@@ -1449,9 +1433,70 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
     // Other servers can add a compatible entry after the first scan.
     refresh();
 
-    const auto it = find(tokens, n_prefix_min, n_tokens_max);
+    const auto it = find(tokens, n_prefix_min, n_tokens_max, excluded, checkpoint_aware);
     if (it == entries.end()) {
-        return false;
+        // Only dense attention can discard a suffix without a recurrent checkpoint.
+        // Stream into an empty slot so a failed read cannot destroy a live prefix.
+        if (!empty_slot || has_mtmd || load_draft || llama_n_rs_seq(empty_slot) != 0) {
+            return false;
+        }
+        const auto * model = llama_get_model(empty_slot);
+        if (llama_model_is_recurrent(model) || llama_model_is_hybrid(model) || llama_model_n_swa(model) != 0) {
+            return false;
+        }
+        auto best = entries.end();
+        size_t matched = n_prefix_min;
+        for (auto e = entries.begin(); e != entries.end(); ++e) {
+            if (e->incompatible || e->n_tokens <= n_tokens_max || e->size_drft != 0) {
+                continue;
+            }
+            const size_t n = tokens.get_common_prefix_lower(e->hashes);
+            if (n > matched) {
+                matched = n;
+                best = e;
+            }
+        }
+        if (best == entries.end()) {
+            return false;
+        }
+        const int64_t started = ggml_time_us();
+        const auto path = cache_entry_path(dir, *best);
+        try {
+            std::ifstream in(path, std::ios::binary);
+            const auto header = read_header(in, snapshot_compat(best->name), *best);
+            llama_tokens packed(header.size_tokens / sizeof(llama_token));
+            read_bytes(in, packed.data(), header.size_tokens);
+            auto saved = server_tokens::deserialize(packed, false);
+            if (saved.size() != best->n_tokens || saved.get_hash(saved.size()) != best->hash) {
+                return false;
+            }
+            const size_t count = std::min(n_tokens_max, saved.get_common_prefix(tokens));
+            if (count < matched || count > INT32_MAX) {
+                return false;
+            }
+            saved.keep_first(count);
+            const llama_da_span span{0, (llama_pos) count, 0};
+            const size_t bytes = llama_state_seq_read_da_file(empty_slot, path.string().c_str(),
+                    (size_t) in.tellg(), id_slot, &span, 1);
+            auto * mem = llama_get_memory(empty_slot);
+            if (!bytes || bytes != header.size_main || llama_memory_seq_pos_min(mem, id_slot) != 0 ||
+                    llama_memory_seq_pos_max(mem, id_slot) != (llama_pos) count - 1) {
+                llama_memory_seq_rm(mem, id_slot, -1, -1);
+                return false;
+            }
+            state.prompt.tokens = std::move(saved);
+            state.da_applied = true;
+            stats.n_loads++;
+            stats.size_loaded += best->size;
+            stats.t_load += ggml_time_us() - started;
+            touch(best);
+            SRV_INF("lcp_disk: restored contiguous prefix %zu/%zu into smaller slot\n", count, best->n_tokens);
+            return true;
+        } catch (const std::exception & e) {
+            llama_memory_seq_rm(llama_get_memory(empty_slot), id_slot, -1, -1);
+            SRV_WRN("lcp_disk: skipping oversized snapshot: %s\n", e.what());
+            return false;
+        }
     }
 
     SRV_TRC(" - found better prompt on disk with length %zu\n", it->n_tokens);
@@ -1557,7 +1602,7 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
 
         server_prompt_cache_disk_entry cur = *it;
         // a foreign file is validated against the compat key in its own name
-        const std::string file_compat = it->foreign ? it->name.substr(0, it->name.find('-')) : compat;
+        const std::string file_compat = it->foreign ? snapshot_compat(it->name) : compat;
         const auto header = read_header(in, file_compat, cur);
 
         read_state_rest(in, header, has_mtmd, *it, state, load_draft);
@@ -1568,8 +1613,8 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
         SRV_ERR("failed to allocate memory for '%s': %s\n", it->name.c_str(), e.what());
         return false;
     } catch (const std::exception & e) {
-        SRV_WRN("removing '%s': %s\n", it->name.c_str(), e.what());
-        remove(it);
+        SRV_WRN("lcp_disk: skipping unreadable '%s': %s\n", it->name.c_str(), e.what());
+        quarantine(cache_entry_key(*it));
         return false;
     }
 
@@ -1654,8 +1699,7 @@ std::string server_prompt_cache_disk_compat(const common_params & params) {
     return hash_sha256_hex(buf.data(), buf.size()).substr(0, 16);
 }
 
-// relaxed identity for shared caches (--per-model off): same architecture and quantisation
-// is enough, prefixes can be reused across different releases of the same model
+// Shared compatibility label; actual eligibility comes from state layout and tokens.
 std::string server_prompt_cache_disk_compat_shared(const llama_model * model, const common_params & params) {
     std::string buf;
 
@@ -1845,11 +1889,25 @@ void server_prompt_cache::pop_oldest() {
     states.pop_front();
 }
 
-std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const {
+std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp,
+        bool checkpoint_aware, llama_pos live_pos_min) const {
     // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
 
-    lcp = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
+    const auto reusable = [&](const server_prompt & p, int raw, llama_pos pos_min) -> int {
+        if (!checkpoint_aware || !raw) {
+            return raw;
+        }
+        if (pos_min < 0) {
+            return 0;
+        }
+        return p.get_reuse(raw, size_t(raw) < tokens_new.size(), 0, pos_min).n_past;
+    };
+    const int raw_live = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
+    lcp = reusable(prompt, raw_live, live_pos_min);
+    if (checkpoint_aware && lcp < raw_live) {
+        SRV_INF("lcp_disk: live LCP=%d, usable after rollback=%d; checking alternative prefixes\n", raw_live, lcp);
+    }
 
     float f_keep_best = is_empty ? -1.0f : float(lcp) / prompt.tokens.size(); // empty slot: any cache entry wins
     float f_sim_best  = float(lcp) / tokens_new.size();
@@ -1865,20 +1923,27 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
             continue;
         }
 
-        const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
+        const int raw_cur = it->prompt.tokens.get_common_prefix(tokens_new);
+        // A serialized recurrent state is at the end of its saved sequence.
+        // Use the conservative endpoint until it is actually restored.
+        const int lcp_cur = reusable(it->prompt, raw_cur,
+                it->prompt.tokens.empty() ? -1 : it->prompt.tokens.pos_next() - 1);
+        if (checkpoint_aware && lcp_cur < raw_cur) {
+            SRV_INF("lcp_disk: candidate LCP=%d, usable after rollback=%d\n", raw_cur, lcp_cur);
+        }
 
         const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
         const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
 
         SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
 
-        // don't trash large prompts
-        if (f_keep_cur < 0.25f) {
+        // Disk-backed states survive a divergent save, so allow small LCPs.
+        if (!checkpoint_aware && it->disk_from.empty() && f_keep_cur < 0.25f) {
             continue;
         }
 
         // a fully preserved slot can be extended by a longer fully preserved prompt
-        const bool keep_ok = f_keep_best < f_keep_cur || (f_keep_best >= 1.0f && f_keep_cur >= 1.0f);
+        const bool keep_ok = checkpoint_aware || !it->disk_from.empty() || f_keep_best < f_keep_cur || (f_keep_best >= 1.0f && f_keep_cur >= 1.0f);
         if (keep_ok && f_sim_best < f_sim_cur) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
@@ -1919,18 +1984,41 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         src_key->clear();
     }
 
-    auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
+    const auto * model = llama_get_model(ctx_tgt);
+    const bool checkpoint_aware = (dynamic_kv || disk != nullptr) &&
+            (llama_model_is_recurrent(model) || llama_model_is_hybrid(model));
+    const llama_pos live_pos_min = checkpoint_aware && !prompt.tokens.empty() ?
+            llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), id_slot) : -1;
+    auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, checkpoint_aware, live_pos_min);
     auto it_disk = states.end();
     std::string disk_size;
     if (disk && are_lora_equal(lora_new, disk_lora)) {
-        server_prompt_cache_state state;
-        std::string key;
-        if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, &disk_size, &key, ctx_dft != nullptr, ctx_tgt, id_slot)) {
+        std::vector<std::string> excluded;
+        // A high token match without a usable recurrent checkpoint must not
+        // prevent trying the next disk candidate. Never quarantine it for this.
+        while (true) {
+            server_prompt_cache_state state;
+            std::string key;
+            disk_size.clear();
+            if (!disk->load(tokens_new, lcp_best, n_ctx_slot, state, &disk_size, &key, ctx_dft != nullptr,
+                    (dynamic_kv || checkpoint_aware) ? nullptr : ctx_tgt, id_slot,
+                    prompt.tokens.empty() && !ctx_dft && it_found == states.end() ? ctx_tgt : nullptr,
+                    checkpoint_aware ? &excluded : nullptr, checkpoint_aware)) {
+                break;
+            }
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
             state.prompt.lora = disk_lora;
-            state.disk_from = std::move(key);
+            state.disk_from = key;
             it_disk = states.insert(states.end(), std::move(state));
-            it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
+            it_found = find_better(prompt, tokens_new, lora_new, lcp_best, checkpoint_aware, live_pos_min);
+            if (!checkpoint_aware || it_found == it_disk || key.empty() ||
+                    std::find(excluded.begin(), excluded.end(), key) != excluded.end()) {
+                break;
+            }
+            SRV_INF("lcp_disk: '%s' has no better usable rollback point; trying next prefix\n", key.c_str());
+            excluded.push_back(std::move(key));
+            states.erase(it_disk);
+            it_disk = states.end();
         }
     }
 
@@ -1951,6 +2039,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
 
         if (it_best->da_applied) {
+            if (dynamic_kv && !llama_refresh_dynamic_kv_seq(ctx_tgt, id_slot, nullptr, 0, 0)) {
+                states.erase(it_best);
+                return false;
+            }
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
             SRV_INF("lcp_disk: direct attention applied %zu tokens, read %.2f s\n",
                     it_best->prompt.tokens.size(), (t_disk_done - t_start) / 1000000.0);
@@ -1982,6 +2074,11 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             const auto & data = it_best->data.main;
 
             const size_t size = data.size();
+            // A full sequence swap replaces the physical KV cells. Partial checkpoint
+            // rollback on the live sequence keeps its archive and only trims the tail.
+            if (dynamic_kv && !llama_refresh_dynamic_kv_seq(ctx_tgt, id_slot, nullptr, 0, 0)) {
+                return false;
+            }
             const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
             if (n != size) {
                 SRV_ERR("failed to restore state with size %zu - the prefix does not match this server's config\n", size);
@@ -2010,13 +2107,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                         --n_keep;
                     }
                 }
-                SRV_INF("--force-mtp-off: rewound %u uncommitted pending tokens, re-evaluating from token %zu\n", rewound, n_keep);
+                SRV_INF("MTP conversion: rewound %u uncommitted pending tokens, re-evaluating from token %zu\n", rewound, n_keep);
                 it_best->prompt.tokens.keep_first(n_keep);
                 lcp_best = std::min<int>(lcp_best, (int) n_keep);
             }
             if (llama_n_rs_seq(ctx_tgt) == 0 && disk && disk->get_force_mtp_off() &&
                     config_field(it_best->saved_config, "rs_seq=") != "0" && !it_best->prompt.checkpoints.empty()) {
-                SRV_INF("--force-mtp-off: dropping %zu checkpoints in the old rs_replay format\n", it_best->prompt.checkpoints.size());
+                SRV_INF("MTP conversion: dropping %zu checkpoints in the old rs_replay format\n", it_best->prompt.checkpoints.size());
                 it_best->prompt.checkpoints.clear();
             }
         }
@@ -2041,6 +2138,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         if (it_best == it_disk) {
             SRV_INF("lcp_disk: restored %zu tokens, read %.2f s, applied %.2f s\n",
                     it_best->prompt.tokens.size(), (t_disk_done - t_start) / 1000000.0, (ggml_time_us() - t_disk_done) / 1000000.0);
+            SRV_INF("lcp_disk: applied source='%s' producer=%s current=%s expected_reuse=%d\n",
+                    it_best->disk_from.c_str(), config_field(it_best->saved_config, "model=").c_str(),
+                    config_field(disk->get_config(), "model=").c_str(), lcp_best);
             if (!disk_size.empty()) {
                 SRV_INF("selected disk prefix: %s\n", disk_size.c_str());
             }

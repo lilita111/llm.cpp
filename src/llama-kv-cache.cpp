@@ -2231,6 +2231,27 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
     }
 }
 
+void llama_kv_cache::get_cells_in_pos_range(
+        llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const {
+    res.clear();
+    if (p0 >= p1) {
+        return;
+    }
+
+    const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+    const uint32_t lim = std::min<uint32_t>(n_kv, cells.size());
+
+    for (uint32_t c = 0; c < lim; ++c) {
+        if (cells.is_empty(c) || !cells.seq_has(c, seq_id)) {
+            continue;
+        }
+        const llama_pos p = cells.pos_get(c);
+        if (p >= p0 && p < p1) {
+            res.push_back(c);
+        }
+    }
+}
+
 size_t llama_kv_cache::total_size() const {
     size_t size = 0;
 
@@ -2484,7 +2505,7 @@ const slot_info_vec_t *   sinfos_in) {
 
     uint32_t n_stream_cur;
     io.read(&n_stream_cur, sizeof(n_stream_cur));
-    if (n_stream_cur != n_stream) {
+    if (n_stream_cur == 0 || n_stream_cur > LLAMA_MAX_SEQ || (seq_id == -1 && n_stream_cur != n_stream)) {
         throw std::runtime_error("n_stream mismatch");
     }
 
@@ -2494,13 +2515,16 @@ const slot_info_vec_t *   sinfos_in) {
         clear(true);
     }
 
-    for (uint32_t s = 0; s < n_stream; ++s) {
+    // A sequence snapshot has at most one populated source stream. Map it
+    // to the destination slot, including the mirrored attention layout.
+    bool populated = false;
+    for (uint32_t s = 0; s < n_stream_cur; ++s) {
         uint32_t cell_count;
         io.read(&cell_count, sizeof(cell_count));
 
         if (cell_count == 0) {
             // a mirrored cache must be empty here as well, or the two no longer agree cell for cell
-            if (sinfos_in && !(*sinfos_in)[s].empty()) {
+            if (seq_id == -1 && sinfos_in && !(*sinfos_in)[s].empty()) {
                 throw std::runtime_error("failed to restore kv cache: mirrored cache holds cells this one does not");
             }
             continue;
@@ -2508,10 +2532,14 @@ const slot_info_vec_t *   sinfos_in) {
 
         const uint32_t strm = seq_id == -1 ? s : seq_to_stream[seq_id];
 
+        if (seq_id != -1 && populated) {
+            throw std::runtime_error("multiple streams in single sequence state");
+        }
+        populated = true;
         slot_info sinfo;
 
         bool res = true;
-        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
+        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[strm] : nullptr);
 
         try {
             res = res && state_read_data(io, strm, cell_count, sinfo);
@@ -2525,8 +2553,11 @@ const slot_info_vec_t *   sinfos_in) {
         }
 
         if (sinfos_out) {
-            (*sinfos_out)[s] = sinfo;
+            (*sinfos_out)[strm] = sinfo;
         }
+    }
+    if (!populated && seq_id >= 0 && sinfos_in && !(*sinfos_in)[seq_to_stream[seq_id]].empty()) {
+        throw std::runtime_error("missing mirrored sequence stream");
     }
 }
 
@@ -3039,27 +3070,31 @@ void llama_kv_cache::state_read_da(
 
     uint32_t n_stream_cur;
     io.read(&n_stream_cur, sizeof(n_stream_cur));
-    if (n_stream_cur != n_stream) {
+    if (n_stream_cur == 0 || n_stream_cur > LLAMA_MAX_SEQ) {
         throw std::runtime_error("n_stream mismatch");
     }
 
-    for (uint32_t s = 0; s < n_stream; ++s) {
+    // A sequence snapshot has at most one populated source stream. Map it
+    // to the destination slot, including the mirrored attention layout.
+    bool populated = false;
+    for (uint32_t s = 0; s < n_stream_cur; ++s) {
         uint32_t cell_count;
         io.read(&cell_count, sizeof(cell_count));
 
         if (cell_count == 0) {
-            if (sinfos_in && !(*sinfos_in)[s].empty()) {
-                throw std::runtime_error("failed to restore kv cache: mirrored cache holds cells this one does not");
-            }
             continue;
         }
 
         const uint32_t strm = seq_to_stream[seq_id];
 
+        if (populated) {
+            throw std::runtime_error("multiple streams in single sequence state");
+        }
+        populated = true;
         slot_info sinfo;
         std::vector<uint32_t> kept_src;
 
-        bool res = state_read_meta_da(io, strm, cell_count, spans, sinfo, kept_src, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
+        bool res = state_read_meta_da(io, strm, cell_count, spans, sinfo, kept_src, seq_id, sinfos_in ? &(*sinfos_in)[strm] : nullptr);
 
         try {
             res = res && state_read_data_da(io, strm, cell_count, sinfo, kept_src);
@@ -3073,8 +3108,11 @@ void llama_kv_cache::state_read_da(
         }
 
         if (sinfos_out) {
-            (*sinfos_out)[s] = sinfo;
+            (*sinfos_out)[strm] = sinfo;
         }
+    }
+    if (!populated && seq_id >= 0 && sinfos_in && !(*sinfos_in)[seq_to_stream[seq_id]].empty()) {
+        throw std::runtime_error("missing mirrored sequence stream");
     }
 }
 
@@ -3090,7 +3128,9 @@ bool llama_kv_cache::state_read_meta_da(
     auto & cells = v_cells[strm];
     auto & head  = v_heads[strm];
 
-    if (cell_count > cells.size()) {
+    const bool prefix = cell_count > cells.size() && spans.size() == 1 && spans[0].p0 == 0 && spans[0].shift == 0 &&
+                        spans[0].p1 > 0 && uint32_t(spans[0].p1) <= cells.size();
+    if (cell_count > cells.size() && !prefix) {
         LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);
         return false;
     }
@@ -3101,13 +3141,21 @@ bool llama_kv_cache::state_read_meta_da(
         llama_kv_cell_ext ext;
         bool keep = false;
     };
-    std::vector<da_rec> recs(cell_count);
+    // A contiguous prefix only needs metadata for the rows being kept.
+    const uint32_t limit = prefix ? std::min(cell_count, uint32_t(spans[0].p1)) : cell_count;
+    std::vector<da_rec> recs(limit);
 
     for (uint32_t i = 0; i < cell_count; ++i) {
+        if (i == limit) {
+            const size_t stride = sizeof(llama_pos) + sizeof(uint32_t) + sizeof(llama_seq_id) +
+                                  (has_cell_ext() ? sizeof(llama_kv_cell_ext) : 0);
+            io.skip((cell_count - limit) * stride);
+            break;
+        }
         uint32_t n_seq_id;
         io.read(&recs[i].pos, sizeof(llama_pos));
         io.read(&n_seq_id, sizeof(n_seq_id));
-        if (n_seq_id != 1) {
+        if (n_seq_id != 1 || (prefix && recs[i].pos != (llama_pos) i)) {
             LLAMA_LOG_ERROR("%s: invalid seq_id-agnostic kv cell\n", __func__);
             return false;
         }

@@ -42,6 +42,7 @@ struct llama_da_span {
 };
 
 LLAMA_API size_t llama_state_seq_set_data_da(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id, const llama_da_span * spans, size_t n_spans);
+LLAMA_API bool llama_refresh_dynamic_kv_seq(llama_context * ctx, llama_seq_id seq, const uint32_t * positions, uint32_t count, uint32_t past);
 LLAMA_API size_t llama_state_seq_read_da_file(llama_context * ctx, const char * filepath, size_t offset, llama_seq_id seq_id, const llama_da_span * spans, size_t n_spans);
 
 LLAMA_API bool llama_arch_supports_mixed_batch(llm_arch arch);
@@ -163,6 +164,9 @@ LLAMA_API bool llama_batch_ext_set_pool_span_type(struct llama_batch_ext * batch
 // result of a span of the last batch, nullptr if none
 // n_embd_out pooled values, or 1 score for an option span of a decision head
 LLAMA_API float * llama_get_embeddings_pool_span(struct llama_context * ctx, int32_t span);
+
+// max spans accepted in one ubatch: 64 when pooling, 1024 for decision heads
+LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
 
 // entries packed after a shared prefix in one sequence, contexts without memory only
 // 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers

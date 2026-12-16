@@ -805,6 +805,25 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
     }
 
+    // Keep advanced disk settings out of the server command line.
+    if (ctx_arg.ex == LLAMA_EXAMPLE_SERVER) {
+        params.save_partial_prefixes = is_truthy(common_get_env("LLAMA_ARG_SAVE_PARTIAL_PREFIXES"));
+        params.cache_disk_force_read = is_truthy(common_get_env("LLAMA_ARG_CACHE_FORCE_READ"));
+        params.force_mtp_off = is_truthy(common_get_env("LLAMA_ARG_FORCE_MTP_OFF"));
+        const auto file = common_get_env("LLAMA_ARG_CACHE_FORCE_LOAD");
+        if (!file.empty()) {
+            params.cache_force_load.push_back(file);
+        }
+        const auto limit = common_get_env("LLAMA_ARG_CACHE_DISK_MAX_SIZE");
+        if (!limit.empty()) {
+            const int mib = std::stoi(limit);
+            if (mib == 0 || mib < -1) {
+                throw std::invalid_argument("LLAMA_ARG_CACHE_DISK_MAX_SIZE must be positive or -1");
+            }
+            params.cache_disk_max_size_mib = mib;
+        }
+    }
+
     // handle environment variables
     for (auto & opt : ctx_arg.options) {
         std::string value;
@@ -1704,6 +1723,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--dynamic-kv"},
+        "retain the active KV prefix and promote relevant rows from a temporary FP16 archive",
+        [](common_params & params) {
+            params.dynamic_kv = true;
+            params.match_turn_rows = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"-d", "--dyncap"}, "N",
+        string_format("maximum selected dynamic FP16 KV token rows per session, including pinned prompts, within the overall context size (default: %d = legacy history budget; requires --dynamic-kv)", params.dynamic_kv_cap),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("dynamic KV cap must be non-negative");
+            }
+            params.dynamic_kv_cap = value;
+        }
+    ).set_env("LLAMA_ARG_DYNCAP").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),
@@ -1713,87 +1750,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
-        {"--turn-prefix-dir"}, "PATH",
-        "replay relevant trusted text snapshots in F16 on each chat request (single-slot CPU)",
-        [](common_params & params, const std::string & value) {
-            if (!fs_is_directory(value)) {
-                throw std::invalid_argument("not a directory: " + value);
-            }
-            params.turn_prefix_dir = value;
-        }
-    ).set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--turn-prefix-budget"}, "N",
-        "maximum replay tokens per chat request (default: 2048)",
-        [](common_params & params, int value) {
-            if (value <= 0) {
-                throw std::invalid_argument("positive token budget required");
-            }
-            params.turn_prefix_budget = value;
-        }
-    ).set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--index-prefixes", "--save-prefixes"},
-        "save and reuse token prefixes on disk (default: disabled, requires --cache-disk PATH and the RAM prompt cache)",
-        [](common_params & params) {
-            params.save_prefixes = true;
-        }
-    ).set_env("LLAMA_ARG_SAVE_PREFIXES").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--save-partial-prefixes"},
-        "save the processed prefix of a prompt that is interrupted mid-prefill (default: disabled, used with --index-prefixes)",
-        [](common_params & params) {
-            params.save_partial_prefixes = true;
-        }
-    ).set_env("LLAMA_ARG_SAVE_PARTIAL_PREFIXES").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"-cdisk", "--cache-disk"}, "PATH",
-        "existing directory for the disk prompt cache (used with --index-prefixes)",
+        {"--cache-disk"}, "PATH",
+        "save and reuse prefix snapshots in an existing directory (requires RAM prompt cache)",
         [](common_params & params, const std::string & value) {
             if (!fs_is_directory(value)) {
                 throw std::invalid_argument("not a directory: " + value);
             }
             params.cache_disk_path = value;
+            params.save_prefixes = true;
         }
     ).set_env("LLAMA_ARG_CACHE_DISK").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--cache-disk-max-size"}, "N",
-        string_format("set the maximum size of the disk prompt cache directory in MiB, new prefixes are not saved past the limit (default: %d, -1 - no limit)", params.cache_disk_max_size_mib),
-        [](common_params & params, int value) {
-            if (value == 0 || value < -1) {
-                throw std::invalid_argument("cache-disk-max-size must be positive or -1 (no limit)");
-            }
-            params.cache_disk_max_size_mib = value;
-        }
-    ).set_env("LLAMA_ARG_CACHE_DISK_MAX_SIZE").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--per-model"},
-        "limit disk prompt-cache lookup to the active model ID's folder (default: search all compatible folders)",
-        [](common_params & params) {
-            params.cache_disk_per_model = true;
-        }
-    ).set_env("LLAMA_ARG_CACHE_DISK_PER_MODEL").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--cache-force-read"},
-        "read disk prefixes saved under another compatibility key (e.g. a different draft model); if the draft state does not apply, restore the main state and disable speculative decoding (default: disabled, used with --index-prefixes)",
-        [](common_params & params) {
-            params.cache_disk_force_read = true;
-        }
-    ).set_env("LLAMA_ARG_CACHE_FORCE_READ").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--force-mtp-off"},
-        "convert disk prefixes saved with MTP (rs_replay) on load into a non-MTP context; trailing uncommitted tokens are re-evaluated (default: disabled)",
-        [](common_params & params) {
-            params.force_mtp_off = true;
-        }
-    ).set_env("LLAMA_ARG_FORCE_MTP_OFF").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--cache-force-load"}, "FILE",
-        "load this .cache file on demand, bypassing the index, the compat key and the match guards (repeatable, used with --index-prefixes)",
-        [](common_params & params, const std::string & value) {
-            params.cache_force_load.push_back(value);
-        }
-    ).set_env("LLAMA_ARG_CACHE_FORCE_LOAD").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
@@ -1813,9 +1779,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--context-shift"},
         {"--no-context-shift"},
-        string_format("whether to use context shift on infinite text generation (default: %s)", params.ctx_shift ? "enabled" : "disabled"),
+        "deprecated and ignored (context shifting is always disabled)",
         [](common_params & params, bool value) {
-            params.ctx_shift = value;
+            params.ctx_shift = false;
+            LOG_WRN("DEPRECATED: %s is ignored because context shifting is always disabled\n", value ? "--context-shift" : "--no-context-shift");
         }
     ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_IMATRIX, LLAMA_EXAMPLE_PERPLEXITY}).set_env("LLAMA_ARG_CONTEXT_SHIFT"));
     add_opt(common_arg(
@@ -2537,6 +2504,32 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_type_v = kv_cache_type_from_str(value);
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
+    add_opt(common_arg(
+        {"--cache-type-k-swa"}, "TYPE",
+        string_format(
+            "KV cache data type for K of the sliding-window cache\n"
+            "allowed values: %s\n"
+            "(default: same as --cache-type-k)\n"
+            "no effect unless the model keeps a separate sliding-window KV cache",
+            get_all_kv_cache_types().c_str()
+        ),
+        [](common_params & params, const std::string & value) {
+            params.cache_type_k_swa = kv_cache_type_from_str(value);
+        }
+    ).set_env("LLAMA_ARG_CACHE_TYPE_K_SWA"));
+    add_opt(common_arg(
+        {"--cache-type-v-swa"}, "TYPE",
+        string_format(
+            "KV cache data type for V of the sliding-window cache\n"
+            "allowed values: %s\n"
+            "(default: same as --cache-type-v)\n"
+            "no effect unless the model keeps a separate sliding-window KV cache",
+            get_all_kv_cache_types().c_str()
+        ),
+        [](common_params & params, const std::string & value) {
+            params.cache_type_v_swa = kv_cache_type_from_str(value);
+        }
+    ).set_env("LLAMA_ARG_CACHE_TYPE_V_SWA"));
     add_opt(common_arg(
         {"--hellaswag"},
         "compute HellaSwag score over random tasks from datafile supplied with -f",
@@ -3590,10 +3583,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_AGENT"));
     add_opt(common_arg(
         {"--ui-agent"},
-        "enable agent mode in Llama Chat with nothing enabled on the server: the tools that run in the browser and MCP servers the browser reaches itself, no server tools and no MCP proxy (default: disabled)\n"
-        "note: not needed with --agent, --tools or --ui-mcp-proxy, they enable agent mode in Llama Chat too",
-        [](common_params & params) {
-            params.ui_agent = true;
+        "deprecated and ignored: Llama Chat offers the browser's tools and MCP servers on any llama-server",
+        [](common_params &) {
+            LOG_WRN("DEPRECATED: --ui-agent is ignored, Llama Chat no longer needs it\n");
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_UI_AGENT"));
     add_opt(common_arg(
@@ -3825,6 +3817,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODELS_MEMORY_MARGIN"));
     add_opt(common_arg(
+        {"--service-sock"}, "PATH",
+        "for router server, UNIX socket (ending in .sock) of the service API used by 'llama service' (default: disabled)",
+        [](common_params & params, const std::string & value) {
+            if (!string_ends_with(value, ".sock")) {
+                throw std::invalid_argument("--service-sock path must end with .sock");
+            }
+            // service.json keeps the path for clients started from any directory
+            params.service_sock = std::filesystem::absolute(value).string();
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SERVICE_SOCK"));
+    add_opt(common_arg(
         {"--models-autoload"},
         {"--no-models-autoload"},
         string_format("for router server, whether to automatically load models (default: %s)", params.models_autoload ? "enabled" : "disabled"),
@@ -3957,6 +3960,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.prefill_assistant = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PREFILL_ASSISTANT"));
+    add_opt(common_arg(
+        {"--chat-input-special"},
+        {"--no-chat-input-special"},
+        string_format("experimental: whether to parse special tokens from user input messages in chat completions, does not affect the raw /completions endpoint (default: %s)\n"
+                      "note: this is not a security feature, do not rely on it to prevent prompt injection", params.chat_input_special ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.chat_input_special = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CHAT_INPUT_SPECIAL"));
     add_opt(common_arg(
         {"-sps", "--slot-prompt-similarity"}, "SIMILARITY",
         string_format("how much the prompt of a request must match the prompt of a slot in order to use that slot (default: %.2f, 0.0 = disabled)\n", params.slot_prompt_similarity),
