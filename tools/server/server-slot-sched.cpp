@@ -1800,11 +1800,10 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
 
-    // over-limit entries are still allocated, the caller persists them on disk and drops them
-    const bool oversize = limit_size > 0 && state_size_new > limit_size;
-    if (oversize) {
-        SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, will save to disk\n",
+    if (limit_size > 0 && state_size_new > limit_size) {
+        SRV_TRC(" - prompt state size %.3f MiB exceeds RAM cache limit %.3f MiB, skipping RAM copy\n",
                 state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+        return nullptr;
     }
 
     // remove any cached prompts that are fully contained in the current prompt
@@ -1820,7 +1819,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
     }
 
-    if (limit_size > 0 && !oversize) {
+    if (limit_size > 0) {
         // make room before allocating the new vectors to avoid breaching the limit
         while (!states.empty() && size() + state_size_new > limit_size) {
             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
@@ -1862,30 +1861,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     return &states.back();
 }
 
-void server_prompt_cache::save_to_disk(server_prompt_cache_state & state, std::string * written_key) {
-    if (!disk || state.prompt.lora_changed || !are_lora_equal(state.prompt.lora, disk_lora)) {
-        return;
-    }
-
-    std::string key;
-    if (disk->save(state, &key)) {
-        // the lineage now lives under this key, later saves replace it in place
-        state.disk_from = key;
-        if (written_key) {
-            *written_key = std::move(key);
-        }
-    }
-}
-
-void server_prompt_cache::flush_to_disk() {
-    for (auto & state : states) {
-        save_to_disk(state);
-    }
-}
-
 void server_prompt_cache::pop_oldest() {
-    srv_stages().banner("33", "MAIN LOOP : RAM EVICTION - SAVE TO DISK");
-    save_to_disk(states.front());
     states.pop_front();
 }
 

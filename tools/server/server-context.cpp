@@ -360,7 +360,7 @@ struct server_slot {
     // set before prompt cache update, used for the TTFT profile line
     int64_t t_task_recv = 0;
 
-    bool prompt_save(server_prompt_cache & prompt_cache, bool persist = false) const {
+    bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
             return false;
         }
@@ -389,9 +389,6 @@ struct server_slot {
             return false;
         }
 
-        // saving replaces the disk prefix this prompt was restored from
-        cur->disk_from = disk_src;
-
         const int64_t t_ser = ggml_time_us();
         const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
@@ -402,50 +399,33 @@ struct server_slot {
             return false;
         }
 
-        // too large for the RAM cache - persist it on disk, do not keep it in RAM
-        if (prompt_cache.limit_size > 0 && cur_size > prompt_cache.limit_size) {
-            std::string key;
-            prompt_cache.spill_to_disk(*cur, &key);
-            if (!key.empty()) {
-                // the lineage continues under this key, the next save replaces it
-                disk_src = std::move(key);
-            }
-            prompt_cache.states.pop_back();
-            srv_stages().banner("33", "MAIN LOOP : PREFIX EXCEEDS RAM CACHE - SAVED TO DISK");
-        } else if (persist) {
-            // write-through, the prefix must survive without a clean shutdown
-            std::string key;
-            prompt_cache.spill_to_disk(*cur, &key);
-            if (!key.empty()) {
-                // the lineage continues under this key, the next save replaces it
-                disk_src = std::move(key);
-            }
-        }
-
+        // Generated continuations are RAM-only. A cache eviction must not persist them.
         SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
 
         return true;
     }
 
-    // A system prefix is the complete, evaluated cold-start prompt, not
-    // a chat role or message boundary. Freeze it before the first sample.
-    void save_system_anchor(server_prompt_cache & cache) const {
-        if (!cache.disk || prompt.tokens.has_mtmd ||
+    // Persist the evaluated prompt, never its generated continuation.
+    void persist_prompt(server_prompt_cache & cache, bool system_anchor = false) const {
+        if (!cache.disk ||
                 prompt.tokens.size() < server_tokens::hash_block_size ||
                 prompt.lora_changed || !are_lora_equal(prompt.lora, cache.disk_lora)) {
             return;
         }
-         llama_synchronize(ctx_tgt);
+        if (cache.on_disk_exact(prompt, &disk_src)) {
+            return;
+        }
+        llama_synchronize(ctx_tgt);
         if (ctx_dft) {
             llama_synchronize(ctx_dft);
         }
         if (llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), id) != prompt.tokens.pos_next() - 1) {
-            SLT_WRN(*this, "%s", "system anchor not fully evaluated; skipping snapshot\n");
+            SLT_WRN(*this, "%s", "prompt not fully evaluated; skipping disk snapshot\n");
             return;
         }
 
         server_prompt_cache_state state;
-        state.system_anchor = true;
+        state.system_anchor = system_anchor;
         const size_t n_tgt = llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t n_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
         try {
@@ -453,19 +433,21 @@ struct server_slot {
             state.data.main.resize(n_tgt);
             state.data.drft.resize(n_dft);
         } catch (const std::bad_alloc &) {
-            SLT_WRN(*this, "%s", "not enough RAM to serialize system anchor\n");
+            SLT_WRN(*this, "%s", "not enough RAM to serialize prompt snapshot\n");
             return;
         }
         if (!n_tgt || llama_state_seq_get_data_ext(ctx_tgt, state.data.main.data(), n_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE) != n_tgt ||
                 (ctx_dft && llama_state_seq_get_data_ext(ctx_dft, state.data.drft.data(), n_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) != n_dft)) {
-            SLT_WRN(*this, "%s", "failed to serialize system anchor\n");
+            SLT_WRN(*this, "%s", "failed to serialize prompt snapshot\n");
             return;
         }
         std::string key;
         if (cache.disk->save(state, &key)) {
             disk_src = std::move(key);
-            SLT_INF(*this, "saved cold system prefix: %zu tokens, %zu checkpoints\n",
-                    prompt.tokens.size(), prompt.checkpoints.size());
+            SLT_INF(*this, "saved %s prefix: %zu tokens, %zu checkpoints\n",
+                    system_anchor ? "cold system" : "prompt", prompt.tokens.size(), prompt.checkpoints.size());
+        } else {
+            SLT_WRN(*this, "%s", "prompt snapshot was not persisted\n");
         }
     }
 
@@ -517,7 +499,7 @@ struct server_slot {
     // not in server_slot_stats to avoid copying to every task result
     std::vector<uint64_t> n_accepted_per_pos;
 
-    std::function<void(const server_slot &)> callback_on_release;
+    std::function<void(const server_slot &, bool)> callback_on_release;
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
 
     // this is for printing timings with slot progress, not part of metrics
@@ -777,6 +759,7 @@ struct server_slot {
 
             t_last_used = ggml_time_us();
 
+            const bool interrupted_prefill = state == SLOT_STATE_PROCESSING_PROMPT;
             state = SLOT_STATE_IDLE;
 
             // do not keep context of the child slots - the parent's context is enough
@@ -794,7 +777,7 @@ struct server_slot {
 
             reset();
 
-            callback_on_release(*this);
+            callback_on_release(*this, interrupted_prefill);
         }
     }
 
@@ -1258,28 +1241,18 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
-    // keeps the prompts for the next start, the idle slots included
+    // Completed prompts are already durable. Only opt-in interrupted prefill can be saved here.
     void flush_prompt_cache() {
-        if (!prompt_cache || !prompt_cache->disk) {
+        if (!prompt_cache || !prompt_cache->disk || !params_base.save_partial_prefixes) {
             return;
         }
-
-        srv_stages().banner("31", "MAIN LOOP : SHUTDOWN - CACHE FLUSH TO DISK");
-        const int64_t t_flush = ggml_time_us();
-
         for (auto & slot : slots) {
-            if (!slot.is_processing()) {
-                slot.prompt_save(*prompt_cache);
-            } else if (params_base.save_partial_prefixes &&
-                    slot.task && slot.prompt.tokens.size() < (size_t) slot.task->n_tokens() &&
-                    slot.prompt.tokens.size() >= server_tokens::hash_block_size) {
-                // the slot is mid-prefill, its prompt is the processed prefix
-                slot.prompt_save(*prompt_cache);
+            if (slot.state == SLOT_STATE_PROCESSING_PROMPT && slot.task &&
+                    slot.task->type == SERVER_TASK_TYPE_COMPLETION && slot.task->params.cache_prompt &&
+                    !slot.task->is_stateless() && slot.prompt.tokens.size() < (size_t) slot.task->n_tokens()) {
+                slot.persist_prompt(*prompt_cache);
             }
         }
-
-        prompt_cache->flush_to_disk();
-        SRV_INF("cache flush to disk took %.2f s\n", (ggml_time_us() - t_flush) / 1000000.0);
     }
 
     void destroy() {
@@ -1751,21 +1724,13 @@ private:
 
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
-            slot.callback_on_release = [this](const server_slot & slot) {
+            slot.callback_on_release = [this](const server_slot & slot, bool interrupted_prefill) {
                 queue_tasks.pop_deferred_task(slot.id);
-
-                // persist the prefix of the finished or interrupted task, do not wait for a clean shutdown
-                const bool completed_prompt = slot.task_prev && slot.task_prev->type == SERVER_TASK_TYPE_COMPLETION &&
+                if (interrupted_prefill && params_base.save_partial_prefixes && prompt_cache &&
+                        slot.task_prev && slot.task_prev->type == SERVER_TASK_TYPE_COMPLETION &&
                         slot.task_prev->params.cache_prompt && !slot.task_prev->is_stateless() &&
-                        slot.prompt.tokens.size() >= (size_t) slot.task_prev->n_tokens();
-                if (prompt_cache && (params_base.save_partial_prefixes ||
-                        (prompt_cache->disk && (params_base.dynamic_kv || completed_prompt))) &&
-                        slot.prompt.tokens.size() >= server_tokens::hash_block_size &&
-                        slot.prompt_save(*prompt_cache, /* persist = */ true)) {
-                    prompt_cache->update();
-                    const bool partial = slot.task_prev && slot.prompt.tokens.size() < (size_t) slot.task_prev->n_tokens();
-                    srv_stages().banner("33", partial ? "MAIN LOOP : PARTIAL PREFIX SAVED (INTERRUPTED PREFILL)"
-                                                      : "MAIN LOOP : RESPONSE DONE - PREFIX SAVED");
+                        slot.prompt.tokens.size() < (size_t) slot.task_prev->n_tokens()) {
+                    slot.persist_prompt(*prompt_cache);
                 }
             };
 
@@ -5221,16 +5186,10 @@ private:
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
 
-                if (prompt_cache && prompt_cache->disk && slot.stats.n_prompt_cached == 0 &&
+                if (prompt_cache && prompt_cache->disk &&
                         slot.task->type == SERVER_TASK_TYPE_COMPLETION && slot.task->params.cache_prompt &&
                         !slot.task->is_stateless()) {
-                    slot.disk_src.clear();
-                    slot.save_system_anchor(*prompt_cache);
-                } else if (params_base.save_partial_prefixes && prompt_cache &&
-                        slot.prompt.tokens.size() >= server_tokens::hash_block_size &&
-                        slot.prompt_save(*prompt_cache, /* persist = */ true)) {
-                    prompt_cache->update();
-                    srv_stages().banner("33", "MAIN LOOP : PROMPT COMPLETE - PREFIX SAVED");
+                    slot.persist_prompt(*prompt_cache, slot.stats.n_prompt_cached == 0);
                 }
 
                 if (slot.can_speculate()) {

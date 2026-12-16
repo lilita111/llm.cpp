@@ -1,4 +1,5 @@
 import glob
+import struct
 import os
 import shutil
 import tempfile
@@ -24,6 +25,14 @@ def read_log() -> str:
 
 def cache_files() -> list[str]:
     return sorted(glob.glob(os.path.join(cache_dir, "**", "*.cache"), recursive=True))
+
+
+def cached_token_counts():
+    counts = []
+    for path in cache_files():
+        with open(path, "rb") as f:
+            counts.append(struct.unpack("<IIQ", f.read(16))[2])
+    return sorted(counts)
 
 
 def process_prompt(prompt, **kwargs):
@@ -101,11 +110,11 @@ def test_cache_disk_restart():
     suffix = [7, 8, 9] + PROMPT_B * 2
     server.start()
     process_prompt(PROMPT_A)
-    assert len(cache_files()) == 0
+    assert cached_token_counts() == [len(PROMPT_A)]
 
-    # the state of the idle slot is saved on shutdown
+    # shutdown must not create another snapshot
     server.stop()
-    assert len(cache_files()) == 1
+    assert cached_token_counts() == [len(PROMPT_A)]
 
     server.start()
     timings = process_prompt(PROMPT_A + suffix)
@@ -113,17 +122,13 @@ def test_cache_disk_restart():
     assert timings["cache_n"] == len(PROMPT_A)
     assert timings["prompt_n"] == len(suffix)
 
-    file_size = os.path.getsize(cache_files()[0])
     assert get_metric("loads_total") == 1
-    assert get_metric("load_bytes_total") == file_size
-    assert get_metric("saves_total") == 0
-    assert get_metric("files") == 1
-    assert get_metric("bytes") == file_size
+    assert get_metric("saves_total") == 1
+    assert cached_token_counts() == [len(PROMPT_A), len(PROMPT_A + suffix)]
 
     # The shorter snapshot can serve another branch when the longer one is ineligible.
     server.stop()
-    # turn 2 restored turn 1's prefix and replaced it with the extended one
-    assert len(cache_files()) == 1
+    assert cached_token_counts() == [len(PROMPT_A), len(PROMPT_A + suffix)]
 
     server.start()
     # the longer file still serves the shorter branch: PROMPT_A is its prefix
@@ -145,8 +150,8 @@ def test_cache_disk_partial_match():
     assert timings["prompt_n"] == 50
 
     server.stop()
-    # the generation restored from the disk prefix replaced it in place
-    assert len(cache_files()) == 1
+    # both completed prompt boundaries remain available
+    assert cached_token_counts() == [len(PROMPT_A), len(PROMPT_A)]
 
 
 def test_cache_disk_no_match():
@@ -164,13 +169,11 @@ def test_cache_disk_ram_first():
     server.start()
     process_prompt(PROMPT_A)
 
-    # PROMPT_A goes to the RAM cache, nothing is written while the server runs
-    process_prompt(PROMPT_B)
-    assert len(cache_files()) == 0
-
-    timings = process_prompt(PROMPT_A)
-    assert TAG_DISK_LOAD not in read_log()
-    assert timings["cache_n"] > 0
+    # Completed prompts are already durable; the live slot still wins for an extension.
+    assert cached_token_counts() == [len(PROMPT_A)]
+    timings = process_prompt(PROMPT_A + [7])
+    assert timings["cache_n"] == len(PROMPT_A)
+    assert cached_token_counts() == [len(PROMPT_A), len(PROMPT_A) + 1]
 
 
 def test_cache_disk_ram_eviction():
@@ -188,7 +191,6 @@ def test_cache_disk_ram_eviction():
     size_saved = sum(os.path.getsize(f) for f in cache_files())
     assert size_saved > 1000000
     assert get_metric("save_bytes_total") == size_saved
-    assert get_metric("loads_total") == 0
 
 
 def test_cache_disk_broken_file():
@@ -432,46 +434,30 @@ def test_cache_disk_unselected_candidate_not_kept_in_ram():
     assert " - cache state: 1 prompts," in read_log()
 
 
-def test_cache_disk_persist_after_response():
-    # with --save-partial-prefixes the prefix reaches disk right after the response, no shutdown needed
-    server.save_partial_prefixes = True
+@pytest.mark.parametrize("save_partial", [False, True])
+def test_cache_disk_persist_after_generation(save_partial):
+    # Generation, RAM eviction, and shutdown must not write a response snapshot.
+    server.save_partial_prefixes = save_partial
+    server.cache_ram = 1
+    server.n_ctx = 2048
     server.start()
-    process_prompt(PROMPT_A)
-
-    for _ in range(50):
-        if cache_files():
-            break
-        time.sleep(0.1)
-    assert len(cache_files()) == 1
-
+    first = PROMPT_A * 4
+    second = first + PROMPT_B[:50]
+    for prompt in (first, second):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt,
+            "n_predict": 4,
+            "cache_prompt": True,
+        })
+        assert res.status_code == 200
+    assert cached_token_counts() == [len(first), len(second)]
     server.stop()
+    assert cached_token_counts() == [len(first), len(second)]
+
     server.start()
-    timings = process_prompt(PROMPT_A)
+    timings = process_prompt(second + [7])
     assert TAG_DISK_LOAD in read_log()
-    assert timings["cache_n"] == len(PROMPT_A) - 1
-
-
-def test_cache_disk_persist_after_generation():
-    # every (prompt, response) pair is persisted as soon as the response completes
-    server.save_partial_prefixes = True
-    server.start()
-    res = server.make_request("POST", "/completion", data={
-        "prompt": PROMPT_A,
-        "n_predict": 4,
-        "cache_prompt": True,
-    })
-    assert res.status_code == 200
-
-    for _ in range(50):
-        if cache_files():
-            break
-        time.sleep(0.1)
-    assert len(cache_files()) >= 1
-
-    server.stop()
-    server.start()
-    timings = process_prompt(PROMPT_A)
-    assert TAG_DISK_LOAD in read_log()
+    assert timings["cache_n"] == len(second)
 
 
 def test_cache_disk_shared_quant():
@@ -560,28 +546,23 @@ def test_cache_disk_max_size_keeps_old():
     assert timings["cache_n"] >= 1900
 
 
-def test_cache_disk_update_in_place():
-    # a generation restored from a disk prefix replaces that file instead of adding a new one
-    server.save_partial_prefixes = True
+def test_cache_disk_retains_prompt_boundaries():
     server.start()
-    process_prompt(PROMPT_A)  # cold, no prefix read - new file
-    files = cache_files()
-    assert len(files) == 1
-    old_file = files[0]
+    process_prompt(PROMPT_A)
+    first = cache_files()
+    assert len(first) == 1
     server.stop()
 
     server.start()
-    process_prompt(PROMPT_A + PROMPT_B[:50])  # restored from old_file, extended - replaces it
-    files = cache_files()
-    assert len(files) == 1, files
-    assert files[0] != old_file
-    assert "replaced restored prefix" in read_log()
+    process_prompt(PROMPT_A + PROMPT_B[:50])
+    assert cached_token_counts() == [200, 250]
+    assert first[0] in cache_files()
     server.stop()
 
     server.start()
-    timings = process_prompt(PROMPT_A + PROMPT_B[:50])
+    timings = process_prompt(PROMPT_A + PROMPT_B[:50] + [7])
     assert TAG_DISK_LOAD in read_log()
-    assert timings["cache_n"] >= 240
+    assert timings["cache_n"] == 250
 
 
 def test_cache_disk_file_has_config():
@@ -762,19 +743,11 @@ def test_cache_disk_force_mtp_off_rs_seq_mismatch():
     assert timings["cache_n"] == len(PROMPT_A) - 1
 
 
-def test_cache_disk_update_chain_within_run():
-    # every save in a run replaces the previous file of the lineage, not just the first
-    server.save_partial_prefixes = True
+def test_cache_disk_prompt_boundaries_within_run():
     server.start()
     process_prompt(PROMPT_A)
-    server.stop()
-    assert len(cache_files()) == 1
-
-    server.start()
     process_prompt(PROMPT_A + PROMPT_B[:50])
-    assert len(cache_files()) == 1
     process_prompt(PROMPT_A + PROMPT_B[:80])
-    files = cache_files()
-    assert len(files) == 1, files
-    assert read_log().count("replaced restored prefix") >= 2
+    assert cached_token_counts() == [200, 250, 280]
     server.stop()
+    assert cached_token_counts() == [200, 250, 280]
