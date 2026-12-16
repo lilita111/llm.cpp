@@ -25,26 +25,39 @@ inline std::vector<server_external_turn> read(const std::string & dir, const std
         }
     }
     std::sort(files.begin(), files.end());
+    size_t incompatible = 0, local = 0, invalid = 0, over_budget = 0;
     for (const auto & file : files) {
         try {
             if (fs::file_size(file.second) > 64*1024*1024) {
+                ++invalid;
                 continue;
             }
             std::ifstream in(file.second);
             const auto data = json::parse(in);
-            if (data.at("identity") != identity || data.at("session") == session) {
+            if (data.at("identity") != identity) {
+                ++incompatible;
+                continue;
+            }
+            if (data.at("session") == session) {
+                ++local;
                 continue;
             }
             const auto n = data.at("rows").get<uint32_t>();
             auto path = file.second;
             path.replace_extension(".fp16");
-            if (n && n <= cap && fs::is_regular_file(fs::symlink_status(path))) {
+            if (!n || !fs::is_regular_file(fs::symlink_status(path))) {
+                ++invalid;
+            } else if (n > cap) {
+                ++over_budget;
+            } else {
                 result.push_back({data.at("query").get<std::string>(), data.at("answer").get<std::string>(), path.string(), n});
             }
         } catch (const std::exception &) {
-            // Ignore stale or incomplete entries.
+            ++invalid;
         }
     }
+    SRV_INF("dynamic KV: disk scan files=%zu eligible=%zu current_session=%zu incompatible=%zu invalid=%zu over_budget=%zu scan_error=%d\n",
+            files.size(), result.size(), local, incompatible, invalid, over_budget, ec.value());
     return result;
 }
 

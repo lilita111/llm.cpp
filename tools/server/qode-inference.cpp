@@ -75,6 +75,10 @@ struct engine {
                 {"args", args}, {"format", 1}
             }.dump();
         }
+        if (params.dynamic_kv) {
+            LOG_INF("native dynamic KV: response directory=%s enabled=%d\n",
+                    params.qode_response_dir.c_str(), !params.qode_response_dir.empty());
+        }
         params.sleep_idle_seconds = -1;
         params.endpoint_metrics = true;
         if (params.model_alias.empty()) params.model_alias.insert(params.model.get_name());

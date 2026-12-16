@@ -2693,11 +2693,16 @@ private:
                 !slot.task->qode_response_query.empty() && !slot.generated.text.empty() && !slot.task->is_child()) {
             const auto & task = *slot.task;
             const size_t end = std::min(slot.prompt.tokens.size(), size_t(task.n_tokens()) + size_t(slot.stats.n_gen ? slot.stats.n_gen-1 : 0));
-            if (end > size_t(task.n_tokens()) && end > task.qode_response_first &&
-                    server_qode_turns::write(params_base.qode_response_dir, params_base.qode_response_identity,
+            if (end > size_t(task.n_tokens()) && end > task.qode_response_first) {
+                if (server_qode_turns::write(params_base.qode_response_dir, params_base.qode_response_identity,
                             task.qode_response_session, task.qode_response_query, slot.generated.text,
                             slot.ctx_tgt, slot.id, task.qode_response_first, end)) {
-                SLT_INF(slot, "dynamic KV: saved response table with %zu FP16 rows\n", end-task.qode_response_first);
+                    SLT_INF(slot, "dynamic KV: saved response table with %zu FP16 rows\n", end-task.qode_response_first);
+                } else {
+                    SLT_WRN(slot, "dynamic KV: response table export failed first=%u end=%zu\n", task.qode_response_first, end);
+                }
+            } else {
+                SLT_INF(slot, "dynamic KV: export skipped: no evaluated answer rows first=%u end=%zu\n", task.qode_response_first, end);
             }
         }
         auto res = std::make_unique<server_task_result_cmpl_final>();
@@ -5848,7 +5853,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                             task.qode_response_query += "\n" + msg.tool_query + "\n" + msg.text;
                         }
                     }
-                    if (!task.qode_response_session.empty() && json_value(*chat_body, "dynamic_kv_cross_session", false)) {
+                    const bool shared = json_value(*chat_body, "dynamic_kv_cross_session", false);
+                    SRV_INF("dynamic KV: scope=%s session_present=%d local_prompt_rows=%zu\n",
+                            shared ? "shared" : "chat-only", !task.qode_response_session.empty(), ids.size());
+                    if (!task.qode_response_session.empty() && shared) {
                         external = server_qode_turns::read(params.qode_response_dir, params.qode_response_identity,
                                 task.qode_response_session, params.dynamic_kv_cap ? params.dynamic_kv_cap : params.turn_prefix_budget);
                     }
@@ -5857,6 +5865,16 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 task.matched_rows = server_match_turn_rows(rendered, ends, history, params.turn_prefix_budget,
                         &selected, true, params.dynamic_kv_cap, meta->slot_n_ctx, &pinned,
                         external, &task.qode_foreign_rows, &task.qode_response_first);
+                if (!params.qode_response_dir.empty()) {
+                    size_t foreign = 0;
+                    for (const auto & source : task.qode_foreign_rows) {
+                        foreign += source.second;
+                        SRV_DBG("dynamic KV: selected table=%s rows=%u\n", source.first.c_str(), source.second);
+                    }
+                    SRV_INF("dynamic KV: candidates=%zu selected_tables=%zu local_fp16=%zu foreign_fp16=%zu total_fp16=%zu\n",
+                            external.size(), task.qode_foreign_rows.size(), task.matched_rows.size(), foreign,
+                            task.matched_rows.size()+foreign);
+                }
                 SRV_INF("matched slots=%zu FP16 rows=%zu full prompt=%zu pinned=%zu historical=%zu dyncap=%d slot_ctx=%d\n",
                         selected, task.matched_rows.size(), ids.size(), pinned,
                         task.matched_rows.size() - pinned, params.dynamic_kv_cap, meta->slot_n_ctx);
