@@ -22,6 +22,10 @@ struct llama_turn_rows {
     std::shared_ptr<const std::vector<uint32_t>> selected;
     std::vector<ggml_fp16_t> data;
     std::vector<ggml_fp16_t> batch;
+    std::vector<ggml_fp16_t> foreign;
+    uint32_t foreign_width = 0;
+
+    size_t foreign_count() const { return foreign_width ? foreign.size()/foreign_width : 0; }
 
     bool seek(size_t pos) {
         const uint64_t offset = uint64_t(pos)*width*sizeof(ggml_fp16_t);

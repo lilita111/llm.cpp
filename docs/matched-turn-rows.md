@@ -98,3 +98,30 @@ can move between slot counts and context sizes when they fit. For plain
 full attention, an empty slot can also read a matching leading range from
 a larger snapshot. Hybrid and recurrent models need compatible state at
 the cutoff and skip snapshots that exceed the slot.
+
+## Qode native bridge only
+
+With the Qode native library and `--dynamic-kv`, the engine stores completed
+response tables in `.qode-response-tables` in its working directory. Each table
+contains original FP16 projections for the evaluated latest exchange, plus a
+small matching manifest. Entries require the same model file identity and
+runtime arguments. The manifest is published only after the binary table is
+complete; invalid sizes, layer widths and payload checksums are rejected.
+
+Native chat requests send `dynamic_kv_session` (a stable local session ID) and
+`dynamic_kv_cross_session` (a boolean). Both modes retain the existing local
+row selector. When enabled, other sessions' on-disk tables compete for the
+same historical row budget. The winners are appended to the temporary FP16
+attention input and its visibility mask, not to the quantized rolling cache
+or rendered prompt. Turning sharing off clears foreign rows; tables are
+still collected for later opt-in. No HTTP server enables this directory by
+default.
+
+This is approximate memory attention: the imported keys retain the original
+RoPE positions and previously evaluated hidden states. Only the full-attention
+layers already supported by matched rows participate. Recurrent, sliding and
+specialized sparse attention paths retain their existing behavior. Unified
+KV and LoRA configurations do not enable the native table directory. Original
+FP16 projections unavailable after a quantized prefix restore cannot be
+reconstructed. Tables contain private conversation text and model state;
+delete the directory to discard them. There is no automatic disk eviction.

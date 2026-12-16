@@ -191,6 +191,10 @@ struct server_task {
     // used by SERVER_TASK_TYPE_INFERENCE
     task_params   params;
     std::vector<uint32_t> matched_rows;
+    std::string qode_response_session;
+    std::string qode_response_query;
+    uint32_t qode_response_first = 0;
+    std::vector<std::pair<std::string, uint32_t>> qode_foreign_rows;
     server_tokens tokens;
 
     // only used by CLI, this allow tokenizing CLI inputs on server side

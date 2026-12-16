@@ -672,6 +672,8 @@ struct common_params {
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     bool dynamic_kv = false;
+    std::string qode_response_dir; // native bridge only
+    std::string qode_response_identity;
     bool match_turn_rows = false;
     int32_t turn_prefix_budget = 2048;
     int32_t dynamic_kv_cap = 0; // selected FP16 rows per sequence; 0 = legacy history budget

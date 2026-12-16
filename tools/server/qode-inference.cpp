@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <functional>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -60,6 +61,20 @@ struct engine {
         if (params.model.path.empty() || !params.model.hf_repo.empty())
             throw std::runtime_error("Specify a local GGUF with -m");
         if (params.n_parallel < 1) params.n_parallel = 1;
+        if (params.dynamic_kv && params.lora_adapters.empty() && !params.kv_unified) {
+            namespace fs = std::filesystem;
+            const auto model_path = fs::canonical(params.model.path);
+            const auto dir = fs::current_path()/".qode-response-tables";
+            fs::create_directories(dir);
+            fs::permissions(dir, fs::perms::owner_all, fs::perm_options::replace);
+            params.qode_response_dir = dir.string();
+            // Include the model file and runtime options, not the UI model alias alone.
+            params.qode_response_identity = json{
+                {"model", model_path.string()}, {"size", fs::file_size(model_path)},
+                {"mtime", fs::last_write_time(model_path).time_since_epoch().count()},
+                {"args", args}, {"format", 1}
+            }.dump();
+        }
         params.sleep_idle_seconds = -1;
         params.endpoint_metrics = true;
         if (params.model_alias.empty()) params.model_alias.insert(params.model.get_name());

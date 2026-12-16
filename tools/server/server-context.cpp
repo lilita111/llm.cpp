@@ -1,4 +1,5 @@
 #include "server-turn-rows.h"
+#include "server-qode-turns.h"
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -1752,6 +1753,9 @@ private:
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
             slot.callback_on_release = [this](const server_slot & slot) {
+                if (!params_base.qode_response_dir.empty()) {
+                    llama_import_turn_rows(slot.ctx_tgt, slot.id, {});
+                }
                 queue_tasks.pop_deferred_task(slot.id);
 
                 // persist the prefix of the finished or interrupted task, do not wait for a clean shutdown
@@ -2685,6 +2689,17 @@ private:
     }
 
     void send_final_response(server_slot & slot) {
+        if (!params_base.qode_response_dir.empty() && !slot.task->qode_response_session.empty() &&
+                !slot.task->qode_response_query.empty() && !slot.generated.text.empty() && !slot.task->is_child()) {
+            const auto & task = *slot.task;
+            const size_t end = std::min(slot.prompt.tokens.size(), size_t(task.n_tokens()) + size_t(slot.stats.n_gen ? slot.stats.n_gen-1 : 0));
+            if (end > size_t(task.n_tokens()) && end > task.qode_response_first &&
+                    server_qode_turns::write(params_base.qode_response_dir, params_base.qode_response_identity,
+                            task.qode_response_session, task.qode_response_query, slot.generated.text,
+                            slot.ctx_tgt, slot.id, task.qode_response_first, end)) {
+                SLT_INF(slot, "dynamic KV: saved response table with %zu FP16 rows\n", end-task.qode_response_first);
+            }
+        }
         auto res = std::make_unique<server_task_result_cmpl_final>();
 
         res->id      = slot.task->id;
@@ -4645,6 +4660,11 @@ private:
                             slot.release();
                             return;
                         }
+                        if (!params_base.qode_response_dir.empty()) {
+                            const auto n = llama_import_turn_rows(slot.ctx_tgt, slot.id, slot.task->qode_foreign_rows);
+                            SLT_INF(slot, "dynamic KV: imported %zu foreign FP16 rows from %zu selected response tables\n",
+                                    n, slot.task->qode_foreign_rows.size());
+                        }
                         slot.stats.n_prompt_cached    = n_past;
                         slot.stats.n_prompt_processed = 0;
 
@@ -5815,9 +5835,28 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     }
                     history.push_back({role, std::move(text), std::move(tool_query)});
                 }
+                std::vector<server_external_turn> external;
+                if (!params.qode_response_dir.empty()) {
+                    task.qode_response_session = json_value(*chat_body, "dynamic_kv_session", std::string());
+                    if (task.qode_response_session.size() > 512) {
+                        task.qode_response_session.clear();
+                    }
+                    for (const auto & msg : history) {
+                        if (msg.role == "user") {
+                            task.qode_response_query = msg.text;
+                        } else if (msg.role == "tool" || msg.role == "document") {
+                            task.qode_response_query += "\n" + msg.tool_query + "\n" + msg.text;
+                        }
+                    }
+                    if (!task.qode_response_session.empty() && json_value(*chat_body, "dynamic_kv_cross_session", false)) {
+                        external = server_qode_turns::read(params.qode_response_dir, params.qode_response_identity,
+                                task.qode_response_session, params.dynamic_kv_cap ? params.dynamic_kv_cap : params.turn_prefix_budget);
+                    }
+                }
                 size_t selected = 0, pinned = 0;
                 task.matched_rows = server_match_turn_rows(rendered, ends, history, params.turn_prefix_budget,
-                        &selected, true, params.dynamic_kv_cap, meta->slot_n_ctx, &pinned);
+                        &selected, true, params.dynamic_kv_cap, meta->slot_n_ctx, &pinned,
+                        external, &task.qode_foreign_rows, &task.qode_response_first);
                 SRV_INF("matched slots=%zu FP16 rows=%zu full prompt=%zu pinned=%zu historical=%zu dyncap=%d slot_ctx=%d\n",
                         selected, task.matched_rows.size(), ids.size(), pinned,
                         task.matched_rows.size() - pinned, params.dynamic_kv_cap, meta->slot_n_ctx);

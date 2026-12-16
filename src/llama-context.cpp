@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -4885,6 +4886,156 @@ bool llama_context::begin_prefix_turn(uint32_t count, const uint32_t * positions
         LLAMA_LOG_INFO("dynamic KV: reused=%u selected=%u restored_projection_rows=%zu slot=%d\n", past, count, restored, seq);
     }
     return true;
+}
+
+
+namespace {
+constexpr uint32_t turn_file_magic = 0x514b5631; // QKV1
+constexpr uint64_t turn_hash_init = 14695981039346656037ULL;
+
+uint64_t turn_hash(uint64_t h, const ggml_fp16_t * rows, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        h = (h ^ rows[i])*1099511628211ULL;
+    }
+    return h;
+}
+
+template<class T> bool turn_write(std::ofstream & out, T value) {
+    return bool(out.write(reinterpret_cast<const char *>(&value), sizeof(value)));
+}
+
+template<class T> bool turn_read(std::ifstream & in, T & value) {
+    return bool(in.read(reinterpret_cast<char *>(&value), sizeof(value)));
+}
+}
+
+bool llama_context::export_turn_rows(llama_seq_id seq, uint32_t first, uint32_t end, const char * path) {
+    if (!cparams.turn_rows || seq < 0 || uint32_t(seq) >= cparams.n_seq_max || first >= end || end > cparams.n_ctx_seq) {
+        return false;
+    }
+    synchronize();
+    auto & layers = *cparams.turn_rows;
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!turn_write(out, turn_file_magic) || !turn_write(out, end-first) || !turn_write(out, uint32_t(layers.size()))) {
+        return false;
+    }
+    std::vector<ggml_fp16_t> buf(32768);
+    bool any = false;
+    for (auto & layer : layers) {
+        auto & row = layer[seq];
+        const uint32_t width = row.width;
+        if (!turn_write(out, width)) {
+            return false;
+        }
+        if (!width) {
+            continue;
+        }
+        any = true;
+        if (!row.file || row.failed || end > row.cells.size() ||
+                std::any_of(row.cells.begin()+first, row.cells.begin()+end, [](int32_t cell) { return cell < 0; }) ||
+                !row.seek(first)) {
+            return false;
+        }
+        uint64_t hash = turn_hash_init;
+        for (size_t left = size_t(end-first)*width; left;) {
+            const size_t n = std::min(left, buf.size());
+            if (std::fread(buf.data(), sizeof(buf[0]), n, row.file.get()) != n ||
+                    !out.write(reinterpret_cast<const char *>(buf.data()), n*sizeof(buf[0]))) {
+                return false;
+            }
+            hash = turn_hash(hash, buf.data(), n);
+            left -= n;
+        }
+        if (!turn_write(out, hash)) {
+            return false;
+        }
+    }
+    out.close();
+    return any && bool(out);
+}
+
+size_t llama_context::import_turn_rows(llama_seq_id seq, const std::vector<std::pair<std::string, uint32_t>> & sources) {
+    if (!cparams.turn_rows || seq < 0 || uint32_t(seq) >= cparams.n_seq_max) {
+        return 0;
+    }
+    synchronize();
+    auto & layers = *cparams.turn_rows;
+    std::vector<size_t> previous;
+    for (auto & layer : layers) {
+        auto & row = layer[seq];
+        previous.push_back(row.foreign_count());
+        row.foreign.clear();
+        row.foreign_width = 0;
+    }
+    size_t total = 0;
+    if (cparams.kv_unified || model.hparams.use_alibi) {
+        if (std::any_of(previous.begin(), previous.end(), [](size_t n) { return n != 0; })) {
+            sched_need_reserve = true;
+        }
+        return 0;
+    }
+    for (const auto & source : sources) {
+        std::ifstream in(source.first, std::ios::binary);
+        uint32_t magic = 0, count = 0, n_layers = 0;
+        if (!turn_read(in, magic) || !turn_read(in, count) || !turn_read(in, n_layers) ||
+                magic != turn_file_magic || count != source.second || !count ||
+                count > cparams.n_ctx_seq-total || n_layers != layers.size()) {
+            continue;
+        }
+        std::vector<std::vector<ggml_fp16_t>> data(layers.size());
+        std::vector<uint32_t> widths(layers.size());
+        bool valid = true, any = false;
+        for (size_t i = 0; i < layers.size(); ++i) {
+            auto & width = widths[i];
+            const auto & row = layers[i][seq];
+            const uint32_t expected = i%2 ? model.hparams.n_embd_v_gqa(i/2) : model.hparams.n_embd_k_gqa(i/2);
+            if (!turn_read(in, width) || (width && (width != expected || (row.width && width != row.width))) ||
+                    (total && width != row.foreign_width)) {
+                valid = false;
+                break;
+            }
+            if (!width) {
+                continue;
+            }
+            any = true;
+            auto & buf = data[i];
+            buf.resize(size_t(count)*width);
+            uint64_t hash = 0;
+            if (!in.read(reinterpret_cast<char *>(buf.data()), buf.size()*sizeof(buf[0])) ||
+                    !turn_read(in, hash) || hash != turn_hash(turn_hash_init, buf.data(), buf.size())) {
+                valid = false;
+                break;
+            }
+        }
+        for (size_t i = 0; valid && i+1 < widths.size(); i += 2) {
+            valid = bool(widths[i]) == bool(widths[i+1]);
+        }
+        if (!valid || !any || in.peek() != std::char_traits<char>::eof()) {
+            LLAMA_LOG_WARN("dynamic KV: rejected invalid response table %s\n", source.first.c_str());
+            continue;
+        }
+        for (size_t i = 0; i < layers.size(); ++i) {
+            auto & row = layers[i][seq];
+            row.foreign_width = widths[i];
+            row.foreign.insert(row.foreign.end(), data[i].begin(), data[i].end());
+        }
+        total += count;
+    }
+    for (size_t i = 0; i < layers.size(); ++i) {
+        if (previous[i] != layers[i][seq].foreign_count()) {
+            sched_need_reserve = true;
+            break;
+        }
+    }
+    return total;
+}
+
+bool llama_export_turn_rows(llama_context * ctx, llama_seq_id seq, uint32_t first, uint32_t end, const char * path) {
+    return ctx->export_turn_rows(seq, first, end, path);
+}
+
+size_t llama_import_turn_rows(llama_context * ctx, llama_seq_id seq, const std::vector<std::pair<std::string, uint32_t>> & sources) {
+    return ctx->import_turn_rows(seq, sources);
 }
 
 bool llama_begin_matched_turn(llama_context * ctx, const uint32_t * positions, uint32_t count) {

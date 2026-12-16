@@ -43,6 +43,8 @@ struct llama_da_span {
 
 LLAMA_API size_t llama_state_seq_set_data_da(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id, const llama_da_span * spans, size_t n_spans);
 LLAMA_API bool llama_refresh_dynamic_kv_seq(llama_context * ctx, llama_seq_id seq, const uint32_t * positions, uint32_t count, uint32_t past);
+LLAMA_API bool llama_export_turn_rows(llama_context * ctx, llama_seq_id seq, uint32_t first, uint32_t end, const char * path);
+LLAMA_API size_t llama_import_turn_rows(llama_context * ctx, llama_seq_id seq, const std::vector<std::pair<std::string, uint32_t>> & sources);
 LLAMA_API size_t llama_state_seq_read_da_file(llama_context * ctx, const char * filepath, size_t offset, llama_seq_id seq_id, const llama_da_span * spans, size_t n_spans);
 
 LLAMA_API bool llama_arch_supports_mixed_batch(llm_arch arch);

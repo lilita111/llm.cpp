@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <utility>
 
 struct server_turn_message {
     std::string role;
@@ -144,18 +145,43 @@ inline std::vector<server_turn_slot> server_rank_turns(const std::vector<server_
     return slots;
 }
 
-// Translate only winning text into positions in the existing quantized sequence.
+struct server_external_turn {
+    std::string question;
+    std::string answer;
+    std::string path;
+    uint32_t rows;
+};
+
+// Translate only winning local text into positions in the existing quantized sequence.
 inline std::vector<uint32_t> server_match_turn_rows(const std::string & rendered,
         const std::vector<size_t> & ends, const std::vector<server_turn_message> & messages, size_t budget,
         size_t * selected_slots = nullptr, bool pin_current = true, size_t dynamic_cap = 0,
-        size_t context_cap = 0, size_t * pinned_rows = nullptr) {
+        size_t context_cap = 0, size_t * pinned_rows = nullptr,
+        const std::vector<server_external_turn> & external = {},
+        std::vector<std::pair<std::string, uint32_t>> * external_selected = nullptr,
+        uint32_t * latest_first = nullptr) {
     if (selected_slots) {
         *selected_slots = 0;
     }
     if (pinned_rows) {
         *pinned_rows = 0;
     }
-    const auto ranked = server_rank_turns(messages);
+    if (external_selected) {
+        external_selected->clear();
+    }
+    if (latest_first) {
+        *latest_first = uint32_t(ends.size());
+    }
+    std::vector<server_turn_message> combined;
+    if (external_selected) {
+        for (const auto & entry : external) {
+            combined.push_back({"user", entry.question});
+            combined.push_back({"assistant", entry.answer});
+        }
+    }
+    const size_t offset = combined.size();
+    combined.insert(combined.end(), messages.begin(), messages.end());
+    const auto ranked = server_rank_turns(combined);
     if (!pin_current && (ranked.empty() || (!budget && !dynamic_cap))) {
         return {};
     }
@@ -182,6 +208,9 @@ inline std::vector<uint32_t> server_match_turn_rows(const std::string & rendered
         }
         cursor = found;
         starts[i] = cursor;
+    }
+    if (latest_first && latest < starts.size() && starts[latest] != std::string::npos) {
+        *latest_first = std::upper_bound(ends.begin(), ends.end(), starts[latest])-ends.begin();
     }
     std::vector<uint32_t> positions;
     std::vector<bool> used(ends.size(), false);
@@ -217,13 +246,36 @@ inline std::vector<uint32_t> server_match_turn_rows(const std::string & rendered
     if (context_cap) {
         budget = std::min(budget, context_cap);
     }
+    size_t external_rows = 0;
+    std::set<size_t> used_external;
     for (const auto & slot : ranked) {
-        if (positions.size() == budget) {
+        if (positions.size()+external_rows >= budget) {
             break;
         }
+        if (slot.inputs.front().message < offset) {
+            const size_t index = slot.inputs.front().message/2;
+            const auto & entry = external.at(index);
+            if (!entry.rows || used_external.count(index)) {
+                continue;
+            }
+            if (entry.rows > budget-positions.size()-external_rows) {
+                continue;
+            }
+            external_selected->emplace_back(entry.path, entry.rows);
+            external_rows += entry.rows;
+            used_external.insert(index);
+            if (selected_slots) {
+                ++*selected_slots;
+            }
+            continue;
+        }
         auto ranges = slot.inputs;
-        if (slot.reply < messages.size()) {
-            ranges.push_back({slot.reply, 0, messages[slot.reply].text.size()});
+        for (auto & range : ranges) {
+            range.message -= offset;
+        }
+        if (slot.reply < combined.size() && slot.reply >= offset) {
+            const size_t reply = slot.reply-offset;
+            ranges.push_back({reply, 0, messages[reply].text.size()});
         }
         std::vector<uint32_t> extra;
         bool fits = true;
@@ -254,7 +306,7 @@ inline std::vector<uint32_t> server_match_turn_rows(const std::string & rendered
         }
         std::sort(extra.begin(), extra.end());
         extra.erase(std::unique(extra.begin(), extra.end()), extra.end());
-        if (extra.size() > budget - positions.size()) {
+        if (extra.size() > budget - positions.size() - external_rows) {
             // Drop the whole overflowing entry. A capped selection stops here,
             // rather than filling the remaining space with lower-ranked entries.
             if (dynamic_cap || (context_cap && budget == context_cap)) {

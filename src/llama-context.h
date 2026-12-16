@@ -59,6 +59,8 @@ struct llama_context {
     void sched_reserve();
 
     bool begin_prefix_turn(uint32_t count, const uint32_t * positions, uint32_t past, bool dynamic, llama_seq_id seq = 0);
+    bool export_turn_rows(llama_seq_id seq, uint32_t first, uint32_t end, const char * path);
+    size_t import_turn_rows(llama_seq_id seq, const std::vector<std::pair<std::string, uint32_t>> & sources);
     void synchronize();
 
     const llama_model   & get_model()   const;

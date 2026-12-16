@@ -3529,10 +3529,15 @@ static void turn_unpack(ggml_tensor * dst, int ith, int nth, void *) {
     const auto unpack = ggml_get_type_traits(cache->type)->to_float;
     auto * out = static_cast<ggml_fp16_t *>(dst->data);
     std::vector<float> tmp(width);
-    for (int64_t i = ith; i < cache->ne[2]*cache->ne[3]; i += nth) {
-        const size_t offset = (i/cache->ne[2])*cache->nb[3] + (i%cache->ne[2])*cache->nb[2];
-        unpack(static_cast<const char *>(cache->data) + offset, tmp.data(), width);
-        ggml_fp32_to_fp16_row(tmp.data(), out + i*width, width);
+    for (int64_t i = ith; i < dst->ne[2]*dst->ne[3]; i += nth) {
+        const int64_t pos = i%dst->ne[2];
+        if (pos < cache->ne[2]) {
+            const size_t offset = (i/dst->ne[2])*cache->nb[3] + pos*cache->nb[2];
+            unpack(static_cast<const char *>(cache->data) + offset, tmp.data(), width);
+            ggml_fp32_to_fp16_row(tmp.data(), out + i*width, width);
+        } else {
+            std::fill_n(out + i*width, width, ggml_fp16_t(0));
+        }
     }
 }
 
@@ -3571,14 +3576,58 @@ static void turn_overlay(ggml_tensor * dst, int ith, int, void * userdata) {
         }
         rows.capture(positions + start, local.data(), static_cast<const char *>(cur->data) + start*cur->nb[2],
                      cur->nb[2], local.size(), width);
-        rows.overlay(static_cast<ggml_fp16_t *>(dst->data) + (stream - first)*dst->ne[2]*width, dst->ne[2]);
+        auto * out = static_cast<ggml_fp16_t *>(dst->data) + (stream - first)*dst->ne[2]*width;
+        rows.overlay(out, cache->ne[2]);
+        if (rows.foreign_count()) {
+            GGML_ASSERT(rows.foreign_width == width && rows.foreign_count() <= size_t(dst->ne[2]-cache->ne[2]));
+            std::copy(rows.foreign.begin(), rows.foreign.end(), out + cache->ne[2]*width);
+        }
     }
+}
+
+
+static size_t turn_foreign_capacity(const std::vector<llama_turn_rows> & rows) {
+    size_t n = 0;
+    for (const auto & row : rows) {
+        n = std::max(n, row.foreign_count());
+    }
+    return n;
+}
+
+static void turn_foreign_mask(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    const auto & rows = *static_cast<std::vector<llama_turn_rows> *>(userdata);
+    const auto * src = dst->src[0];
+    const auto * cache = dst->src[1];
+    const size_t first = cache->view_offs/cache->nb[3];
+    const auto masked = ggml_fp32_to_fp16(-INFINITY);
+    for (int64_t i = ith; i < dst->ne[1]*dst->ne[3]; i += nth) {
+        const size_t stream = i/dst->ne[1];
+        const size_t query = i%dst->ne[1];
+        auto * out = static_cast<ggml_fp16_t *>(dst->data)+i*dst->ne[0];
+        const auto * in = static_cast<const char *>(src->data)+stream*src->nb[3]+query*src->nb[1];
+        std::memcpy(out, in, src->ne[0]*sizeof(*out));
+        const auto count = rows.at(first+stream).foreign_count();
+        std::fill_n(out+src->ne[0], count, ggml_fp16_t(0));
+        std::fill(out+src->ne[0]+count, out+dst->ne[0], masked);
+    }
+}
+
+static ggml_tensor * turn_extend_mask(ggml_context * ctx, ggml_tensor * mask, ggml_tensor * k,
+        std::vector<llama_turn_rows> & rows) {
+    if (k->ne[2] == mask->ne[0]) {
+        return mask;
+    }
+    GGML_ASSERT(mask->type == GGML_TYPE_F16 && mask->ne[2] == 1 && mask->ne[3] == k->ne[3]);
+    ggml_tensor * args[] = { mask, k->src[0]->src[0] };
+    return ggml_custom_4d(ctx, GGML_TYPE_F16, k->ne[2], mask->ne[1], 1, mask->ne[3],
+            args, 2, turn_foreign_mask, GGML_N_TASKS_MAX, &rows);
 }
 
 static ggml_tensor * turn_attention_input(ggml_context * ctx, ggml_tensor * cache,
         ggml_tensor * cur, ggml_tensor * idx, ggml_tensor * pos, std::vector<llama_turn_rows> & rows) {
     GGML_ASSERT(pos && cache->ne[3] <= (int64_t) rows.size());
-    auto * base = ggml_custom_4d(ctx, GGML_TYPE_F16, cache->ne[0], cache->ne[1], cache->ne[2], cache->ne[3],
+    const auto extra = turn_foreign_capacity(rows);
+    auto * base = ggml_custom_4d(ctx, GGML_TYPE_F16, cache->ne[0], cache->ne[1], cache->ne[2]+extra, cache->ne[3],
             &cache, 1, turn_unpack, GGML_N_TASKS_MAX, nullptr);
     ggml_tensor * args[] = { cur, idx, pos };
     return ggml_custom_inplace(ctx, base, args, 3, turn_overlay, 1, &rows);
@@ -3650,8 +3699,12 @@ ggml_tensor * llm_graph_context::build_attn(
         apply_turn_prefix(inp, k_cur, v_cur, k, v, il);
     }
 
-    const auto & kq_mask = inp->self_attn_mask.raw;
+    auto * kq_mask = inp->self_attn_mask.raw;
     const auto & kv_rows = inp->self_attn_mask.rows;
+    if (cparams.turn_rows && !cparams.training && turn_foreign_capacity(cparams.turn_rows->at(2*il))) {
+        GGML_ASSERT(!kv_rows && !kq_b);
+        kq_mask = turn_extend_mask(ctx0, kq_mask, k, cparams.turn_rows->at(2*il));
+    }
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
@@ -3948,6 +4001,10 @@ static ggml_tensor * build_attn_iswa_impl(
         auto & rows = *cparams.turn_rows;
         k = turn_attention_input(ctx0, k, k_cur, inp->get_k_idxs(), gctx.turn_positions, rows.at(2*il));
         v = turn_attention_input(ctx0, v, v_cur, inp->get_v_idxs(), gctx.turn_positions, rows.at(2*il + 1));
+        if (turn_foreign_capacity(rows.at(2*il))) {
+            GGML_ASSERT(!kv_rows && !bias && !bias_idxs);
+            kq_mask = turn_extend_mask(ctx0, kq_mask, k, rows.at(2*il));
+        }
     }
 
     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
