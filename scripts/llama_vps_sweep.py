@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Greedy n-dimensional llama.cpp server benchmark; Linux, stdlib only."""
-import argparse, csv, json, math, os, pathlib, shlex, shutil, signal, socket, subprocess, threading, time, urllib.request
+import argparse, csv, fcntl, json, math, os, pathlib, shlex, shutil, signal, socket, subprocess, threading, time, urllib.request
 from dataclasses import dataclass, asdict, replace
 
 P = argparse.ArgumentParser(description=__doc__)
@@ -8,8 +8,9 @@ P.add_argument('--llama', default='./build/bin/llama-server', help='llama-server
 P.add_argument('--model', default='ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M', help='HF repo[:quant]; use same quant throughout')
 P.add_argument('--out', default='./sweep-results', help='directory on inference disk')
 P.add_argument('--prompt-file', type=pathlib.Path, help='text to split into synthetic historical chat turns')
-P.add_argument('--records', type=int, default=240, help='synthetic prompt records, if no prompt file')
-P.add_argument('--predict', type=int, default=96)
+P.add_argument('--prompt-tokens', type=int, default=120, help='target formatted prompt tokens for short synthetic trials')
+P.add_argument('--records', type=int, help='override short token-targeted prompt with N synthetic historical records')
+P.add_argument('--predict', type=int, default=32)
 P.add_argument('--followups', type=int, default=3, help='weight assigned to one measured follow-up')
 P.add_argument('--startup-timeout', type=int, default=1800)
 P.add_argument('--request-timeout', type=int, default=10800)
@@ -20,7 +21,17 @@ P.add_argument('--long-prompt-file', type=pathlib.Path, help='optional longer hi
 P.add_argument('--test-mtp', action='store_true', help='after locking other axes, test native MTP draft lengths if supported by the model')
 P.add_argument('--api-key', default=os.environ.get('SWEEP_API_KEY', ''), help='if local build requires auth')
 a=P.parse_args()
-if min(a.records,a.predict,a.startup_timeout,a.request_timeout)<1 or min(a.followups,a.finalists)<0: P.error('invalid numeric arguments')
+if min(a.prompt_tokens,a.predict,a.startup_timeout,a.request_timeout)<1 or (a.records is not None and a.records<1) or min(a.followups,a.finalists)<0: P.error('invalid numeric arguments')
+# One sweep per user on this host, even across different output directories.
+lock=open(f'/tmp/llama-vps-sweep-{os.getuid()}.lock','a')
+try:
+    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+except BlockingIOError:
+    P.error('another sweep is already running (or its model process is still alive)')
+
+def stop(signum,frame):
+    raise SystemExit(f'sweep interrupted by signal {signum}')
+signal.signal(signal.SIGTERM,stop)
 exe=pathlib.Path(a.llama).expanduser().resolve()
 if not exe.is_file() or not os.access(exe,os.X_OK): P.error(f'not executable: {exe}')
 base=[str(exe)] + ([] if exe.name.startswith('llama-server') else ['serve'])
@@ -63,9 +74,12 @@ except (OSError,StopIteration,ValueError):
 def power2(value,low,high):
     return max(low,min(high,2**round(math.log2(max(1,value)))))
 
-default_b=power2(128*ram_gib,16,2048)
-default_ub=power2(32*ram_gib,8,512)
-default_cap=power2(512*ram_gib,256,8192)
+ram_per_cpu=ram_gib/cpus
+# Per CPU, at 1 GiB/CPU: 128 batch, 32 microbatch, 512 FP16 rows.
+# Scale linearly by RAM/CPU and the number of available CPUs; round and cap.
+default_b=power2(128*ram_per_cpu*cpus,16,2048)
+default_ub=power2(32*ram_per_cpu*cpus,8,512)
+default_cap=power2(512*ram_per_cpu*cpus,256,8192)
 batch_values=sorted({max(16,min(2048,default_b*2**i)) for i in [0,1,2]} | {max(16,default_b//2),max(16,default_b//4)})
 ubatch_values=sorted({max(8,min(1024,default_ub*2**i)) for i in [0,1,2]} | {max(8,default_ub//2),max(8,default_ub//4)})
 
@@ -117,9 +131,10 @@ def throughput(cold,warm):
 
 def make_prompt():
     return ('Review the following historical engineering records. Identify patterns and preserve relevant details.\n'+ '\n'.join(f'Record {i:05d}: subsystem {i%19}, observed latency {(i*37)%997} ms, checksum {i*2654435761%4294967296:08x}; inspect the memory budget, cache locality, and storage queue before selecting a corrective action.' for i in range(a.records))+'\nWrite a numbered technical summary of the records above.\n')
-prompt=a.prompt_file.read_text() if a.prompt_file else make_prompt()
+short_mode=a.prompt_file is None and a.records is None
+prompt=a.prompt_file.read_text() if a.prompt_file else (make_prompt() if a.records is not None else None)
 long_prompt=a.long_prompt_file.read_text() if a.long_prompt_file else prompt
-(root/'prompt.txt').write_text(prompt)
+if prompt is not None: (root/'prompt.txt').write_text(prompt)
 if a.long_prompt_file: (root/'long-prompt.txt').write_text(long_prompt)
 (root/'hardware.json').write_text(json.dumps({'cpus':cpus,'ram_gib':ram_gib,'ram_per_cpu':ram_gib/cpus,'baseline':asdict(Config())},indent=2)+'\n')
 for name,cmd in [('cpu',['lscpu']),('memory',['free','-h']),('mount',['findmnt','-T',str(root)]),('disks',['lsblk','-o','NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS']),('swap',['swapon','--show']),('version',[str(exe),'--version'])]:
@@ -163,6 +178,47 @@ def history(text):
     messages.append({'role':'user','content':'Write a detailed summary of the engineering records, focusing on disk I/O, cache and memory.'})
     return messages
 
+short_history=None
+def calibrated_history(port):
+    global short_history
+    if short_history is not None:
+        return short_history
+    # Calibrate once against the actual chat template and model vocabulary.
+    # Keep the exact same formatted input for all subsequent trials.
+    def candidate(n):
+        return [
+            {'role':'system','content':'You are a technical assistant.'},
+            {'role':'user','content':'A server reads model weights from storage. RAM is limited.'+(' Cache' * n)},
+            {'role':'assistant','content':'Monitor disk reads and memory pressure.'},
+            {'role':'user','content':'Explain the bottleneck and suggest a practical improvement.'}]
+    def count(messages):
+        rendered=request(port,'/apply-template',{'messages':messages},30)['prompt']
+        return len(request(port,'/tokenize',{'content':rendered,'add_special':True,'parse_special':True},30)['tokens'])
+    lo=0
+    hi=max(1,a.prompt_tokens)
+    best=candidate(0)
+    size=count(best)
+    if size>a.prompt_tokens:
+        raise RuntimeError(f'chat template and minimal messages require {size} tokens; increase --prompt-tokens')
+    while lo<=hi:
+        mid=(lo+hi)//2
+        messages=candidate(mid)
+        n=count(messages)
+        if n<=a.prompt_tokens:
+            best,size=messages,n
+            lo=mid+1
+        else:
+            hi=mid-1
+    short_history=best
+    (root/'prompt.json').write_text(json.dumps(best,indent=2)+'\n')
+    (root/'prompt-token-count.txt').write_text(str(size)+'\n')
+    print(f'Calibrated cold prompt: {size} formatted tokens (target {a.prompt_tokens})',flush=True)
+    return short_history
+
+def followup(p):
+    return p+[{'role':'assistant','content':'The bottleneck is storage latency and memory pressure.'},
+              {'role':'user','content':'Give a practical recommendation.'}]
+
 def complete(port,p):
     start=time.monotonic(); r=request(port,'/v1/chat/completions',{'messages':p,'max_tokens':a.predict,'temperature':0,'seed':42,'cache_prompt':True,'ignore_eos':True,'stream':False},a.request_timeout); wall=time.monotonic()-start
     t=r.get('timings') or {}; n=t.get('predicted_n',(r.get('usage') or {}).get('completion_tokens'))
@@ -178,7 +234,7 @@ def session(cfg,folder,tag,requests):
     (folder/(tag+'.command')).write_text(shlex.join(safe)+'\n')
     before=vm(); start=time.monotonic(); results=[]
     with (folder/(tag+'.log')).open('w') as log:
-        proc=subprocess.Popen(cmd,cwd=folder,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+        proc=subprocess.Popen(cmd,cwd=folder,stdout=log,stderr=subprocess.STDOUT,start_new_session=True,pass_fds=(lock.fileno(),))
         mon=Monitor(proc.pid)
         try:
             while True:
@@ -190,8 +246,15 @@ def session(cfg,folder,tag,requests):
                 time.sleep(0.25)
             startup=time.monotonic()-start
             for label,p in requests:
+                if p is None:
+                    p=calibrated_history(port)
+                    if label!='cold': p=followup(p)
                 metrics,raw=complete(port,p); results.append(metrics)
                 (folder/(label+'.json')).write_text(json.dumps(raw,indent=2))
+        except Exception:
+            if proc.poll()==-signal.SIGKILL:
+                raise SweepKilled('server received SIGKILL; check kernel OOM log') from None
+            raise
         finally:
             mon.finish()
             if proc.poll() is None:
@@ -200,6 +263,8 @@ def session(cfg,folder,tag,requests):
                 except subprocess.TimeoutExpired: os.killpg(proc.pid,signal.SIGKILL); proc.wait()
     after=vm(); pagesize=os.sysconf('SC_PAGE_SIZE')
     return results,{'startup_s':round(startup,3),'peak_rss_mib':round(mon.rss/1024,1),'peak_swap_mib':round(mon.swap/1024,1),'read_mib':round(mon.read/1048576,1),'major_faults':mon.maj,'system_swapin_mib':round((after.get('pswpin',0)-before.get('pswpin',0))*pagesize/1048576,1),'system_swapout_mib':round((after.get('pswpout',0)-before.get('pswpout',0))*pagesize/1048576,1)}
+
+class SweepKilled(RuntimeError): pass
 
 rows=[]; seen={}
 def save():
@@ -211,9 +276,8 @@ def run(cfg,stage,final=False):
     if not final and cfg in seen: return seen[cfg]
     folder=root/f'{len(rows)+1:03d}-{stage}'; folder.mkdir(); (folder/'prefixes').mkdir()
     p=long_prompt if final else prompt
-    p=history(p)
-    q=p+[{'role':'assistant','content':'The main bottlenecks are storage latency, cache misses and memory pressure.'},
-         {'role':'user','content':'Now give a different detailed summary focused on disk I/O, cache misses and memory pressure.'}]
+    p=history(p) if p is not None else None
+    q=followup(p) if p is not None else None
     row={'trial':folder.name,'stage':stage,**asdict(cfg),'status':'failed','score_s':None}
     print(f'[{folder.name}] {shlex.join(cfg.args())}',flush=True)
     try:
@@ -227,6 +291,9 @@ def run(cfg,stage,final=False):
             for prefix,values in [('restored',rr2[0]),('restart',mm2)]: row.update({prefix+'_'+k:v for k,v in values.items()})
             row['final_score_s']=round(row['score_s']+rr2[0]['wall_s'],3)
         row['status']='ok'; print(f'  objective={row["objective_tps"]:.3f} t/s; wall={row.get("final_score_s",row["score_s"])}s; cold={rr[0]["prompt_tps"]} t/s; gen={rr[0]["gen_tps"]} t/s; swap={mm["peak_swap_mib"]} MiB',flush=True)
+    except SweepKilled as e:
+        row['error']=str(e); print('  ABORT:',e,flush=True)
+        raise
     except Exception as e: row['error']=str(e); print('  FAILED:',e,flush=True)
     finally:
         if not a.keep_prefixes: shutil.rmtree(folder/'prefixes',ignore_errors=True)
@@ -276,6 +343,12 @@ axes={
     'checkpoint_step':lambda c:[replace(c,checkpoint_step=v) for v in [2048,4096,8192,16384]],
     'http_threads':lambda c:[replace(c,http_threads=v) for v in [1,2,4] if v<=max(1,cpus)],
 }
+if short_mode and a.prompt_tokens<=256:
+    # A short history cannot meaningfully distinguish larger FP16 budgets
+    # or multi-thousand-token checkpoint spacing. Keep hardware defaults.
+    for name in ['dyncap','checkpoints','checkpoint_step']:
+        axes.pop(name)
+    print('Short prompt: keeping dyncap and checkpoint defaults; use --records or --prompt-file for long-context tuning.',flush=True)
 if nodes>1 and '--numa' in help_text:
     axes['numa']=lambda c:[replace(c,numa=v) for v in ['default','distribute','isolate']]
 # Native MTP is a separate opt-in experiment after the main axes are locked.
