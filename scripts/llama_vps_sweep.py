@@ -101,7 +101,7 @@ print(f'Target: {cpus} CPUs, {ram_gib:.2f} GiB RAM ({ram_gib/cpus:.2f} GiB/CPU),
 @dataclass(frozen=True)
 class Config:
     t:int=cpus; tb:int=cpus; b:int=default_b; ub:int=default_ub
-    repack:bool=False
+    repack:bool=True  # fixed on; disabling repack severely degraded generation in earlier tests
     dyncap:int=default_cap
     poll:int=50; poll_batch:int=1; cpu_strict:int=0
     checkpoints:int=4; checkpoint_step:int=8192; http_threads:int=1
@@ -114,8 +114,7 @@ class Config:
                 '--threads-http',str(self.http_threads),
                 '--spec-type','draft-mtp' if self.draft else 'none']+(
                 ['--spec-draft-n-max',str(self.draft)] if self.draft else [])+(
-                ['--numa',self.numa] if self.numa!='default' else [])+(
-                ['--repack'] if self.repack else ['-nr'])
+                ['--numa',self.numa] if self.numa!='default' else [])+['--repack']
 
 def throughput(cold,warm):
     n=cold['generated']; m=a.followups*warm['generated']
@@ -334,7 +333,6 @@ def search(current, axes, measure, lookup, on_lock):
 axes={
     'b':lambda c:[replace(c,b=b) for b in batch_values if b>=c.ub],
     'ub':lambda c:[replace(c,ub=u) for u in ubatch_values if u<=c.b],
-    'repack':lambda c:[replace(c,repack=v) for v in [True,False]],
     'dyncap':lambda c:[replace(c,dyncap=v) for v in sorted({0,256,512,1024,2048,4096,default_cap})],
     'poll':lambda c:[replace(c,poll=v) for v in [0,25,50,100]],
     'poll_batch':lambda c:[replace(c,poll_batch=v) for v in [0,1]],
@@ -380,7 +378,7 @@ clean=fixed.copy()
 if '--api-key' in clean:
     i=clean.index('--api-key'); del clean[i:i+2]
 args=clean+winner.args()
-switches={'--dynamic-kv','--no-mmproj','--no-ui','--cache-prompt','--metrics','--no-cont-batching','--repack','-nr'}
+switches={'--dynamic-kv','--no-mmproj','--no-ui','--cache-prompt','--metrics','--no-cont-batching','--repack'}
 groups=[shlex.join(base)]
 i=0
 while i<len(args):
