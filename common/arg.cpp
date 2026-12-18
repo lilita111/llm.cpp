@@ -1734,6 +1734,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--quantise-sprompt"},
+        "use the full response table K/V quantization for the single system prompt tier",
+        [](common_params & params) {
+            params.quantise_sprompt = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--swa-kv"}, "N",
         "retain the most recent N KV rows at FP16 plus pinned prompts (exclusive with --dynamic-kv)",
         [](common_params & params, int value) {

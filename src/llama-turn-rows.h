@@ -27,8 +27,30 @@ struct llama_turn_rows {
     bool failed = false;
     size_t width = 0;
     std::vector<int32_t> cells;
+    std::vector<bool> archived;
     std::shared_ptr<const std::vector<uint32_t>> selected;
     std::shared_ptr<const std::vector<uint32_t>> pins;
+    std::shared_ptr<const std::vector<uint32_t>> system;
+    std::shared_ptr<const std::vector<uint32_t>> current;
+    bool quantise_system = false;
+    uint32_t qwindow = 0;
+
+    bool is_system(uint32_t p) const {
+        return system && std::binary_search(system->begin(), system->end(), p);
+    }
+    bool is_current(uint32_t p) const {
+        return current && std::binary_search(current->begin(), current->end(), p);
+    }
+    const ggml_fp16_t * fp16_row(uint32_t p, int32_t cell) const {
+        if (!selected || cell < 0 || p >= cells.size() || cells[p] != cell || !width) {
+            return nullptr;
+        }
+        const auto it = std::lower_bound(selected->begin(), selected->end(), p);
+        if (it == selected->end() || *it != p) {
+            return nullptr;
+        }
+        return data.data() + (it - selected->begin())*width;
+    }
     uint32_t swa_window = 0;
     std::vector<ggml_fp16_t> data;
     std::vector<ggml_fp16_t> batch;
@@ -58,6 +80,7 @@ struct llama_turn_rows {
         }
         dynamic = persist;
         cells.resize(std::min(past, cells.size()));
+        archived.resize(std::min(past, archived.size()));
         std::vector<ggml_fp16_t> replacement(next->size()*width);
         size_t restored = 0;
         for (size_t i = 0; i < next->size(); ++i) {
@@ -69,10 +92,11 @@ struct llama_turn_rows {
             const auto it = std::lower_bound(selected->begin(), selected->end(), pos);
             if (it != selected->end() && *it == pos) {
                 std::copy_n(data.data() + (it-selected->begin())*width, width, dst);
-            } else if (file && seek(pos) && std::fread(dst, sizeof(*dst), width, file.get()) == width) {
+            } else if (file && pos < archived.size() && archived[pos] && seek(pos) &&
+                    std::fread(dst, sizeof(*dst), width, file.get()) == width) {
                 ++restored;
             } else {
-                if (file) {
+                if (file && pos < archived.size() && archived[pos]) {
                     fail();
                 }
                 cells[pos] = -1;
@@ -97,7 +121,9 @@ struct llama_turn_rows {
             *next = *pins;
         }
         for (uint32_t p = first; p <= last; ++p) {
-            next->push_back(p);
+            if (!quantise_system || !is_system(p)) {
+                next->push_back(p);
+            }
         }
         std::sort(next->begin(), next->end());
         next->erase(std::unique(next->begin(), next->end()), next->end());
@@ -119,6 +145,13 @@ struct llama_turn_rows {
                 cells.resize(size_t(p)+1, -1);
             }
             cells[p] = int32_t(idx[i]);
+            if (archived.size() <= p) {
+                archived.resize(size_t(p)+1, false);
+            }
+            archived[p] = false;
+            if (quantise_system && is_system(p)) {
+                continue;
+            }
             auto * row = batch.data() + i*width;
             ggml_fp32_to_fp16_row(reinterpret_cast<const float *>(src + i*stride), row, width);
             const auto it = std::lower_bound(selected->begin(), selected->end(), p);
@@ -129,12 +162,17 @@ struct llama_turn_rows {
         if (!dynamic || failed) {
             return;
         }
-        if (!file) {
-            file.reset(std::tmpfile());
-        }
         for (size_t i = 0; i < count;) {
+            // System rows are either pinned in memory or quantized by policy, never archived.
+            if (is_system(pos[i])) {
+                ++i;
+                continue;
+            }
+            if (!file) {
+                file.reset(std::tmpfile());
+            }
             size_t j = i + 1;
-            while (j < count && pos[j] == pos[j-1] + 1) {
+            while (j < count && pos[j] == pos[j-1] + 1 && !is_system(pos[j])) {
                 ++j;
             }
             const size_t len = width*(j-i);
@@ -142,6 +180,9 @@ struct llama_turn_rows {
                     std::fwrite(batch.data() + i*width, sizeof(ggml_fp16_t), len, file.get()) != len) {
                 fail();
                 return;
+            }
+            for (size_t a = i; a < j; ++a) {
+                archived[pos[a]] = true;
             }
             i = j;
         }
@@ -156,3 +197,50 @@ struct llama_turn_rows {
         }
     }
 };
+
+
+// Each code identifies a source cell and precision. The quantized pinned code
+// bypasses the optional response window. FP16 matches are additional history rows.
+inline std::vector<int32_t> llama_partitioned_kv_plan(
+        const int32_t * positions, int32_t n_cells, size_t capacity,
+        const llama_turn_rows & k, const llama_turn_rows & v) {
+    std::vector<int32_t> ordered;
+    for (int32_t c = 0; c < n_cells; ++c) {
+        if (positions[c] >= 0) {
+            ordered.push_back(c);
+        }
+    }
+    std::sort(ordered.begin(), ordered.end(), [&](int32_t a, int32_t b) {
+        return positions[a] < positions[b];
+    });
+    std::vector<int32_t> system, response, matched, current;
+    for (int32_t c : ordered) {
+        const uint32_t p = positions[c];
+        const bool fp16 = k.fp16_row(p, c) && v.fp16_row(p, c);
+        if (k.is_system(p)) {
+            // An exclusive FP16 system cell has no quantized payload to fall back to.
+            GGML_ASSERT(k.quantise_system || fp16);
+            system.push_back((k.quantise_system ? 2*n_cells : n_cells) + c);
+        } else if (k.is_current(p)) {
+            current.push_back((fp16 ? n_cells : 2*n_cells) + c);
+        } else {
+            response.push_back(c);
+            if (fp16) {
+                matched.push_back(n_cells + c);
+            }
+        }
+    }
+    // Mandatory rows and the response table always fit. Extra history is bounded.
+    const size_t base = system.size() + response.size() + current.size();
+    GGML_ASSERT(base <= capacity);
+    if (matched.size() > capacity - base) {
+        matched.resize(capacity - base);
+    }
+    std::vector<int32_t> result;
+    result.reserve(capacity);
+    for (const auto * tier : {&system, &response, &matched, &current}) {
+        result.insert(result.end(), tier->begin(), tier->end());
+    }
+    result.resize(capacity, -1);
+    return result;
+}

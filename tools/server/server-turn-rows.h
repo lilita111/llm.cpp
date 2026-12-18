@@ -148,7 +148,15 @@ inline std::vector<server_turn_slot> server_rank_turns(const std::vector<server_
 inline std::vector<uint32_t> server_match_turn_rows(const std::string & rendered,
         const std::vector<size_t> & ends, const std::vector<server_turn_message> & messages, size_t budget,
         size_t * selected_slots = nullptr, bool pin_current = true, size_t dynamic_cap = 0,
-        size_t context_cap = 0, size_t * pinned_rows = nullptr) {
+        size_t context_cap = 0, size_t * pinned_rows = nullptr,
+        std::vector<uint32_t> * system_rows = nullptr, std::vector<uint32_t> * current_rows = nullptr,
+        bool quantise_system = false) {
+    if (system_rows) {
+        system_rows->clear();
+    }
+    if (current_rows) {
+        current_rows->clear();
+    }
     if (selected_slots) {
         *selected_slots = 0;
     }
@@ -172,7 +180,8 @@ inline std::vector<uint32_t> server_match_turn_rows(const std::string & rendered
         }
         const auto found = cursor < text.size() ? std::string::npos : rendered.rfind(text, cursor-text.size());
         if (found == std::string::npos) {
-            if ((dynamic_cap || context_cap) && pin_current && (i == latest || messages[i].role == "system" || messages[i].role == "developer")) {
+            if ((dynamic_cap || context_cap) && pin_current && (i == latest || messages[i].role == "system" || messages[i].role == "developer" ||
+                    (current_rows && i > latest && (messages[i].role == "tool" || messages[i].role == "document")))) {
                 throw std::invalid_argument("cannot locate mandatory FP16 prompt in rendered tokens");
             }
             if (i == latest) {
@@ -187,22 +196,31 @@ inline std::vector<uint32_t> server_match_turn_rows(const std::string & rendered
     std::vector<bool> used(ends.size(), false);
     if (pin_current) {
         for (size_t i = 0; i < messages.size(); ++i) {
-            if (starts[i] == std::string::npos ||
-                    (i != latest && messages[i].role != "system" && messages[i].role != "developer")) {
+            const bool is_system = messages[i].role == "system" || messages[i].role == "developer";
+            const bool is_current = i == latest || (current_rows && i > latest &&
+                    (messages[i].role == "tool" || messages[i].role == "document"));
+            if (starts[i] == std::string::npos || (!is_system && !is_current)) {
                 continue;
             }
             const size_t end = starts[i] + messages[i].text.size();
             const size_t first = std::upper_bound(ends.begin(), ends.end(), starts[i]) - ends.begin();
             for (size_t j = first; j < ends.size() && (!j || ends[j-1] < end); ++j) {
                 if (!used[j]) {
-                    positions.push_back(j);
+                    if (is_system && system_rows) {
+                        system_rows->push_back(j);
+                    } else if (is_current && current_rows) {
+                        current_rows->push_back(j);
+                    }
+                    if (!is_system || !quantise_system) {
+                        positions.push_back(j);
+                    }
                     used[j] = true;
                 }
             }
         }
     }
-    // Pinned instructions occupy part of the selected FP16 bank. The rolling
-    // quantized sequence is canonical: an overlay does not add logical tokens.
+    // The mandatory FP16 bank excludes system rows when quantise_system is set.
+    // System and current roles cannot become historical matches.
     if (pinned_rows) {
         *pinned_rows = positions.size();
     }

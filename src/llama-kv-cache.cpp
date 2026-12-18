@@ -1746,7 +1746,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     const int64_t n_tps    = args.n_tps;
 
     const int32_t * rows_all = args.rows;
-    const uint32_t qwindow = causal && !swa && args.cparams && args.cparams->swa_qkv ?
+    const uint32_t qwindow = causal && !swa && args.cparams && !args.cparams->partitioned_kv && args.cparams->swa_qkv ?
             std::max(args.cparams->swa_qkv, args.cparams->swa_kv) : 0;
     const uint32_t mask_window = std::max(n_swa, qwindow);
     const bool reuse_mask = !alibi;
@@ -1983,6 +1983,18 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
 
         // n_tps == n_tokens_per_stream
         const int64_t n_tps = n_tokens/n_stream;
+
+        if (attn_mask.cell_positions && attn_mask.cell_positions->buffer) {
+            GGML_ASSERT(!rows && ggml_backend_buffer_is_host(attn_mask.cell_positions->buffer));
+            auto * positions = static_cast<int32_t *>(attn_mask.cell_positions->data);
+            for (int64_t s = 0; s < n_stream; ++s) {
+                const auto seq = ubatch->seq_id[s*n_tps][0];
+                const auto & cells = v_cells.at(seq_to_stream[seq]);
+                for (int64_t c = 0; c < n_kv; ++c) {
+                    positions[s*n_kv + c] = !cells.is_empty(c) && cells.seq_has(c, seq) ? cells.pos_get(c) : -1;
+                }
+            }
+        }
 
         // see llama_non_causal_type
         // only the SWA cache (or the SWA layers of a single cache) become non-causal

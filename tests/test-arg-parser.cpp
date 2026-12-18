@@ -26,8 +26,8 @@ static void test(void) {
             return common_params_parse(args.size(), args.data(), p, LLAMA_EXAMPLE_SERVER);
         };
         common_params dynamic, sliding, conflict_a, conflict_b, invalid;
-        assert(parse({"server", "--dynamic-kv", "--swa-qkv", "8192"}, dynamic));
-        assert(dynamic.dynamic_kv && !dynamic.swa_kv && dynamic.swa_qkv == 8192);
+        assert(parse({"server", "--dynamic-kv", "--swa-qkv", "8192", "--quantise-sprompt"}, dynamic));
+        assert(dynamic.dynamic_kv && !dynamic.swa_kv && dynamic.swa_qkv == 8192 && dynamic.quantise_sprompt);
         assert(parse({"server", "--swa-kv", "512", "--dynamic-qkv", "4096"}, sliding));
         assert(sliding.dynamic_kv && sliding.swa_kv == 512 && sliding.swa_qkv == 4096);
         assert(!parse({"server", "--dynamic-kv", "--swa-kv", "512"}, conflict_a));

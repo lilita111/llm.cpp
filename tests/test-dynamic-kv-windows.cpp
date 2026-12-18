@@ -85,5 +85,69 @@ int main() {
 
     rows.refresh(rows.pins, 0, true);
     GGML_ASSERT(rows.cells.empty() && !rows.file);
-    std::puts("dynamic KV compaction pins, rolling FP16, and quantized visibility: PASS");
+    // The partition contains a single system row, the full quantized historical
+    // table, extra FP16 matched history, and a single current input row.
+    {
+        llama_turn_rows k, v;
+        const auto sys = std::make_shared<const std::vector<uint32_t>>(std::vector<uint32_t>{0});
+        const auto active = std::make_shared<const std::vector<uint32_t>>(std::vector<uint32_t>{4});
+        const auto chosen = std::make_shared<const std::vector<uint32_t>>(std::vector<uint32_t>{0, 2, 4});
+        for (auto * r : {&k, &v}) {
+            r->system = sys;
+            r->current = active;
+            r->refresh(chosen, 0, true);
+            r->capture(positions, cells, reinterpret_cast<const char *>(values), sizeof(float), 5, 1);
+            GGML_ASSERT(!r->archived[0] && r->archived[2]);
+        }
+        const int32_t physical[] = {1, 0, 3, 2, 4};
+        const std::vector<int32_t> fp_plan = {6, 0, 3, 2, 8, 9, -1};
+        GGML_ASSERT(llama_partitioned_kv_plan(physical, 5, 7, k, v) == fp_plan);
+        for (auto * r : {&k, &v}) {
+            GGML_ASSERT(r->refresh(chosen, 5, true) == 0);
+            GGML_ASSERT(*r->fp16_row(0, 1) == expected[0] && !r->archived[0]);
+        }
+        k.quantise_system = v.quantise_system = true;
+        const std::vector<int32_t> q_plan = {11, 0, 3, 2, 8, 9, -1};
+        GGML_ASSERT(llama_partitioned_kv_plan(physical, 5, 7, k, v) == q_plan);
+        // A partial archive loss cannot introduce a second quantized copy of the match.
+        v.cells[2] = -1;
+        GGML_ASSERT(llama_partitioned_kv_plan(physical, 5, 7, k, v) ==
+                std::vector<int32_t>({11, 0, 3, 2, 9, -1, -1}));
+        // Quantized system mode can use the backing snapshot without any FP16 rows.
+        llama_turn_rows cold_k, cold_v;
+        cold_k.quantise_system = cold_v.quantise_system = true;
+        cold_k.system = cold_v.system = sys;
+        cold_k.current = cold_v.current = active;
+        GGML_ASSERT(llama_partitioned_kv_plan(physical, 5, 7, cold_k, cold_v) ==
+                std::vector<int32_t>({11, 0, 3, 2, 14, -1, -1}));
+    }
+    {
+        std::vector<server_turn_message> turns = {
+            {"system", "sys"}, {"user", "old"}, {"assistant", "reply"},
+            {"user", "old"}, {"tool", "tool output"},
+        };
+        std::string rendered;
+        std::vector<size_t> ends;
+        for (const auto & turn : turns) {
+            rendered += "|" + turn.text;
+        }
+        for (size_t i = 1; i <= rendered.size(); ++i) {
+            ends.push_back(i);
+        }
+        std::vector<uint32_t> sys, active;
+        auto select = [&](bool quantise) {
+            return server_match_turn_rows(rendered, ends, turns, 128, nullptr, true, 0,
+                    128, nullptr, &sys, &active, quantise);
+        };
+        const auto fp = select(false);
+        GGML_ASSERT(sys.size() == 3 && active.size() == 14);
+        GGML_ASSERT(std::includes(fp.begin(), fp.end(), sys.begin(), sys.end()));
+        GGML_ASSERT(std::includes(fp.begin(), fp.end(), active.begin(), active.end()));
+        const auto quant = select(true);
+        for (const auto p : sys) {
+            GGML_ASSERT(!std::binary_search(quant.begin(), quant.end(), p));
+        }
+        GGML_ASSERT(std::includes(quant.begin(), quant.end(), active.begin(), active.end()));
+    }
+    std::puts("dynamic KV compaction pins, rolling FP16, quantized visibility, and four-tier layout: PASS");
 }

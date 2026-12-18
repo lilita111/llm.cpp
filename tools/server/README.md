@@ -171,6 +171,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `-cram, --cache-ram N` | set the maximum cache size in MiB (default: 8192, 0 for decision models, -1 - no limit, 0 - disable)[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)<br/>(env: LLAMA_ARG_CACHE_RAM) |
 | `--dynamic-kv` | Match FP16 rows over quantized CPU history. See [requirements](../../docs/matched-turn-rows.md). |
 | `--swa-kv N` | Recent N FP16 rows plus pinned prompts; mutually exclusive with `--dynamic-kv`. |
+| `--quantise-sprompt` | Use the independently configured K and V cache types for the single system-prompt tier (default: FP16). Requires either mixed-precision policy. |
 | `--swa-qkv N, --dynamic-qkv N` | Optional quantized attention window for either FP16 policy; 0 = full history (default). This does not evict storage. |
 | `--cache-disk PATH` | Save and reuse prefix snapshots in an existing directory with RAM caching enabled (env LLAMA_ARG_CACHE_DISK). |
 | `-kvu, --kv-unified, -no-kvu, --no-kv-unified` | use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)<br/>(env: LLAMA_ARG_KV_UNIFIED) |
@@ -365,7 +366,7 @@ Use an existing private directory and keep the RAM prompt cache enabled.
 llama-server -m model.gguf --cache-disk /path/to/cache
 ```
 
-Add `--dynamic-kv` on a [compatible CPU configuration](../../docs/matched-turn-rows.md) to persist the shared sequence on release, including interrupted prefills. Disk snapshots contain quantized state and checkpoints. The temporary FP16 archive belongs to the live sequence only. After a full restore, previously processed rows use the quantized base until recomputed.
+Add `--dynamic-kv` on a [compatible CPU configuration](../../docs/matched-turn-rows.md) to persist the shared sequence on release, including interrupted prefills. Disk snapshots contain quantized state, checkpoints and the exclusive FP16 system tier when enabled. The temporary historical FP16 archive belongs to the live sequence only. Other restored rows use the quantized base until recomputed.
 
 - **Saving:** Ordinary disk mode writes on RAM eviction, sleep and shutdown. Set `LLAMA_ARG_SAVE_PARTIAL_PREFIXES=1` for additional prefill and release saves.
 - **Loading:** for each request, the saved prompt that shares the longest prefix with it is loaded, if it shares more than the slot and the RAM cache do. It does not need to be a full prefix: the state is cut where the prompts differ. Context checkpoints are saved too.

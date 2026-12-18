@@ -394,6 +394,7 @@ public:
 struct llm_attn_mask {
     ggml_tensor * raw  = nullptr;
     ggml_tensor * rows = nullptr; // I32 [n_kv_rows, n_slices]
+    ggml_tensor * cell_positions = nullptr; // I32 [n_kv, n_stream] for partitioned KV
     uint32_t      n_kv = 0;
 
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)

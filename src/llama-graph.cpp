@@ -1,4 +1,5 @@
 #include "llama-graph.h"
+#include "ggml-cpu.h"
 
 #include "llama-impl.h"
 #include "llama-model.h"
@@ -74,7 +75,7 @@ static bool can_reuse_attn_mask(
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams) {
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_kv_rows = !cparams.partitioned_kv && cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
     const auto     n_tokens  = ubatch.n_tokens;
 
@@ -111,11 +112,17 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
     attn_mask.n_kv = mctx->get_n_kv();
 
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_kv_rows = !cparams.partitioned_kv && cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
         attn_mask.raw = build_attn_inp_kq_mask(ctx, mctx, ubatch, cparams);
+        if (cparams.partitioned_kv) {
+            attn_mask.cell_positions = ggml_new_tensor_2d(ctx, GGML_TYPE_I32,
+                    attn_mask.raw->ne[0], attn_mask.raw->ne[3]);
+            ggml_set_input(attn_mask.cell_positions);
+            ggml_set_name(attn_mask.cell_positions, "partitioned_kv_cell_positions");
+        }
     } else {
         const uint32_t n_slices = llama_kv_cache::get_n_kv_slices(ubatch);
 
@@ -3598,6 +3605,159 @@ static ggml_tensor * turn_attention_input(ggml_context * ctx, ggml_tensor * cach
     return ggml_custom_inplace(ctx, base, args, 3, turn_overlay, 1, &rows);
 }
 
+// Write only quantized history/current rows into the backing cache. System FP16 rows have separate storage.
+static void turn_capture_partition(ggml_tensor * dst, int ith, int, void * userdata) {
+    if (ith != 0) {
+        return;
+    }
+    auto & slots = *static_cast<std::vector<llama_turn_rows> *>(userdata);
+    const auto * cache = dst->src[0];
+    const auto * cur = dst->src[1];
+    const auto * idx = dst->src[2];
+    const auto * pos = dst->src[3];
+    const int64_t width = cache->ne[0]*cache->ne[1];
+    const int64_t capacity = cache->nb[3]/cache->nb[2];
+    const auto * ids = static_cast<const int64_t *>(idx->data);
+    const auto * positions = static_cast<const int32_t *>(pos->data);
+    GGML_ASSERT(idx->type == GGML_TYPE_I64 && pos->type == GGML_TYPE_I32);
+    GGML_ASSERT(cur->type == GGML_TYPE_F32 && cur->ne[0]*cur->ne[1] == width);
+    GGML_ASSERT(cur->nb[1] == sizeof(float)*cur->ne[0] && cur->ne[2] == idx->ne[0]);
+    std::vector<int64_t> local;
+    for (int64_t i = 0; i < idx->ne[0];) {
+        const int64_t stream = ids[i]/capacity;
+        GGML_ASSERT(stream >= 0 && size_t(stream) < slots.size());
+        local.clear();
+        const auto start = i;
+        while (i < idx->ne[0] && ids[i]/capacity == stream) {
+            local.push_back(ids[i++] % capacity);
+        }
+        auto & rows = slots[stream];
+        const int64_t first = cache->view_offs/cache->nb[3];
+        GGML_ASSERT(stream >= first && stream < first + cache->ne[3]);
+        const auto quantize = ggml_get_type_traits_cpu(cache->type)->from_float;
+        const size_t row_bytes = ggml_row_size(cache->type, width);
+        for (size_t j = 0; j < local.size(); ++j) {
+            auto * dest = static_cast<char *>(cache->data) + (stream - first)*cache->nb[3] + local[j]*cache->nb[2];
+            const uint32_t p = positions[start + j];
+            if (!rows.quantise_system && rows.is_system(p)) {
+                // Clear an old cell rather than writing a second representation of the system.
+                std::memset(dest, 0, row_bytes);
+            } else {
+                quantize(reinterpret_cast<const float *>(static_cast<const char *>(cur->data) +
+                        (start + j)*cur->nb[2]), dest, width);
+            }
+        }
+        if (rows.selected) {
+            rows.slide(positions + start, local.size());
+            rows.capture(positions + start, local.data(), static_cast<const char *>(cur->data) + start*cur->nb[2],
+                         cur->nb[2], local.size(), width);
+        }
+    }
+}
+
+static void turn_build_plan(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    const auto * cache = dst->src[0]->src[0];
+    const auto * positions = dst->src[2];
+    auto * rows = static_cast<std::vector<llama_turn_rows> *>(userdata);
+    const int64_t first = cache->view_offs/cache->nb[3];
+    const int64_t n_cells = cache->ne[2];
+    const auto * p = static_cast<const int32_t *>(positions->data);
+    auto * out = static_cast<int32_t *>(dst->data);
+    for (int64_t s = ith; s < cache->ne[3]; s += nth) {
+        const auto plan = llama_partitioned_kv_plan(p + s*n_cells, n_cells, dst->ne[0],
+                rows[0].at(first + s), rows[1].at(first + s));
+        std::copy(plan.begin(), plan.end(), out + s*dst->ne[0]);
+    }
+}
+
+static void turn_pack_projection(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    const auto * cache = dst->src[0]->src[0];
+    const auto * plan = dst->src[1];
+    const auto * positions = dst->src[2];
+    const auto & slots = *static_cast<std::vector<llama_turn_rows> *>(userdata);
+    const auto * codes = static_cast<const int32_t *>(plan->data);
+    const auto * p = static_cast<const int32_t *>(positions->data);
+    const int64_t n_cells = cache->ne[2];
+    const int64_t first = cache->view_offs/cache->nb[3];
+    const int64_t width = cache->ne[0]*cache->ne[1];
+    const auto unpack = ggml_get_type_traits(cache->type)->to_float;
+    auto * out = static_cast<ggml_fp16_t *>(dst->data);
+    std::vector<float> tmp(width);
+    for (int64_t i = ith; i < dst->ne[2]*dst->ne[3]; i += nth) {
+        const int64_t s = i/dst->ne[2];
+        const int32_t code = codes[i];
+        auto * row = out + i*width;
+        if (code < 0) {
+            std::fill_n(row, width, ggml_fp16_t{});
+            continue;
+        }
+        const int32_t c = code % n_cells;
+        if (code/n_cells == 1) {
+            const auto * fp = slots.at(first + s).fp16_row(p[s*n_cells + c], c);
+            GGML_ASSERT(fp);
+            std::copy_n(fp, width, row);
+        } else {
+            unpack(static_cast<const char *>(cache->data) + s*cache->nb[3] + c*cache->nb[2], tmp.data(), width);
+            ggml_fp32_to_fp16_row(tmp.data(), row, width);
+        }
+    }
+}
+
+static void turn_pack_mask(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    const auto * mask = dst->src[0];
+    const auto * plan = dst->src[1];
+    const auto * cells = dst->src[2];
+    const auto * queries = dst->src[3];
+    const auto * cache = dst->src[4]->src[0];
+    const auto & slots = *static_cast<std::vector<llama_turn_rows> *>(userdata);
+    const auto * src = static_cast<const ggml_fp16_t *>(mask->data);
+    const auto * codes = static_cast<const int32_t *>(plan->data);
+    const auto * p = static_cast<const int32_t *>(cells->data);
+    const auto * q = static_cast<const int32_t *>(queries->data);
+    auto * out = static_cast<ggml_fp16_t *>(dst->data);
+    const int64_t n_cells = mask->ne[0];
+    const int64_t first = cache->view_offs/cache->nb[3];
+    const int64_t n_query = mask->ne[1];
+    const ggml_fp16_t blocked = ggml_fp32_to_fp16(-INFINITY);
+    GGML_ASSERT(mask->type == GGML_TYPE_F16);
+    for (int64_t i = ith; i < n_query*mask->ne[3]; i += nth) {
+        const int64_t s = i/n_query;
+        const auto window = slots.at(first + s).qwindow;
+        for (int64_t j = 0; j < dst->ne[0]; ++j) {
+            const int32_t code = codes[s*dst->ne[0] + j];
+            const int32_t c = code < 0 ? 0 : code % n_cells;
+            const bool visible = code >= 0 && (code/n_cells != 0 ||
+                    llama_turn_row_visible(p[s*n_cells + c], q[i], window, nullptr));
+            out[i*dst->ne[0] + j] = visible ? src[i*n_cells + c] : blocked;
+        }
+    }
+}
+
+static void turn_partitioned_input(ggml_context * ctx, ggml_tensor * & k, ggml_tensor * & v,
+        ggml_tensor * & mask, const llm_attn_mask & attn_mask, ggml_tensor * k_cur, ggml_tensor * v_cur,
+        ggml_tensor * k_idx, ggml_tensor * v_idx, ggml_tensor * pos,
+        std::vector<llama_turn_rows> * rows, uint32_t extra_cap) {
+    GGML_ASSERT(attn_mask.cell_positions && !attn_mask.rows && pos);
+    GGML_ASSERT(k->ne[2] == v->ne[2] && k->ne[3] == v->ne[3]);
+    const int64_t capacity = k->ne[2] + std::min<int64_t>(extra_cap, k->ne[2]);
+    ggml_tensor * k_args[] = {k_cur, k_idx, pos};
+    ggml_tensor * v_args[] = {v_cur, v_idx, pos};
+    auto * kc = ggml_custom_inplace(ctx, k, k_args, 3, turn_capture_partition, 1, rows);
+    auto * vc = ggml_custom_inplace(ctx, v, v_args, 3, turn_capture_partition, 1, rows + 1);
+    ggml_tensor * plan_args[] = {kc, vc, attn_mask.cell_positions};
+    auto * plan = ggml_custom_4d(ctx, GGML_TYPE_I32, capacity, k->ne[3], 1, 1,
+            plan_args, 3, turn_build_plan, GGML_N_TASKS_MAX, rows);
+    ggml_tensor * pack_k_args[] = {kc, plan, attn_mask.cell_positions};
+    ggml_tensor * pack_v_args[] = {vc, plan, attn_mask.cell_positions};
+    k = ggml_custom_4d(ctx, GGML_TYPE_F16, k->ne[0], k->ne[1], capacity, k->ne[3],
+            pack_k_args, 3, turn_pack_projection, GGML_N_TASKS_MAX, rows);
+    v = ggml_custom_4d(ctx, GGML_TYPE_F16, v->ne[0], v->ne[1], capacity, v->ne[3],
+            pack_v_args, 3, turn_pack_projection, GGML_N_TASKS_MAX, rows + 1);
+    ggml_tensor * mask_args[] = {mask, plan, attn_mask.cell_positions, pos, kc};
+    mask = ggml_custom_4d(ctx, GGML_TYPE_F16, capacity, mask->ne[1], 1, mask->ne[3],
+            mask_args, 5, turn_pack_mask, GGML_N_TASKS_MAX, rows);
+}
+
 void llm_graph_context::apply_turn_prefix(llm_graph_input_attn_kv * inp, ggml_tensor * k_cur, ggml_tensor * v_cur,
             ggml_tensor * & k, ggml_tensor * & v, int il) const {
     if (cparams.turn_rows) {
@@ -3651,7 +3811,7 @@ ggml_tensor * llm_graph_context::build_attn(
         k = k_cur;
         v = v_cur;
     } else {
-        {
+        if (!cparams.partitioned_kv) {
             const auto & k_idxs = inp->get_k_idxs();
             const auto & v_idxs = inp->get_v_idxs();
 
@@ -3661,10 +3821,18 @@ ggml_tensor * llm_graph_context::build_attn(
 
         k = mctx_cur->get_k(ctx0, il);
         v = mctx_cur->get_v(ctx0, il);
-        apply_turn_prefix(inp, k_cur, v_cur, k, v, il);
+        if (!cparams.partitioned_kv) {
+            apply_turn_prefix(inp, k_cur, v_cur, k, v, il);
+        }
     }
 
-    const auto & kq_mask = inp->self_attn_mask.raw;
+    auto * kq_mask = inp->self_attn_mask.raw;
+    if (!cparams.training && cparams.partitioned_kv && cparams.turn_rows) {
+        GGML_ASSERT(!kq_b);
+        turn_partitioned_input(ctx0, k, v, kq_mask, inp->self_attn_mask, k_cur, v_cur,
+                inp->get_k_idxs(), inp->get_v_idxs(), turn_positions,
+                &cparams.turn_rows->at(2*il), cparams.turn_extra_cap);
+    }
     const auto & kv_rows = inp->self_attn_mask.rows;
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
@@ -3940,15 +4108,16 @@ static ggml_tensor * build_attn_iswa_impl(
     }
 
     const bool store_kv = !use_kv_cur || hparams.n_layer_kv_from_start >= 0;
+    const bool partitioned = cparams.partitioned_kv && !is_swa && !use_kv_cur && k_cur && v_cur && cparams.turn_rows;
 
     // optionally store to KV cache
-    if (store_kv && k_cur) {
+    if (store_kv && k_cur && !partitioned) {
         const auto & k_idxs = is_swa ? inp->get_k_idxs_swa() : inp->get_k_idxs();
 
         ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
     }
 
-    if (store_kv && v_cur) {
+    if (store_kv && v_cur && !partitioned) {
         const auto & v_idxs = is_swa ? inp->get_v_idxs_swa() : inp->get_v_idxs();
 
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
@@ -3960,8 +4129,15 @@ static ggml_tensor * build_attn_iswa_impl(
     // Sliding layers keep their native visibility and independent cache types.
     if (!is_swa && !use_kv_cur && k_cur && v_cur && cparams.turn_rows) {
         auto & rows = *cparams.turn_rows;
-        k = turn_attention_input(ctx0, k, k_cur, inp->get_k_idxs(), gctx.turn_positions, rows.at(2*il));
-        v = turn_attention_input(ctx0, v, v_cur, inp->get_v_idxs(), gctx.turn_positions, rows.at(2*il + 1));
+        if (cparams.partitioned_kv) {
+            GGML_ASSERT(!bias && !bias_idxs);
+            turn_partitioned_input(ctx0, k, v, kq_mask, inp->self_attn_mask, k_cur, v_cur,
+                    inp->get_k_idxs(), inp->get_v_idxs(), gctx.turn_positions,
+                    &rows.at(2*il), cparams.turn_extra_cap);
+        } else {
+            k = turn_attention_input(ctx0, k, k_cur, inp->get_k_idxs(), gctx.turn_positions, rows.at(2*il));
+            v = turn_attention_input(ctx0, v, v_cur, inp->get_v_idxs(), gctx.turn_positions, rows.at(2*il + 1));
+        }
     }
 
     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,

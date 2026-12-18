@@ -1347,6 +1347,10 @@ private:
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
         const bool has_spec = has_draft || spec_mtp;
 
+        if (params.quantise_sprompt && !params.dynamic_kv) {
+            SRV_ERR("%s", "--quantise-sprompt requires --dynamic-kv or --swa-kv\n");
+            return false;
+        }
         if (params.swa_qkv && !params.dynamic_kv) {
             SRV_ERR("%s", "--swa-qkv requires --dynamic-kv or --swa-kv\n");
             return false;
@@ -1492,6 +1496,18 @@ private:
                 SRV_ERR("unsupported turn prefix model: %s\n", arch);
                 return false;
             }
+        }
+        if (params_base.dynamic_kv) {
+            const uint32_t extra_cap = params_base.swa_kv ?
+                    uint32_t(std::min<int64_t>(llama_n_ctx_seq(ctx_tgt), int64_t(params_base.swa_kv) + llama_n_ubatch(ctx_tgt))) :
+                    uint32_t(params_base.dynamic_kv_cap ? params_base.dynamic_kv_cap : params_base.turn_prefix_budget);
+            if (!llama_set_partitioned_kv(ctx_tgt, extra_cap, params_base.quantise_sprompt)) {
+                SRV_ERR("%s", "cannot initialize partitioned KV\n");
+                return false;
+            }
+            SRV_INF("partitioned KV: system=%s response K=%s V=%s matched/current=FP16 extra_cap=%u\n",
+                    params_base.quantise_sprompt ? "quantized" : "FP16",
+                    ggml_type_name(params_base.cache_type_k), ggml_type_name(params_base.cache_type_v), extra_cap);
         }
         if (params_base.swa_kv && !llama_set_swa_kv(ctx_tgt, params_base.swa_kv)) {
             SRV_ERR("%s", "cannot initialize FP16 sliding window\n");
@@ -1836,6 +1852,7 @@ private:
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
             prompt_cache->dynamic_kv = params_base.dynamic_kv;
+            prompt_cache->exclusive_system = params_base.dynamic_kv && !params_base.quantise_sprompt;
 
             if (cache_disk_enabled) {
                 const size_t limit_size = 1024ull*1024ull*(params_base.cache_disk_max_size_mib < 0 ? 0 : params_base.cache_disk_max_size_mib);
@@ -1864,6 +1881,9 @@ private:
                         params_base.speculative.draft.mparams.path.empty() ? "" : " draft=",
                         params_base.speculative.draft.mparams.path.empty() ? "" : params_base.speculative.draft.mparams.path.c_str());
 
+                if (params_base.dynamic_kv) {
+                    disk_config += string_format(" partitioned_kv=%s", params_base.quantise_sprompt ? "quant-system-v2" : "fp16-system-v2");
+                }
                 if (params_base.swa_kv) {
                     disk_config += string_format(" fp16_window=%d", params_base.swa_kv);
                 }
@@ -4505,6 +4525,11 @@ private:
                                 n_past = 0;
                             }
 
+                            if (params_base.dynamic_kv) {
+                                n_past = llama_partitioned_reusable_prefix(slot.ctx_tgt, slot.id,
+                                        slot.task->system_rows.data(), slot.task->system_rows.size(),
+                                        slot.task->current_rows.data(), slot.task->current_rows.size(), n_past);
+                            }
                             llama_pos pos_next = slot.prompt.tokens.pos_next(n_past);
 
                             // number of cached tokens shared with the new prompt, before any checkpoint is restored
@@ -4632,6 +4657,13 @@ private:
                         if (params_base.dynamic_kv && !llama_refresh_dynamic_kv_seq(slot.ctx_tgt, slot.id,
                                 slot.task->matched_rows.data(), slot.task->matched_rows.size(), n_past)) {
                             send_error(slot, "cannot refresh dynamic KV", ERROR_TYPE_SERVER);
+                            slot.release();
+                            return;
+                        }
+                        if (params_base.dynamic_kv && !llama_set_turn_roles(slot.ctx_tgt, slot.id,
+                                slot.task->system_rows.data(), slot.task->system_rows.size(),
+                                slot.task->current_rows.data(), slot.task->current_rows.size())) {
+                            send_error(slot, "cannot establish partitioned KV roles", ERROR_TYPE_SERVER);
                             slot.release();
                             return;
                         }
@@ -5801,7 +5833,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 }
                 size_t selected = 0, pinned = 0;
                 task.matched_rows = server_match_turn_rows(rendered, ends, history, params.swa_kv ? 0 : params.turn_prefix_budget,
-                        &selected, true, params.dynamic_kv_cap, meta->slot_n_ctx, &pinned);
+                        &selected, true, params.dynamic_kv_cap, meta->slot_n_ctx, &pinned,
+                        &task.system_rows, &task.current_rows, params.quantise_sprompt);
+                SRV_INF("partitioned KV roles: system=%zu current=%zu\n", task.system_rows.size(), task.current_rows.size());
                 SRV_INF("matched slots=%zu FP16 rows=%zu full prompt=%zu pinned=%zu historical=%zu dyncap=%d slot_ctx=%d\n",
                         selected, task.matched_rows.size(), ids.size(), pinned,
                         task.matched_rows.size() - pinned, params.dynamic_kv_cap, meta->slot_n_ctx);
@@ -5818,6 +5852,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
             // prepare child tasks
             if (task.params.n_cmpl > 1) {
+                if (params.dynamic_kv) {
+                    throw std::invalid_argument("partitioned KV supports one completion per request; use independent parallel slots");
+                }
                 int n_children = task.params.n_cmpl - 1;
                 for (int j = 0; j < n_children; j++) {
                     task.add_child(task.id, rd.get_new_id());

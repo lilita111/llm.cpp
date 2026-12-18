@@ -671,6 +671,7 @@ struct common_params {
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
+    bool quantise_sprompt = false; // use the response-table K/V types for the system tier
     bool dynamic_kv = false; // shared archive enabled for either FP16 policy
     int32_t swa_kv = 0; // sliding FP16 precision window (exclusive with relevance selection)
     int32_t swa_qkv = 0; // rolling quantized attention window; 0 = full history

@@ -28,7 +28,7 @@ token. Zero (the default) retains full quantized attention. Selected rows
 remain visible outside that window; the recent FP16 window also remains
 visible in sliding mode. Model-native SWA layers and recurrent state keep
 their original behavior. This is a logical mask, not KV eviction:
-the full quantized cache and temporary FP16 archive still occupy storage.
+the full response backing cache and temporary FP16 archive still occupy storage.
 
 For example, `--swa-kv 512 --swa-qkv 8192` keeps recent rows and pinned
 prompts at FP16 and limits other attention to the most recent 8192 tokens.
@@ -38,12 +38,44 @@ than N rows. Use `-ub 1` for an exact per-token FP16 sliding window at the
 expense of prefill speed. The quantized mask is per-query. Disk snapshots
 from different window configurations are not interchangeable.
 
+## Partitioned attention input
+
+Both FP16 policies use an explicitly ordered attention input on the supported
+full-attention graph paths:
+
+1. System/developer rows, exactly once at FP16 (or at the response table's K/V
+   types with `--quantise-sprompt`).
+2. The full historical response table, using `--cache-type-k` and
+   `--cache-type-v` independently.
+3. Selected historical FP16 rows, appended to the table. These additional
+   entries intentionally increase the attention weight available to matched history.
+4. The current user prompt and active tool/document results, exactly once at FP16.
+
+The original causal mask is reordered together with the K and V rows; existing
+RoPE positions are not shifted. `--swa-qkv` masks only the quantized historical
+entries, not the system, current, or additional FP16 rows. The system prompt is
+never copied into the quantized response tier. With FP16 system precision its
+reserved backing cache cells are cleared and the original values are retained
+in a separate live FP16 selection, not duplicated in the temporary archive.
+The quantized storage allocation itself is still sized for the overall context.
+
+Full sequence snapshots include a separate exact FP16 system payload, mapped
+back by logical position on restore. Existing snapshots from the older layout
+are incompatible and are skipped; partial recurrent/SWA checkpoints do not
+copy the system payload. Changed system-role membership inside a common prefix
+causes replay from the first changed position. Raw completion prompts have no
+role information. Shared multi-completion requests are disabled in this mode;
+independent parallel slots remain supported. Model-native sliding, sparse QSA
+and recurrent layers retain their original paths; this layout specifically
+applies to the regular full-attention layers.
+
 ## Selection from readable history
 
 Send the full history on every Chat Completions or Responses request.
-The latest user text supplies the query. The full formatted prompt remains
-in the quantized cache, including unmatched history and the current request.
-System/developer content and the latest user message receive FP16 copies outside the historical budget. A miss retains these pins.
+The latest user text supplies the query. All historical non-system rows remain
+in the quantized response table, including unmatched history. System/developer
+content and the latest user message are pinned outside the historical budget.
+A miss retains these pins.
 
 A client-provided compaction summary in a system/developer message is
 therefore pinned during prefill and on later turns. A summary sent as the
@@ -52,8 +84,10 @@ older user/assistant message has no special status. A replacement prompt
 is evaluated from its validated common prefix: relocating the later part
 of an old KV prefix is not safe because its hidden states depend on the
 removed history. Raw completion requests do not expose chat role boundaries.
-A disk/RAM restore may have only quantized copies of the pinned positions;
-the original FP16 values become available again only after evaluation.
+A full disk/RAM restore retains exact FP16 system rows from the new snapshot
+payload. Other restored selected rows may have only quantized copies until
+evaluated again; a missing historical FP16 copy is not appended as a duplicate.
+Current-input rows whose original FP16 values are missing are replayed.
 
 The server splits an agent turn into readable inputs. Each old prompt,
 tool result and document body is a separate candidate paired with the
@@ -88,8 +122,8 @@ A repeated prompt may still need to evaluate its last token or rewind several
 tokens for recurrent state. Changes to earlier messages invalidate the suffix.
 For best live reuse, keep each conversation on its own slot using `id_slot`.
 
-Each full-attention K or V projection archives original FP16 values by logical
-token position in an anonymous temporary file. New selections reuse resident
+Each full-attention K or V projection archives original non-system FP16 values
+by logical token position in an anonymous temporary file. New selections reuse resident
 rows or read the archive. Demotion drops the extra FP16 copy. This preserves
 the quantized base and avoids rebuilding the prefix merely to change precision.
 Previously computed hidden states are unchanged. Results can differ from
@@ -119,7 +153,8 @@ with --dynamic-kv. The draft context retains its own precision settings.
 The historical selection budget is 2048 tokens. Add `--cache-disk PATH` with
 an existing private directory to persist shared KV and checkpoints between
 sessions. A full RAM or disk restore clears the temporary FP16 archive.
-Restored rows stay quantized until evaluated again. Live prefix reuse
+The exclusive system tier restores separately; other restored rows stay
+quantized until evaluated again. Live prefix reuse
 retains the archive through checkpoint rollback.
 
 With `--dynamic-kv`, automatic parallelism selects one slot. Use `-np 3`

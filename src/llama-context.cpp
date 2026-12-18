@@ -8,6 +8,7 @@
 #include "llama-io.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid-idx.h"
+#include "llama-memory-hybrid-iswa.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -4383,17 +4384,152 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
     return io.n_bytes();
 }
 
+// The exclusive FP16 system payload is serialized outside the quantized memory state.
+// Physical cells may change when a snapshot is restored; positions are the stable keys.
+static const llama_kv_cache * partitioned_base_cache(llama_memory_i * mem) {
+    if (auto * kv = dynamic_cast<llama_kv_cache *>(mem)) {
+        return kv;
+    }
+    if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(mem)) {
+        return hybrid->get_mem_attn();
+    }
+    if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(mem)) {
+        return iswa->get_base();
+    }
+    if (auto * hybrid = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) {
+        return hybrid->get_mem_attn()->get_base();
+    }
+    return nullptr;
+}
+
+static constexpr uint32_t partitioned_system_magic = 0x53504631; // SPF1
+
+void llama_context::write_partitioned_system(llama_io_write_i & io, llama_seq_id seq) const {
+    if (!cparams.partitioned_kv || cparams.quantise_sprompt || !cparams.turn_rows) {
+        return;
+    }
+    const auto * base = partitioned_base_cache(memory.get());
+    if (!base || seq < 0 || uint32_t(seq) >= cparams.n_seq_max || cparams.turn_rows->empty()) {
+        throw std::runtime_error("invalid exclusive system snapshot");
+    }
+    const auto & cells = base->get_cells(seq);
+    std::map<uint32_t, int32_t> sys;
+    const auto & role = cparams.turn_rows->front().at(seq);
+    for (uint32_t c = 0; c < cells.size(); ++c) {
+        if (!cells.is_empty(c) && cells.seq_has(c, seq) && role.is_system(cells.pos_get(c))) {
+            sys.emplace(cells.pos_get(c), c);
+        }
+    }
+    const uint32_t n_sys = sys.size();
+    io.write(&partitioned_system_magic, sizeof(partitioned_system_magic));
+    io.write(&n_sys, sizeof(n_sys));
+    for (const auto & entry : sys) {
+        io.write(&entry.first, sizeof(entry.first));
+    }
+    for (const auto & layer : *cparams.turn_rows) {
+        const auto & rows = layer.at(seq);
+        const uint32_t width = rows.width;
+        const uint32_t n = width ? n_sys : 0;
+        io.write(&width, sizeof(width));
+        io.write(&n, sizeof(n));
+        if (width) {
+            for (const auto & entry : sys) {
+                const auto * fp = rows.fp16_row(entry.first, entry.second);
+                if (!fp) {
+                    throw std::runtime_error("missing exclusive FP16 system row");
+                }
+                io.write(fp, size_t(width)*sizeof(ggml_fp16_t));
+            }
+        }
+    }
+}
+
+void llama_context::read_partitioned_system(llama_io_read_i & io, llama_seq_id seq) {
+    if (!cparams.partitioned_kv || cparams.quantise_sprompt || !cparams.turn_rows) {
+        return;
+    }
+    const auto * base = partitioned_base_cache(memory.get());
+    if (!base || seq < 0 || uint32_t(seq) >= cparams.n_seq_max) {
+        throw std::runtime_error("invalid exclusive system restore");
+    }
+    uint32_t magic = 0, n_sys = 0;
+    io.read(&magic, sizeof(magic));
+    io.read(&n_sys, sizeof(n_sys));
+    if (magic != partitioned_system_magic || n_sys > (1u << 24)) {
+        throw std::runtime_error("invalid exclusive system state header");
+    }
+    std::vector<uint32_t> saved(n_sys);
+    if (n_sys) {
+        io.read(saved.data(), size_t(n_sys)*sizeof(uint32_t));
+    }
+    if (!std::is_sorted(saved.begin(), saved.end()) ||
+            std::adjacent_find(saved.begin(), saved.end()) != saved.end()) {
+        throw std::runtime_error("invalid exclusive system positions");
+    }
+    const auto & cells = base->get_cells(seq);
+    std::map<uint32_t, int32_t> mapped;
+    for (uint32_t c = 0; c < cells.size(); ++c) {
+        if (!cells.is_empty(c) && cells.seq_has(c, seq) &&
+                std::binary_search(saved.begin(), saved.end(), uint32_t(cells.pos_get(c)))) {
+            mapped.emplace(cells.pos_get(c), c);
+        }
+    }
+    auto sys = std::make_shared<std::vector<uint32_t>>();
+    for (const auto & entry : mapped) {
+        sys->push_back(entry.first);
+    }
+    for (auto & layer : *cparams.turn_rows) {
+        auto & rows = layer.at(seq);
+        uint32_t width = 0, n = 0;
+        io.read(&width, sizeof(width));
+        io.read(&n, sizeof(n));
+        if ((n != (width ? n_sys : 0)) || width > (1u << 20) ||
+                (rows.width && width && rows.width != width)) {
+            throw std::runtime_error("invalid exclusive system projection");
+        }
+        rows.refresh(std::make_shared<const std::vector<uint32_t>>(), 0, true);
+        rows.system = sys;
+        rows.current.reset();
+        rows.pins = sys;
+        if (!width) {
+            continue;
+        }
+        rows.width = width;
+        rows.selected = sys;
+        rows.data.resize(size_t(width)*sys->size());
+        for (uint32_t p : saved) {
+            const auto it = mapped.find(p);
+            if (it == mapped.end()) {
+                io.skip(size_t(width)*sizeof(ggml_fp16_t));
+                continue;
+            }
+            const auto idx = std::lower_bound(sys->begin(), sys->end(), p) - sys->begin();
+            io.read(rows.data.data() + idx*width, size_t(width)*sizeof(ggml_fp16_t));
+            if (rows.cells.size() <= p) {
+                rows.cells.resize(size_t(p)+1, -1);
+            }
+            rows.cells[p] = it->second;
+        }
+    }
+}
+
 size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (memory) {
         memory->state_write(io, seq_id, flags);
     }
 
+    if (!(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+        write_partitioned_system(io, seq_id);
+    }
     return io.n_bytes();
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (memory) {
         memory->state_read(io, seq_id, flags);
+    }
+    if (!(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+        read_partitioned_system(io, seq_id);
     }
 
     return io.n_bytes();
@@ -5051,6 +5187,10 @@ bool llama_context::begin_prefix_turn(uint32_t count, const uint32_t * positions
     if (cparams.turn_rows) {
         for (auto & rows : *cparams.turn_rows) {
             rows[seq].pins = selected;
+            rows[seq].system.reset();
+            rows[seq].current.reset();
+            rows[seq].quantise_system = cparams.quantise_sprompt;
+            rows[seq].qwindow = cparams.swa_qkv;
             rows[seq].swa_window = cparams.swa_kv;
             restored += rows[seq].refresh(selected, past, dynamic);
         }
@@ -5059,6 +5199,125 @@ bool llama_context::begin_prefix_turn(uint32_t count, const uint32_t * positions
         LLAMA_LOG_INFO("dynamic KV: reused=%u selected=%u restored_projection_rows=%zu slot=%d\n", past, count, restored, seq);
     }
     return true;
+}
+
+bool llama_context::set_partitioned_kv(uint32_t extra_cap, bool quantise_system) {
+    if (!cparams.turn_rows || !cparams.causal_attn) {
+        return false;
+    }
+    synchronize();
+    cparams.partitioned_kv = true;
+    cparams.quantise_sprompt = quantise_system;
+    cparams.turn_extra_cap = extra_cap;
+    sched_need_reserve = true;
+    return true;
+}
+
+bool llama_set_partitioned_kv(llama_context * ctx, uint32_t extra_cap, bool quantise_system) {
+    return ctx->set_partitioned_kv(extra_cap, quantise_system);
+}
+
+uint32_t llama_context::partitioned_reusable_prefix(llama_seq_id seq, const uint32_t * system,
+        uint32_t count, const uint32_t * current, uint32_t n_current, uint32_t past) const {
+    if (!cparams.partitioned_kv || !cparams.turn_rows ||
+            seq < 0 || uint32_t(seq) >= cparams.n_seq_max) {
+        return past;
+    }
+    if (cparams.turn_rows->empty() || (count && !system) || (n_current && !current)) {
+        return 0;
+    }
+    const auto & previous = cparams.turn_rows->front().at(seq);
+    if (!cparams.quantise_sprompt && previous.system) {
+        for (uint32_t p : *previous.system) {
+            if (p >= past) {
+                break;
+            }
+            if (!count || !std::binary_search(system, system + count, p)) {
+                past = p;
+                break;
+            }
+        }
+    }
+    for (uint32_t i = 0; !cparams.quantise_sprompt && i < count && system[i] < past; ++i) {
+        const uint32_t p = system[i];
+        if (!previous.is_system(p)) {
+            return p;
+        }
+        for (const auto & layer : *cparams.turn_rows) {
+            const auto & rows = layer.at(seq);
+            if (rows.width && (p >= rows.cells.size() || !rows.fp16_row(p, rows.cells[p]))) {
+                return p;
+            }
+        }
+    }
+    // A restored or newly classified current input must have original FP16
+    // values available. Replay from the first missing row instead of pinning
+    // a dequantized approximation from the response table.
+    for (uint32_t i = 0; i < n_current && current[i] < past; ++i) {
+        const uint32_t p = current[i];
+        for (const auto & layer : *cparams.turn_rows) {
+            const auto & rows = layer.at(seq);
+            if (rows.width && !(p < rows.cells.size() && rows.fp16_row(p, rows.cells[p])) &&
+                    !(rows.file && p < rows.cells.size() && rows.cells[p] >= 0 &&
+                      p < rows.archived.size() && rows.archived[p])) {
+                return p;
+            }
+        }
+        // Quantized-system snapshots have no live archive at all.
+        if (cparams.quantise_sprompt && !previous.current && !previous.system) {
+            return p;
+        }
+    }
+    return past;
+}
+
+uint32_t llama_partitioned_reusable_prefix(llama_context * ctx, llama_seq_id seq, const uint32_t * system,
+        uint32_t count, const uint32_t * current, uint32_t n_current, uint32_t past) {
+    ctx->synchronize();
+    return ctx->partitioned_reusable_prefix(seq, system, count, current, n_current, past);
+}
+
+bool llama_context::set_turn_roles(llama_seq_id seq, const uint32_t * system, uint32_t n_system,
+        const uint32_t * current, uint32_t n_current) {
+    if (!cparams.partitioned_kv || !cparams.turn_rows || seq < 0 || uint32_t(seq) >= cparams.n_seq_max) {
+        return false;
+    }
+    auto valid = [&](const uint32_t * p, uint32_t n) {
+        if (n && !p) {
+            return false;
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            if (p[i] >= cparams.n_ctx_seq || (i && p[i] <= p[i - 1])) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!valid(system, n_system) || !valid(current, n_current)) {
+        return false;
+    }
+    auto sys = std::make_shared<std::vector<uint32_t>>();
+    auto now = std::make_shared<std::vector<uint32_t>>();
+    if (n_system) {
+        sys->assign(system, system + n_system);
+    }
+    if (n_current) {
+        now->assign(current, current + n_current);
+    }
+    synchronize();
+    for (auto & layer : *cparams.turn_rows) {
+        auto & rows = layer[seq];
+        rows.system = sys;
+        rows.current = now;
+        rows.quantise_system = cparams.quantise_sprompt;
+        rows.qwindow = cparams.swa_qkv;
+    }
+    return true;
+}
+
+bool llama_set_turn_roles(llama_context * ctx, llama_seq_id seq, const uint32_t * system, uint32_t n_system,
+        const uint32_t * current, uint32_t n_current) {
+    return ctx->set_turn_roles(seq, system, n_system, current, n_current);
 }
 
 bool llama_context::set_swa_kv(uint32_t window) {
@@ -5501,6 +5760,13 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
 
 size_t llama_state_seq_set_data_da(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id, const llama_da_span * spans, size_t n_spans) {
     ctx->synchronize();
+    if (ctx->get_cparams().partitioned_kv && !ctx->get_cparams().quantise_sprompt) {
+        for (size_t i = 0; i < n_spans; ++i) {
+            if (!spans || spans[i].shift != 0) {
+                return 0;
+            }
+        }
+    }
 
     auto * hyb = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx));
     if (!hyb || !src || size < 8) {
@@ -5522,6 +5788,7 @@ size_t llama_state_seq_set_data_da(llama_context * ctx, const uint8_t * src, siz
             span_vec.assign(spans, spans + n_spans);
         }
         hyb->state_read_da(io, seq_id, 0, span_vec);
+        ctx->read_partitioned_system(io, seq_id);
         return io.n_bytes();
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading direct-attention state: %s\n", __func__, err.what());
@@ -5532,6 +5799,13 @@ size_t llama_state_seq_set_data_da(llama_context * ctx, const uint8_t * src, siz
 
 size_t llama_state_seq_read_da_file(llama_context * ctx, const char * filepath, size_t offset, llama_seq_id seq_id, const llama_da_span * spans, size_t n_spans) {
     ctx->synchronize();
+    if (ctx->get_cparams().partitioned_kv && !ctx->get_cparams().quantise_sprompt) {
+        for (size_t i = 0; i < n_spans; ++i) {
+            if (!spans || spans[i].shift != 0) {
+                return 0;
+            }
+        }
+    }
 
     auto * hyb = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx));
     auto * kv = dynamic_cast<llama_kv_cache *>(llama_get_memory(ctx));
@@ -5564,6 +5838,7 @@ size_t llama_state_seq_read_da_file(llama_context * ctx, const char * filepath, 
         } else {
             hyb->state_read_da(io, seq_id, 0, span_vec);
         }
+        ctx->read_partitioned_system(io, seq_id);
         return io.n_bytes();
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading direct-attention file state: %s\n", __func__, err.what());

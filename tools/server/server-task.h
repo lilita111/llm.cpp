@@ -191,6 +191,8 @@ struct server_task {
     // used by SERVER_TASK_TYPE_INFERENCE
     task_params   params;
     std::vector<uint32_t> matched_rows;
+    std::vector<uint32_t> system_rows;
+    std::vector<uint32_t> current_rows;
     server_tokens tokens;
 
     // only used by CLI, this allow tokenizing CLI inputs on server side
@@ -335,6 +337,8 @@ struct server_task {
         copy.type      = type;
         copy.tokens    = tokens.clone();
         copy.matched_rows = matched_rows;
+        copy.system_rows = system_rows;
+        copy.current_rows = current_rows;
         copy.id_slot   = -1; // child tasks cannot specify slot
 
         // use different sampling seed for each child

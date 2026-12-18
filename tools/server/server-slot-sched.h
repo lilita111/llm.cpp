@@ -274,6 +274,7 @@ std::string server_prompt_cache_disk_compat_shared(const llama_model * model, co
 
 struct server_prompt_cache {
     bool dynamic_kv = false;
+    bool exclusive_system = false;
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
