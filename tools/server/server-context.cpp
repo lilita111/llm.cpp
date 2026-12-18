@@ -353,7 +353,7 @@ struct server_slot {
 
     server_prompt prompt;
 
-    // key of the disk prefix this prompt was restored from, saves replace it in place
+    // key of the last durable prefix in this slot's lineage; only fully covered non-anchor sources are retired
     // mutable: prompt_save is const, the lineage key still advances with every save
     mutable std::string disk_src;
 
@@ -425,6 +425,7 @@ struct server_slot {
         }
 
         server_prompt_cache_state state;
+        state.disk_from = disk_src;
         state.system_anchor = system_anchor;
         const size_t n_tgt = llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t n_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
