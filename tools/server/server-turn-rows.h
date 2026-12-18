@@ -232,7 +232,7 @@ inline std::vector<uint32_t> server_match_turn_rows(const std::string & rendered
         }
         if (found == std::string::npos) {
             if ((dynamic_cap || context_cap) && pin_current && (i == latest || messages[i].role == "system" || messages[i].role == "developer")) {
-                throw std::invalid_argument("cannot locate mandatory FP16 prompt in rendered tokens");
+                throw std::invalid_argument("cannot locate mandatory FP16 prompt in rendered tokens: role=" + messages[i].role + " index=" + std::to_string(i) + " message_bytes=" + std::to_string(text.size()) + " compact_bytes=" + std::to_string(messages[i].text_compact.size()) + " rendered_bytes=" + std::to_string(rendered.size()) + " cursor=" + std::to_string(cursor) + " full_text_anywhere=" + std::to_string(rendered.find(text) != std::string::npos) + " compact_text_anywhere=" + std::to_string(!messages[i].text_compact.empty() && rendered.find(messages[i].text_compact) != std::string::npos) + " rendered_rows=" + std::to_string(ends.size()));
             }
             if (i == latest) {
                 return {};
