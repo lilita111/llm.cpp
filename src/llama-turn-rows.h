@@ -32,7 +32,8 @@ struct llama_turn_rows {
     std::shared_ptr<const std::vector<uint32_t>> pins;
     std::shared_ptr<const std::vector<uint32_t>> system;
     std::shared_ptr<const std::vector<uint32_t>> current;
-    bool quantise_system = false;
+    bool precision_system = false;
+    bool precision_current = false;
     uint32_t qwindow = 0;
 
     bool is_system(uint32_t p) const {
@@ -121,7 +122,7 @@ struct llama_turn_rows {
             *next = *pins;
         }
         for (uint32_t p = first; p <= last; ++p) {
-            if (!quantise_system || !is_system(p)) {
+            if ((precision_system || !is_system(p)) && (precision_current || !is_current(p))) {
                 next->push_back(p);
             }
         }
@@ -149,7 +150,7 @@ struct llama_turn_rows {
                 archived.resize(size_t(p)+1, false);
             }
             archived[p] = false;
-            if (quantise_system && is_system(p)) {
+            if (!precision_system && is_system(p)) {
                 continue;
             }
             auto * row = batch.data() + i*width;
@@ -219,10 +220,10 @@ inline std::vector<int32_t> llama_partitioned_kv_plan(
         const bool fp16 = k.fp16_row(p, c) && v.fp16_row(p, c);
         if (k.is_system(p)) {
             // An exclusive FP16 system cell has no quantized payload to fall back to.
-            GGML_ASSERT(k.quantise_system || fp16);
-            system.push_back((k.quantise_system ? 2*n_cells : n_cells) + c);
+            GGML_ASSERT(!k.precision_system || fp16);
+            system.push_back((k.precision_system ? n_cells : 2*n_cells) + c);
         } else if (k.is_current(p)) {
-            current.push_back((fp16 ? n_cells : 2*n_cells) + c);
+            current.push_back((k.precision_current && fp16 ? n_cells : 2*n_cells) + c);
         } else {
             response.push_back(c);
             if (fp16) {
@@ -238,7 +239,7 @@ inline std::vector<int32_t> llama_partitioned_kv_plan(
     }
     std::vector<int32_t> result;
     result.reserve(capacity);
-    for (const auto * tier : {&system, &response, &matched, &current}) {
+    for (const auto * tier : {&system, &response, &current, &matched}) {
         result.insert(result.end(), tier->begin(), tier->end());
     }
     result.resize(capacity, -1);

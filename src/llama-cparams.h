@@ -14,7 +14,8 @@ struct llama_cparams {
     // Shared with graph copies. One K and one V store per attention layer.
     std::shared_ptr<std::vector<std::vector<llama_turn_rows>>> turn_rows;
     bool partitioned_kv = false;
-    bool quantise_sprompt = false;
+    bool precision_sprompt = false;
+    bool precision_lprompt = false;
     uint32_t turn_extra_cap = 0;
     uint32_t swa_kv = 0;
     uint32_t swa_qkv = 0;

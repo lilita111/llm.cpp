@@ -1151,7 +1151,7 @@ extern "C" {
     LLAMA_API bool llama_refresh_dynamic_kv(struct llama_context * ctx, const uint32_t * positions, uint32_t count, uint32_t past);
 
     // Configure the four-tier attention layout before decoding.
-    LLAMA_API bool llama_set_partitioned_kv(struct llama_context * ctx, uint32_t extra_cap, bool quantise_system);
+    LLAMA_API bool llama_set_partitioned_kv(struct llama_context * ctx, uint32_t extra_cap, bool precision_system, bool precision_current);
     // Bound a reusable prefix by system-role changes and missing current FP16 rows.
     LLAMA_API uint32_t llama_partitioned_reusable_prefix(struct llama_context * ctx, llama_seq_id seq,
             const uint32_t * system, uint32_t count, const uint32_t * current, uint32_t n_current, uint32_t past);

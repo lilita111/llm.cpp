@@ -1688,8 +1688,9 @@ std::string server_prompt_cache_disk_compat(const common_params & params) {
     compat_add(buf, (int32_t) params.cache_type_v);
     compat_add(buf, (uint8_t) params.swa_full);
     if (params.dynamic_kv) {
-        compat_add(buf, std::string("partitioned-kv-v2"));
-        compat_add(buf, (uint8_t) params.quantise_sprompt);
+        compat_add(buf, std::string("partitioned-kv-v3"));
+        compat_add(buf, (uint8_t) params.precision_sprompt);
+        compat_add(buf, (uint8_t) params.precision_lprompt);
     }
     if (params.swa_kv) {
         compat_add(buf, std::string("fp16-window-v1"));
@@ -1758,8 +1759,9 @@ std::string server_prompt_cache_disk_compat_shared(const llama_model * model, co
     compat_add(buf, (int32_t) params.cache_type_v);
     compat_add(buf, (uint8_t) params.swa_full);
     if (params.dynamic_kv) {
-        compat_add(buf, std::string("partitioned-kv-v2"));
-        compat_add(buf, (uint8_t) params.quantise_sprompt);
+        compat_add(buf, std::string("partitioned-kv-v3"));
+        compat_add(buf, (uint8_t) params.precision_sprompt);
+        compat_add(buf, (uint8_t) params.precision_lprompt);
     }
     if (params.swa_kv) {
         compat_add(buf, std::string("fp16-window-v1"));

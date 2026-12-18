@@ -150,7 +150,7 @@ inline std::vector<uint32_t> server_match_turn_rows(const std::string & rendered
         size_t * selected_slots = nullptr, bool pin_current = true, size_t dynamic_cap = 0,
         size_t context_cap = 0, size_t * pinned_rows = nullptr,
         std::vector<uint32_t> * system_rows = nullptr, std::vector<uint32_t> * current_rows = nullptr,
-        bool quantise_system = false) {
+        bool precision_system = true, bool precision_current = true) {
     if (system_rows) {
         system_rows->clear();
     }
@@ -182,7 +182,7 @@ inline std::vector<uint32_t> server_match_turn_rows(const std::string & rendered
         if (found == std::string::npos) {
             if ((dynamic_cap || context_cap) && pin_current && (i == latest || messages[i].role == "system" || messages[i].role == "developer" ||
                     (current_rows && i > latest && (messages[i].role == "tool" || messages[i].role == "document")))) {
-                throw std::invalid_argument("cannot locate mandatory FP16 prompt in rendered tokens");
+                throw std::invalid_argument("cannot locate system/current prompt tier in rendered tokens");
             }
             if (i == latest) {
                 return {};
@@ -211,7 +211,7 @@ inline std::vector<uint32_t> server_match_turn_rows(const std::string & rendered
                     } else if (is_current && current_rows) {
                         current_rows->push_back(j);
                     }
-                    if (!is_system || !quantise_system) {
+                    if ((is_system && precision_system) || (!is_system && is_current && precision_current)) {
                         positions.push_back(j);
                     }
                     used[j] = true;
@@ -219,7 +219,7 @@ inline std::vector<uint32_t> server_match_turn_rows(const std::string & rendered
             }
         }
     }
-    // The mandatory FP16 bank excludes system rows when quantise_system is set.
+    // Only explicitly enabled prompt tiers use the mandatory FP16 bank.
     // System and current roles cannot become historical matches.
     if (pinned_rows) {
         *pinned_rows = positions.size();

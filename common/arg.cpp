@@ -1734,10 +1734,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--quantise-sprompt"},
-        "use the full response table K/V quantization for the single system prompt tier",
+        {"--precision-sprompt"},
+        "keep the single system prompt tier at FP16 (default: response-table K/V types)",
         [](common_params & params) {
-            params.quantise_sprompt = true;
+            params.precision_sprompt = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--precision-lprompt"},
+        "keep the latest user prompt and active tool/document results at FP16 (default: response-table K/V types)",
+        [](common_params & params) {
+            params.precision_lprompt = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(

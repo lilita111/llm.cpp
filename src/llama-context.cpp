@@ -4405,7 +4405,7 @@ static const llama_kv_cache * partitioned_base_cache(llama_memory_i * mem) {
 static constexpr uint32_t partitioned_system_magic = 0x53504631; // SPF1
 
 void llama_context::write_partitioned_system(llama_io_write_i & io, llama_seq_id seq) const {
-    if (!cparams.partitioned_kv || cparams.quantise_sprompt || !cparams.turn_rows) {
+    if (!cparams.partitioned_kv || !cparams.precision_sprompt || !cparams.turn_rows) {
         return;
     }
     const auto * base = partitioned_base_cache(memory.get());
@@ -4445,7 +4445,7 @@ void llama_context::write_partitioned_system(llama_io_write_i & io, llama_seq_id
 }
 
 void llama_context::read_partitioned_system(llama_io_read_i & io, llama_seq_id seq) {
-    if (!cparams.partitioned_kv || cparams.quantise_sprompt || !cparams.turn_rows) {
+    if (!cparams.partitioned_kv || !cparams.precision_sprompt || !cparams.turn_rows) {
         return;
     }
     const auto * base = partitioned_base_cache(memory.get());
@@ -5189,7 +5189,8 @@ bool llama_context::begin_prefix_turn(uint32_t count, const uint32_t * positions
             rows[seq].pins = selected;
             rows[seq].system.reset();
             rows[seq].current.reset();
-            rows[seq].quantise_system = cparams.quantise_sprompt;
+            rows[seq].precision_system = cparams.precision_sprompt;
+            rows[seq].precision_current = cparams.precision_lprompt;
             rows[seq].qwindow = cparams.swa_qkv;
             rows[seq].swa_window = cparams.swa_kv;
             restored += rows[seq].refresh(selected, past, dynamic);
@@ -5201,20 +5202,21 @@ bool llama_context::begin_prefix_turn(uint32_t count, const uint32_t * positions
     return true;
 }
 
-bool llama_context::set_partitioned_kv(uint32_t extra_cap, bool quantise_system) {
+bool llama_context::set_partitioned_kv(uint32_t extra_cap, bool precision_system, bool precision_current) {
     if (!cparams.turn_rows || !cparams.causal_attn) {
         return false;
     }
     synchronize();
     cparams.partitioned_kv = true;
-    cparams.quantise_sprompt = quantise_system;
+    cparams.precision_sprompt = precision_system;
+    cparams.precision_lprompt = precision_current;
     cparams.turn_extra_cap = extra_cap;
     sched_need_reserve = true;
     return true;
 }
 
-bool llama_set_partitioned_kv(llama_context * ctx, uint32_t extra_cap, bool quantise_system) {
-    return ctx->set_partitioned_kv(extra_cap, quantise_system);
+bool llama_set_partitioned_kv(llama_context * ctx, uint32_t extra_cap, bool precision_system, bool precision_current) {
+    return ctx->set_partitioned_kv(extra_cap, precision_system, precision_current);
 }
 
 uint32_t llama_context::partitioned_reusable_prefix(llama_seq_id seq, const uint32_t * system,
@@ -5227,7 +5229,7 @@ uint32_t llama_context::partitioned_reusable_prefix(llama_seq_id seq, const uint
         return 0;
     }
     const auto & previous = cparams.turn_rows->front().at(seq);
-    if (!cparams.quantise_sprompt && previous.system) {
+    if (cparams.precision_sprompt && previous.system) {
         for (uint32_t p : *previous.system) {
             if (p >= past) {
                 break;
@@ -5238,7 +5240,7 @@ uint32_t llama_context::partitioned_reusable_prefix(llama_seq_id seq, const uint
             }
         }
     }
-    for (uint32_t i = 0; !cparams.quantise_sprompt && i < count && system[i] < past; ++i) {
+    for (uint32_t i = 0; cparams.precision_sprompt && i < count && system[i] < past; ++i) {
         const uint32_t p = system[i];
         if (!previous.is_system(p)) {
             return p;
@@ -5253,7 +5255,7 @@ uint32_t llama_context::partitioned_reusable_prefix(llama_seq_id seq, const uint
     // A restored or newly classified current input must have original FP16
     // values available. Replay from the first missing row instead of pinning
     // a dequantized approximation from the response table.
-    for (uint32_t i = 0; i < n_current && current[i] < past; ++i) {
+    for (uint32_t i = 0; cparams.precision_lprompt && i < n_current && current[i] < past; ++i) {
         const uint32_t p = current[i];
         for (const auto & layer : *cparams.turn_rows) {
             const auto & rows = layer.at(seq);
@@ -5264,7 +5266,7 @@ uint32_t llama_context::partitioned_reusable_prefix(llama_seq_id seq, const uint
             }
         }
         // Quantized-system snapshots have no live archive at all.
-        if (cparams.quantise_sprompt && !previous.current && !previous.system) {
+        if (!cparams.precision_sprompt && !previous.current && !previous.system) {
             return p;
         }
     }
@@ -5309,7 +5311,8 @@ bool llama_context::set_turn_roles(llama_seq_id seq, const uint32_t * system, ui
         auto & rows = layer[seq];
         rows.system = sys;
         rows.current = now;
-        rows.quantise_system = cparams.quantise_sprompt;
+        rows.precision_system = cparams.precision_sprompt;
+        rows.precision_current = cparams.precision_lprompt;
         rows.qwindow = cparams.swa_qkv;
     }
     return true;
@@ -5760,7 +5763,7 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
 
 size_t llama_state_seq_set_data_da(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id, const llama_da_span * spans, size_t n_spans) {
     ctx->synchronize();
-    if (ctx->get_cparams().partitioned_kv && !ctx->get_cparams().quantise_sprompt) {
+    if (ctx->get_cparams().partitioned_kv && ctx->get_cparams().precision_sprompt) {
         for (size_t i = 0; i < n_spans; ++i) {
             if (!spans || spans[i].shift != 0) {
                 return 0;
@@ -5799,7 +5802,7 @@ size_t llama_state_seq_set_data_da(llama_context * ctx, const uint8_t * src, siz
 
 size_t llama_state_seq_read_da_file(llama_context * ctx, const char * filepath, size_t offset, llama_seq_id seq_id, const llama_da_span * spans, size_t n_spans) {
     ctx->synchronize();
-    if (ctx->get_cparams().partitioned_kv && !ctx->get_cparams().quantise_sprompt) {
+    if (ctx->get_cparams().partitioned_kv && ctx->get_cparams().precision_sprompt) {
         for (size_t i = 0; i < n_spans; ++i) {
             if (!spans || spans[i].shift != 0) {
                 return 0;

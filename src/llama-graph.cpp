@@ -3639,7 +3639,7 @@ static void turn_capture_partition(ggml_tensor * dst, int ith, int, void * userd
         for (size_t j = 0; j < local.size(); ++j) {
             auto * dest = static_cast<char *>(cache->data) + (stream - first)*cache->nb[3] + local[j]*cache->nb[2];
             const uint32_t p = positions[start + j];
-            if (!rows.quantise_system && rows.is_system(p)) {
+            if (rows.precision_system && rows.is_system(p)) {
                 // Clear an old cell rather than writing a second representation of the system.
                 std::memset(dest, 0, row_bytes);
             } else {

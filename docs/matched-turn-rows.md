@@ -17,8 +17,8 @@ cache precision. Sliding layers retain their original attention masks.
 
 Choose exactly one FP16 selection policy:
 
-- `--dynamic-kv`: relevance-ranked historical rows plus mandatory prompt pins.
-- `--swa-kv N`: the most recent N logical rows plus mandatory prompt pins,
+- `--dynamic-kv`: relevance-ranked historical rows plus optional FP16 prompt pins.
+- `--swa-kv N`: the most recent N logical rows plus optional FP16 prompt pins,
   without relevance ranking. The size is independent of the number of pins.
   `--dyncap` applies only to relevance mode.
 
@@ -30,7 +30,7 @@ visible in sliding mode. Model-native SWA layers and recurrent state keep
 their original behavior. This is a logical mask, not KV eviction:
 the full response backing cache and temporary FP16 archive still occupy storage.
 
-For example, `--swa-kv 512 --swa-qkv 8192` keeps recent rows and pinned
+For example, `--swa-kv 512 --swa-qkv 8192 --precision-sprompt --precision-lprompt` keeps recent rows and pinned
 prompts at FP16 and limits other attention to the most recent 8192 tokens.
 During batched prefill the FP16 overlay is shared by the microbatch, so it
 keeps the union of the recent windows for its queries; it can include more
@@ -43,13 +43,15 @@ from different window configurations are not interchangeable.
 Both FP16 policies use an explicitly ordered attention input on the supported
 full-attention graph paths:
 
-1. System/developer rows, exactly once at FP16 (or at the response table's K/V
-   types with `--quantise-sprompt`).
+1. System/developer rows, exactly once at the response-table K/V types
+   (FP16 with `--precision-sprompt`).
 2. The full historical response table, using `--cache-type-k` and
    `--cache-type-v` independently.
-3. Selected historical FP16 rows, appended to the table. These additional
-   entries intentionally increase the attention weight available to matched history.
-4. The current user prompt and active tool/document results, exactly once at FP16.
+3. The current user prompt and active tool/document results, exactly once at
+   response-table K/V types (FP16 with `--precision-lprompt`). Their quantized
+   backing remains available when they become history on the next turn.
+4. Selected historical FP16 rows, appended last. These additional entries
+   intentionally increase the attention weight available to matched history.
 
 The original causal mask is reordered together with the K and V rows; existing
 RoPE positions are not shifted. `--swa-qkv` masks only the quantized historical
@@ -74,12 +76,13 @@ applies to the regular full-attention layers.
 Send the full history on every Chat Completions or Responses request.
 The latest user text supplies the query. All historical non-system rows remain
 in the quantized response table, including unmatched history. System/developer
-content and the latest user message are pinned outside the historical budget.
-A miss retains these pins.
+content and the latest user message occupy their own tiers; FP16 pins are
+optional, enabled independently. A miss retains any enabled pins.
 
 A client-provided compaction summary in a system/developer message is
-therefore pinned during prefill and on later turns. A summary sent as the
-latest user message is pinned for that turn only. A summary in an ordinary
+therefore stays in the system tier during prefill and on later turns, at FP16
+if `--precision-sprompt` is set. A summary sent as the latest user message
+is in the current tier for that turn only, at FP16 if `--precision-lprompt` is set. A summary in an ordinary
 older user/assistant message has no special status. A replacement prompt
 is evaluated from its validated common prefix: relocating the later part
 of an old KV prefix is not safe because its hidden states depend on the
@@ -87,7 +90,8 @@ removed history. Raw completion requests do not expose chat role boundaries.
 A full disk/RAM restore retains exact FP16 system rows from the new snapshot
 payload. Other restored selected rows may have only quantized copies until
 evaluated again; a missing historical FP16 copy is not appended as a duplicate.
-Current-input rows whose original FP16 values are missing are replayed.
+When `--precision-lprompt` is enabled, current-input rows whose original
+FP16 values are missing are replayed.
 
 The server splits an agent turn into readable inputs. Each old prompt,
 tool result and document body is a separate candidate paired with the
@@ -111,7 +115,7 @@ server refreshes on each request, including tool follow-ups.
 Content is located backwards in the rendered prompt. Repeated strings,
 template transformations and multipart text can make alignment ambiguous.
 If content cannot be located, the server falls back to quantized history.
-Only whole tokens inside content boundaries qualify for FP16.
+Historical matches use whole tokens inside content boundaries.
 Inspect `matched slots`, `FP16 rows` and `full prompt` in the server log.
 
 ## Active slot and temporary storage
@@ -168,3 +172,9 @@ can move between slot counts and context sizes when they fit. For plain
 full attention, an empty slot can also read a matching leading range from
 a larger snapshot. Hybrid and recurrent models need compatible state at
 the cutoff and skip snapshots that exceed the slot.
+
+## Quality and cache continuity benchmark
+
+See [multi-turn benchmark](kv-session-benchmark.md) for paired FP16,
+quantized, dynamic and sliding runs, with the optional prompt precision
+flags toggled and the same local model through Qode's native worker.

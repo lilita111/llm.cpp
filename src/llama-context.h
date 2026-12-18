@@ -58,7 +58,7 @@ struct llama_context {
     //   - etc.
     void sched_reserve();
 
-    bool set_partitioned_kv(uint32_t extra_cap, bool quantise_system);
+    bool set_partitioned_kv(uint32_t extra_cap, bool precision_system, bool precision_current);
     uint32_t partitioned_reusable_prefix(llama_seq_id seq, const uint32_t * system, uint32_t count, const uint32_t * current, uint32_t n_current, uint32_t past) const;
     void write_partitioned_system(llama_io_write_i & io, llama_seq_id seq) const;
     void read_partitioned_system(llama_io_read_i & io, llama_seq_id seq);
