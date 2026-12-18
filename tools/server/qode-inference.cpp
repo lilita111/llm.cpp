@@ -158,6 +158,9 @@ QODE_EXPORT int qode_inference_request(void * handle, const char * route, const 
         if (path == "/v1/chat/completions") res = e.routes->post_chat_completions(req);
         else if (path == "/v1/responses") res = e.routes->post_responses_oai(req);
         else if (path == "/v1/models") res = e.routes->get_models(req);
+        else if (path == "/apply-template") res = e.routes->post_apply_template(req);
+        else if (path == "/tokenize") res = e.routes->post_tokenize(req);
+        else if (path == "/detokenize") res = e.routes->post_detokenize(req);
         else throw std::runtime_error("Unsupported native route");
         if (!res) throw std::runtime_error("No native response");
         struct completion_guard {

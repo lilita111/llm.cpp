@@ -1758,6 +1758,43 @@ int main(int argc, char ** argv) {
         select({}, 0);
         t.assert_true("reset discards archive", !rows.file && rows.cells.empty());
     });
+    t.test("multi-block prompt text", [&](testing & t) {
+        std::string system;
+        std::string user;
+        server_turn_append_text(system, "FIRST");
+        server_turn_append_text(system, "SECOND");
+        server_turn_append_text(user, "THIRD");
+        server_turn_append_text(user, "FOURTH");
+        t.assert_equal("text-block separator", std::string("FIRST\nSECOND"), system);
+        const std::string rendered = "<|im_start|>system\n" + system + "<|im_end|>\n<|im_start|>user\n" + user + "<|im_end|>\n";
+        std::vector<size_t> ends;
+        for (size_t i = 1; i <= rendered.size(); ++i) {
+            ends.push_back(i);
+        }
+        const std::vector<server_turn_message> history = {{"system", system}, {"user", user}};
+        const auto selected = server_match_turn_rows(rendered, ends, history, 0);
+        t.assert_equal("mandatory multi-block rows", system.size() + user.size(), selected.size());
+        auto compact_history = history;
+        compact_history[0].text_compact = "FIRSTSECOND";
+        compact_history[1].text_compact = "THIRDFOURTH";
+        const std::string compact_rendered = "<|im_start|>system\nFIRSTSECOND<|im_end|>\n<|im_start|>user\nTHIRDFOURTH<|im_end|>\n";
+        ends.clear();
+        for (size_t i = 1; i <= compact_rendered.size(); ++i) {
+            ends.push_back(i);
+        }
+        const auto compact_selected = server_match_turn_rows(compact_rendered, ends, compact_history, 0);
+        t.assert_equal("mandatory concatenated block rows", compact_history[0].text_compact.size() + compact_history[1].text_compact.size(), compact_selected.size());
+        const std::vector<server_turn_message> trimmed_history = {
+            {"system", "Keep instructions.\n"}, {"user", "THIRD\nFOURTH", {}, "THIRDFOURTH\n"},
+        };
+        const std::string trimmed_rendered = "<|im_start|>system\nKeep instructions.<|im_end|>\n<|im_start|>user\nTHIRDFOURTH<|im_end|>\n";
+        ends.clear();
+        for (size_t i = 1; i <= trimmed_rendered.size(); ++i) {
+            ends.push_back(i);
+        }
+        const auto trimmed_selected = server_match_turn_rows(trimmed_rendered, ends, trimmed_history, 0);
+        t.assert_equal("template-trimmed trailing whitespace", std::string("Keep instructions.").size() + std::string("THIRDFOURTH").size(), trimmed_selected.size());
+    });
     t.test("matched history rows", [&](testing & t) {
         const std::string rendered = "Xred|yes|blue|tan|red fox|ok|red fox?|tool";
         std::vector<size_t> ends;

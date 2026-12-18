@@ -5811,12 +5811,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 for (const auto & message : messages) {
                     const auto role = json_value(message, "role", std::string());
                     std::string text;
+                    std::string text_compact;
                     if (message.contains("content") && message.at("content").is_string()) {
                         text = message.at("content").get<std::string>();
                     } else if (message.contains("content") && message.at("content").is_array()) {
                         for (const auto & part : message.at("content")) {
                             if (json_value(part, "type", std::string()) == "text") {
-                                text += part.at("text").get<std::string>();
+                                const auto part_text = part.at("text").get<std::string>();
+                                server_turn_append_text(text, part_text);
+                                text_compact += part_text;
                             }
                         }
                     }
@@ -5838,7 +5841,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                         const auto found = tool_queries.find(id);
                         tool_query = found == tool_queries.end() ? json_value(message, "name", std::string()) : found->second;
                     }
-                    history.push_back({role, std::move(text), std::move(tool_query)});
+                    history.push_back({role, std::move(text), std::move(tool_query), std::move(text_compact)});
                 }
                 std::vector<server_external_turn> external;
                 if (!params.qode_response_dir.empty()) {

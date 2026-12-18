@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <set>
 #include <stdexcept>
@@ -12,7 +13,16 @@ struct server_turn_message {
     std::string role;
     std::string text;
     std::string tool_query = {};
+    // Chat templates can join structured content blocks without adding separators.
+    std::string text_compact = {};
 };
+
+inline void server_turn_append_text(std::string & text, const std::string & part) {
+    if (!text.empty()) {
+        text += '\n';
+    }
+    text += part;
+}
 
 // Match complete terms. Ignore short ASCII words unless they are the entire query.
 inline std::set<std::string> server_turn_terms(const std::string & text) {
@@ -186,6 +196,7 @@ inline std::vector<uint32_t> server_match_turn_rows(const std::string & rendered
         return {};
     }
     std::vector<size_t> starts(messages.size(), std::string::npos);
+    std::vector<size_t> lengths(messages.size(), 0);
     size_t cursor = rendered.size();
     size_t latest = messages.size();
     for (size_t i = messages.size(); i-- > 0;) {
@@ -196,7 +207,29 @@ inline std::vector<uint32_t> server_match_turn_rows(const std::string & rendered
         if (text.empty()) {
             continue;
         }
-        const auto found = cursor < text.size() ? std::string::npos : rendered.rfind(text, cursor-text.size());
+        const std::string * matched = &text;
+        auto found = cursor < matched->size() ? std::string::npos : rendered.rfind(*matched, cursor-matched->size());
+        if (found == std::string::npos && !messages[i].text_compact.empty() && messages[i].text_compact != text) {
+            matched = &messages[i].text_compact;
+            found = cursor < matched->size() ? std::string::npos : rendered.rfind(*matched, cursor-matched->size());
+        }
+        std::string trimmed;
+        if (found == std::string::npos) {
+            for (const auto * candidate : {&text, &messages[i].text_compact}) {
+                trimmed = *candidate;
+                while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.back()))) {
+                    trimmed.pop_back();
+                }
+                if (trimmed.size() == candidate->size()) {
+                    continue;
+                }
+                matched = &trimmed;
+                found = cursor < matched->size() ? std::string::npos : rendered.rfind(*matched, cursor-matched->size());
+                if (found != std::string::npos) {
+                    break;
+                }
+            }
+        }
         if (found == std::string::npos) {
             if ((dynamic_cap || context_cap) && pin_current && (i == latest || messages[i].role == "system" || messages[i].role == "developer")) {
                 throw std::invalid_argument("cannot locate mandatory FP16 prompt in rendered tokens");
@@ -208,6 +241,7 @@ inline std::vector<uint32_t> server_match_turn_rows(const std::string & rendered
         }
         cursor = found;
         starts[i] = cursor;
+        lengths[i] = matched->size();
     }
     if (latest_first && latest < starts.size() && starts[latest] != std::string::npos) {
         *latest_first = std::upper_bound(ends.begin(), ends.end(), starts[latest])-ends.begin();
@@ -220,7 +254,7 @@ inline std::vector<uint32_t> server_match_turn_rows(const std::string & rendered
                     (i != latest && messages[i].role != "system" && messages[i].role != "developer")) {
                 continue;
             }
-            const size_t end = starts[i] + messages[i].text.size();
+            const size_t end = starts[i] + lengths[i];
             const size_t first = std::upper_bound(ends.begin(), ends.end(), starts[i]) - ends.begin();
             for (size_t j = first; j < ends.size() && (!j || ends[j-1] < end); ++j) {
                 if (!used[j]) {
