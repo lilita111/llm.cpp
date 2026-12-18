@@ -58,6 +58,8 @@ struct llama_context {
     //   - etc.
     void sched_reserve();
 
+    bool set_swa_kv(uint32_t window);
+    bool set_swa_qkv(uint32_t window);
     bool begin_prefix_turn(uint32_t count, const uint32_t * positions, uint32_t past, bool dynamic, llama_seq_id seq = 0);
     void synchronize();
 

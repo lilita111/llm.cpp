@@ -13,12 +13,47 @@ Use Q4_0 or Q8_0 for K and V. On interleaved models, add
 `--cache-type-k-swa f16 --cache-type-v-swa f16` for independent sliding
 cache precision. Sliding layers retain their original attention masks.
 
+## Independent precision and quantized windows
+
+Choose exactly one FP16 selection policy:
+
+- `--dynamic-kv`: relevance-ranked historical rows plus mandatory prompt pins.
+- `--swa-kv N`: the most recent N logical rows plus mandatory prompt pins,
+  without relevance ranking. The size is independent of the number of pins.
+  `--dyncap` applies only to relevance mode.
+
+Either mode accepts `--swa-qkv N` (alias `--dynamic-qkv N`). It limits
+unselected quantized attention to the last N positions, including the current
+token. Zero (the default) retains full quantized attention. Selected rows
+remain visible outside that window; the recent FP16 window also remains
+visible in sliding mode. Model-native SWA layers and recurrent state keep
+their original behavior. This is a logical mask, not KV eviction:
+the full quantized cache and temporary FP16 archive still occupy storage.
+
+For example, `--swa-kv 512 --swa-qkv 8192` keeps recent rows and pinned
+prompts at FP16 and limits other attention to the most recent 8192 tokens.
+During batched prefill the FP16 overlay is shared by the microbatch, so it
+keeps the union of the recent windows for its queries; it can include more
+than N rows. Use `-ub 1` for an exact per-token FP16 sliding window at the
+expense of prefill speed. The quantized mask is per-query. Disk snapshots
+from different window configurations are not interchangeable.
+
 ## Selection from readable history
 
 Send the full history on every Chat Completions or Responses request.
 The latest user text supplies the query. The full formatted prompt remains
 in the quantized cache, including unmatched history and the current request.
 System/developer content and the latest user message receive FP16 copies outside the historical budget. A miss retains these pins.
+
+A client-provided compaction summary in a system/developer message is
+therefore pinned during prefill and on later turns. A summary sent as the
+latest user message is pinned for that turn only. A summary in an ordinary
+older user/assistant message has no special status. A replacement prompt
+is evaluated from its validated common prefix: relocating the later part
+of an old KV prefix is not safe because its hidden states depend on the
+removed history. Raw completion requests do not expose chat role boundaries.
+A disk/RAM restore may have only quantized copies of the pinned positions;
+the original FP16 values become available again only after evaluation.
 
 The server splits an agent turn into readable inputs. Each old prompt,
 tool result and document body is a separate candidate paired with the

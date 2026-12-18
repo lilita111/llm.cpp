@@ -5050,6 +5050,8 @@ bool llama_context::begin_prefix_turn(uint32_t count, const uint32_t * positions
     size_t restored = 0;
     if (cparams.turn_rows) {
         for (auto & rows : *cparams.turn_rows) {
+            rows[seq].pins = selected;
+            rows[seq].swa_window = cparams.swa_kv;
             restored += rows[seq].refresh(selected, past, dynamic);
         }
     }
@@ -5057,6 +5059,41 @@ bool llama_context::begin_prefix_turn(uint32_t count, const uint32_t * positions
         LLAMA_LOG_INFO("dynamic KV: reused=%u selected=%u restored_projection_rows=%zu slot=%d\n", past, count, restored, seq);
     }
     return true;
+}
+
+bool llama_context::set_swa_kv(uint32_t window) {
+    if (window && (!cparams.turn_rows || !cparams.causal_attn)) {
+        return false;
+    }
+    synchronize();
+    cparams.swa_kv = window;
+    if (cparams.turn_rows) {
+        for (auto & layer : *cparams.turn_rows) {
+            for (auto & rows : layer) {
+                rows.swa_window = window;
+            }
+        }
+    }
+    sched_need_reserve = true;
+    return true;
+}
+
+bool llama_set_swa_kv(llama_context * ctx, uint32_t window) {
+    return ctx->set_swa_kv(window);
+}
+
+bool llama_context::set_swa_qkv(uint32_t window) {
+    if (window && (!cparams.turn_rows || !cparams.causal_attn)) {
+        return false;
+    }
+    synchronize();
+    cparams.swa_qkv = window;
+    sched_need_reserve = true;
+    return true;
+}
+
+bool llama_set_swa_qkv(llama_context * ctx, uint32_t window) {
+    return ctx->set_swa_qkv(window);
 }
 
 bool llama_begin_matched_turn(llama_context * ctx, const uint32_t * positions, uint32_t count) {

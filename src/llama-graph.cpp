@@ -762,7 +762,7 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     // the mask is left unallocated when the graph only stores K/V without attending
     // (e.g. DFlash's KV-injection pass)
     if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
-        mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+        mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn, &cparams);
     }
 }
 
@@ -897,7 +897,7 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     }
 
     // the kq mask guards on its own buffer: shared cells leave idxs unbacked while the mask stays live
-    mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+    mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn, &cparams);
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
@@ -1321,7 +1321,7 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
     mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
 
     // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA)
-    mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+    mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn, &cparams);
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
@@ -1419,7 +1419,7 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
     }
 
     if (inp_attn->self_attn_mask.raw && inp_attn->self_attn_mask.raw->buffer) {
-        attn_ctx->get_base()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+        attn_ctx->get_base()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn, &cparams);
     }
 
     // swa tensors may not be allocated if there are no SWA attention layers
@@ -1493,7 +1493,7 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
     }
 
     if (inp_attn->self_attn_mask.raw && inp_attn->self_attn_mask.raw->buffer) {
-        attn_ctx->get_base()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+        attn_ctx->get_base()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn, &cparams);
     }
 
     if (self_rel_pos->buffer) {
@@ -3582,6 +3582,7 @@ static void turn_overlay(ggml_tensor * dst, int ith, int, void * userdata) {
         if (!rows.selected) {
             continue;
         }
+        rows.slide(positions + start, local.size());
         rows.capture(positions + start, local.data(), static_cast<const char *>(cur->data) + start*cur->nb[2],
                      cur->nb[2], local.size(), width);
         rows.overlay(static_cast<ggml_fp16_t *>(dst->data) + (stream - first)*dst->ne[2]*width, dst->ne[2]);

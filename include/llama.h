@@ -1150,6 +1150,13 @@ extern "C" {
     // Preserve the validated prefix and change precision of selected logical rows.
     LLAMA_API bool llama_refresh_dynamic_kv(struct llama_context * ctx, const uint32_t * positions, uint32_t count, uint32_t past);
 
+    // Configure recent FP16 rows in addition to explicitly selected pins. Set before decoding.
+    LLAMA_API bool llama_set_swa_kv(struct llama_context * ctx, uint32_t window);
+
+    // Configure a logical rolling window for unselected rows in dynamic KV. Set before decoding.
+    // Zero restores full attention. Native model SWA masks are unchanged.
+    LLAMA_API bool llama_set_swa_qkv(struct llama_context * ctx, uint32_t window);
+
     // Clear a single CPU stream and preserve sorted, unique positions at F16 during replay.
     LLAMA_API bool llama_begin_matched_turn(struct llama_context * ctx, const uint32_t * positions, uint32_t count);
 

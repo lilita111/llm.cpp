@@ -206,6 +206,10 @@ static std::string config_field(const std::string & config, const char * key) {
 // the load-bearing fields must match: architecture, kv types, recurrent rollback depth
 // draft presence is not checked: unused draft blobs are skipped on read, a missing draft starts cold
 static bool config_compatible(const std::string & saved, const std::string & current, bool force_mtp_off = false) {
+    if (config_field(saved, "qkv_window=") != config_field(current, "qkv_window=") ||
+            config_field(saved, "fp16_window=") != config_field(current, "fp16_window=")) {
+        return false;
+    }
     if (saved.empty()) {
         return true; // older files carry no config, the runtime quarantine covers them
     }
@@ -232,6 +236,12 @@ static std::string config_folder_name(const std::string & config) {
         key += field;
         key += config_field(config, field);
         key += ' ';
+    }
+    if (!config_field(config, "fp16_window=").empty()) {
+        key += "fp16_window=" + config_field(config, "fp16_window=") + " ";
+    }
+    if (!config_field(config, "qkv_window=").empty()) {
+        key += "qkv_window=" + config_field(config, "qkv_window=");
     }
     return string_format("np%s-ctx%s-k%s-v%s-rs%s-%s",
             config_field(config, "slots=").c_str(),
@@ -1673,6 +1683,14 @@ std::string server_prompt_cache_disk_compat(const common_params & params) {
     compat_add(buf, (int32_t) params.cache_type_k);
     compat_add(buf, (int32_t) params.cache_type_v);
     compat_add(buf, (uint8_t) params.swa_full);
+    if (params.swa_kv) {
+        compat_add(buf, std::string("fp16-window-v1"));
+        compat_add(buf, params.swa_kv);
+    }
+    if (params.swa_qkv) {
+        compat_add(buf, std::string("qkv-window-v1"));
+        compat_add(buf, params.swa_qkv);
+    }
 
     compat_add(buf, params.rope_freq_base);
     compat_add(buf, params.rope_freq_scale);
@@ -1731,6 +1749,14 @@ std::string server_prompt_cache_disk_compat_shared(const llama_model * model, co
     compat_add(buf, (int32_t) params.cache_type_k);
     compat_add(buf, (int32_t) params.cache_type_v);
     compat_add(buf, (uint8_t) params.swa_full);
+    if (params.swa_kv) {
+        compat_add(buf, std::string("fp16-window-v1"));
+        compat_add(buf, params.swa_kv);
+    }
+    if (params.swa_qkv) {
+        compat_add(buf, std::string("qkv-window-v1"));
+        compat_add(buf, params.swa_qkv);
+    }
 
     compat_add(buf, params.rope_freq_base);
     compat_add(buf, params.rope_freq_scale);

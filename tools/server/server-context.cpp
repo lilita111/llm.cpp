@@ -1347,7 +1347,11 @@ private:
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
         const bool has_spec = has_draft || spec_mtp;
 
-        if (params.dynamic_kv_cap > 0 && !params.dynamic_kv) {
+        if (params.swa_qkv && !params.dynamic_kv) {
+            SRV_ERR("%s", "--swa-qkv requires --dynamic-kv or --swa-kv\n");
+            return false;
+        }
+        if (params.dynamic_kv_cap > 0 && (!params.dynamic_kv || params.swa_kv)) {
             SRV_ERR("%s", "--dyncap requires --dynamic-kv\n");
             return false;
         }
@@ -1488,6 +1492,20 @@ private:
                 SRV_ERR("unsupported turn prefix model: %s\n", arch);
                 return false;
             }
+        }
+        if (params_base.swa_kv && !llama_set_swa_kv(ctx_tgt, params_base.swa_kv)) {
+            SRV_ERR("%s", "cannot initialize FP16 sliding window\n");
+            return false;
+        }
+        if (params_base.swa_kv) {
+            SRV_INF("dynamic KV: FP16 sliding window=%d (system and latest prompt pinned)\n", params_base.swa_kv);
+        }
+        if (params_base.swa_qkv && !llama_set_swa_qkv(ctx_tgt, params_base.swa_qkv)) {
+            SRV_ERR("%s", "cannot initialize quantized KV window\n");
+            return false;
+        }
+        if (params_base.swa_qkv) {
+            SRV_INF("dynamic KV: quantized attention window=%d (selected rows retained)\n", params_base.swa_qkv);
         }
         srv_stages().banner("32", "STAGE 3/9 : MODEL LOADED");
 
@@ -1837,7 +1855,7 @@ private:
                 char model_desc[128];
                 llama_model_desc(model_tgt, model_desc, sizeof(model_desc));
 
-                const std::string disk_config = string_format(
+                std::string disk_config = string_format(
                         "model=%s arch=%s quant=%s slots=%d n_ctx=%d kv_unified=%s cache_k=%s cache_v=%s rs_seq=%u%s%s",
                         model_name.c_str(), model_desc, cache_quant.c_str(),
                         params_base.n_parallel, n_ctx, params_base.kv_unified ? "true" : "false",
@@ -1846,6 +1864,12 @@ private:
                         params_base.speculative.draft.mparams.path.empty() ? "" : " draft=",
                         params_base.speculative.draft.mparams.path.empty() ? "" : params_base.speculative.draft.mparams.path.c_str());
 
+                if (params_base.swa_kv) {
+                    disk_config += string_format(" fp16_window=%d", params_base.swa_kv);
+                }
+                if (params_base.swa_qkv) {
+                    disk_config += string_format(" qkv_window=%d", params_base.swa_qkv);
+                }
                 prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
                         params_base.cache_disk_path, disk_compat, cache_quant, limit_size,
                         mctx != nullptr, model_name, false, params_base.cache_disk_force_read, disk_config,
@@ -5776,7 +5800,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     history.push_back({role, std::move(text), std::move(tool_query)});
                 }
                 size_t selected = 0, pinned = 0;
-                task.matched_rows = server_match_turn_rows(rendered, ends, history, params.turn_prefix_budget,
+                task.matched_rows = server_match_turn_rows(rendered, ends, history, params.swa_kv ? 0 : params.turn_prefix_budget,
                         &selected, true, params.dynamic_kv_cap, meta->slot_n_ctx, &pinned);
                 SRV_INF("matched slots=%zu FP16 rows=%zu full prompt=%zu pinned=%zu historical=%zu dyncap=%d slot_ctx=%d\n",
                         selected, task.matched_rows.size(), ids.size(), pinned,

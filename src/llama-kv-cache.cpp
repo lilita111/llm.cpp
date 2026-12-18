@@ -1727,6 +1727,7 @@ struct args_set_input_attn_mask {
 
     // every token of a sequence reuses the mask row of the first one (dspark draft blocks)
     bool block_uniform;
+    const llama_cparams * cparams;
 };
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
@@ -1745,6 +1746,10 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     const int64_t n_tps    = args.n_tps;
 
     const int32_t * rows_all = args.rows;
+    const uint32_t qwindow = causal && !swa && args.cparams && args.cparams->swa_qkv ?
+            std::max(args.cparams->swa_qkv, args.cparams->swa_kv) : 0;
+    const uint32_t mask_window = std::max(n_swa, qwindow);
+    const bool reuse_mask = !alibi;
 
     const T mask_keep = llama_cast<T>(0.0f);
     const T mask_drop = llama_cast<T>(-INFINITY);
@@ -1777,6 +1782,10 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
             const llama_seq_id seq_id = ubatch->seq_id[i][0];
 
             const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+            const std::vector<uint32_t> * selected = nullptr;
+            if (qwindow && args.cparams->turn_rows && !args.cparams->turn_rows->empty()) {
+                selected = args.cparams->turn_rows->front().at(seq_id).pins.get();
+            }
 
             // shared mask rows: every query of the sequence uses the row of its first token
             const uint32_t iq = args.block_uniform ? seq_first[seq_id] : i;
@@ -1800,7 +1809,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
             auto & idxs = seq_idxs[seq_id];
 
-            if (!alibi) {
+            if (reuse_mask) {
                 if (seq_srct.find(seq_id) != seq_srct.end()) {
                     const uint32_t srct = seq_srct[seq_id];
 
@@ -1811,7 +1820,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                     prev = true;
                 } else {
                     idxs.clear();
-                    idxs.reserve(ubatch->n_tokens + n_swa + 32);
+                    idxs.reserve(std::min<int64_t>(n_kv, int64_t(ubatch->n_tokens) + mask_window + 32));
 
                     seq_srct[seq_id] = i;
                 }
@@ -1822,7 +1831,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 uint32_t c = jj;
 
                 // we have an exiting mask for this sequence -> update just seq_idxs
-                if (!alibi) {
+                if (reuse_mask) {
                     if (prev) {
                         if (jj >= idxs.size()) {
                             break;
@@ -1846,10 +1855,10 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
                 p0 = cells.pos_get(j);
 
-                if (!alibi) {
+                if (reuse_mask) {
                     if (!prev) {
-                        // record all cells for which: p0 >= seq_pos_min[seq_id] - n_swa - 32
-                        if (p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
+                        // record cells whose causal or window visibility can change within the batch
+                        if (int64_t(p0) + mask_window + 32 >= seq_pos_min[seq_id]) {
                             idxs.push_back(c);
                         }
                     }
@@ -1871,6 +1880,10 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                             }
                         }
                     }
+                }
+
+                if (!llama_turn_row_visible(p0, p1, qwindow, selected)) {
+                    goto skip;
                 }
 
                 // apply SWA if any
@@ -1935,7 +1948,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
-void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
+void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn, const llama_cparams * cparams) const {
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.rows->buffer));
@@ -1994,6 +2007,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.n_tps            =*/ n_tps,
             /*.rows             =*/ rows,
             /*.block_uniform    =*/ attn_mask.block_uniform,
+            /*.cparams          =*/ cparams,
         };
 
         if (dst->type == GGML_TYPE_F16) {
@@ -3651,8 +3665,8 @@ void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_uba
     kv->set_input_v_idxs(dst, ubatch, sinfos[i_cur]);
 }
 
-void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
-    kv->set_input_attn_mask(attn_mask, ubatch, causal_attn);
+void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn, const llama_cparams * cparams) const {
+    kv->set_input_attn_mask(attn_mask, ubatch, causal_attn, cparams);
 }
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {

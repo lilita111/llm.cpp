@@ -170,6 +170,8 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `-cms, --checkpoint-min-step N` | minimum spacing between context checkpoints in tokens (default: 8192, 0 = no minimum)<br/>(env: LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT) |
 | `-cram, --cache-ram N` | set the maximum cache size in MiB (default: 8192, 0 for decision models, -1 - no limit, 0 - disable)[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)<br/>(env: LLAMA_ARG_CACHE_RAM) |
 | `--dynamic-kv` | Match FP16 rows over quantized CPU history. See [requirements](../../docs/matched-turn-rows.md). |
+| `--swa-kv N` | Recent N FP16 rows plus pinned prompts; mutually exclusive with `--dynamic-kv`. |
+| `--swa-qkv N, --dynamic-qkv N` | Optional quantized attention window for either FP16 policy; 0 = full history (default). This does not evict storage. |
 | `--cache-disk PATH` | Save and reuse prefix snapshots in an existing directory with RAM caching enabled (env LLAMA_ARG_CACHE_DISK). |
 | `-kvu, --kv-unified, -no-kvu, --no-kv-unified` | use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)<br/>(env: LLAMA_ARG_KV_UNIFIED) |
 | `--cache-idle-slots, --no-cache-idle-slots` | save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_IDLE_SLOTS) |

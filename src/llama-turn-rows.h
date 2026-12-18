@@ -8,6 +8,14 @@
 #include <memory>
 #include <vector>
 
+// A selected row remains visible outside the quantized window. Causality and
+// sequence membership are still checked by the caller.
+inline bool llama_turn_row_visible(int32_t key, int32_t query, uint32_t window,
+        const std::vector<uint32_t> * selected) {
+    return !window || int64_t(query) - key < window ||
+            (selected && std::binary_search(selected->begin(), selected->end(), uint32_t(key)));
+}
+
 // One append/overwrite stream for one projection of a full attention layer.
 // Logical positions address the file. Attention reads physical KV cells.
 struct llama_turn_rows {
@@ -20,6 +28,8 @@ struct llama_turn_rows {
     size_t width = 0;
     std::vector<int32_t> cells;
     std::shared_ptr<const std::vector<uint32_t>> selected;
+    std::shared_ptr<const std::vector<uint32_t>> pins;
+    uint32_t swa_window = 0;
     std::vector<ggml_fp16_t> data;
     std::vector<ggml_fp16_t> batch;
 
@@ -71,6 +81,27 @@ struct llama_turn_rows {
         data.swap(replacement);
         selected = std::move(next);
         return restored;
+    }
+
+    // One attention input is shared by the microbatch: keep the union of its recent windows.
+    void slide(const int32_t * pos, size_t count) {
+        if (!swa_window || !count) {
+            return;
+        }
+        const auto bounds = std::minmax_element(pos, pos + count);
+        GGML_ASSERT(*bounds.first >= 0);
+        const uint32_t first = uint32_t(std::max<int64_t>(0, int64_t(*bounds.first) - swa_window + 1));
+        const uint32_t last = uint32_t(*bounds.second);
+        auto next = std::make_shared<std::vector<uint32_t>>();
+        if (pins) {
+            *next = *pins;
+        }
+        for (uint32_t p = first; p <= last; ++p) {
+            next->push_back(p);
+        }
+        std::sort(next->begin(), next->end());
+        next->erase(std::unique(next->begin(), next->end()), next->end());
+        refresh(std::move(next), *bounds.first, true);
     }
 
     void capture(const int32_t * pos, const int64_t * idx, const char * src, size_t stride,

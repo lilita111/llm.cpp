@@ -1726,10 +1726,38 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--dynamic-kv"},
         "retain the active KV prefix and promote relevant rows from a temporary FP16 archive",
         [](common_params & params) {
+            if (params.swa_kv) {
+                throw std::invalid_argument("--dynamic-kv and --swa-kv are mutually exclusive");
+            }
             params.dynamic_kv = true;
             params.match_turn_rows = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--swa-kv"}, "N",
+        "retain the most recent N KV rows at FP16 plus pinned prompts (exclusive with --dynamic-kv)",
+        [](common_params & params, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument("FP16 sliding window must be positive");
+            }
+            if (params.dynamic_kv && !params.swa_kv) {
+                throw std::invalid_argument("--dynamic-kv and --swa-kv are mutually exclusive");
+            }
+            params.dynamic_kv = true;
+            params.match_turn_rows = true;
+            params.swa_kv = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--swa-qkv", "--dynamic-qkv"}, "N",
+        "limit quantized attention to the last N tokens while retaining selected FP16 rows (0 = full history; requires --dynamic-kv or --swa-kv)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("quantized KV window must be non-negative");
+            }
+            params.swa_qkv = value;
+        }
+    ).set_env("LLAMA_ARG_SWA_QKV").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"-d", "--dyncap"}, "N",
         string_format("maximum selected dynamic FP16 KV token rows per session, including pinned prompts, within the overall context size (default: %d = legacy history budget; requires --dynamic-kv)", params.dynamic_kv_cap),
