@@ -1803,6 +1803,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_DISK").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-disk-keep"}, "N",
+        string_format("keep the newest N disk prefixes per named session, plus its cold-start anchor (default: %d, 0 = unlimited)", params.cache_disk_keep),
+        [](common_params & params, const std::string & value) {
+            if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
+                throw std::invalid_argument("--cache-disk-keep must be a non-negative integer");
+            }
+            params.cache_disk_keep = std::stoi(value);
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_KEEP").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",

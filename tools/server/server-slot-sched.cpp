@@ -7,6 +7,7 @@
 #include "../../src/llama-ext.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cinttypes>
 #include <fstream>
@@ -439,10 +440,11 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
 
 server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, const std::string & compat, const std::string & quant, size_t limit_size, bool has_mtmd,
                                                    const std::string & model_id, bool per_model, bool force_read, const std::string & config,
-                                                   const std::vector<std::string> & force_files, bool log_startup, bool force_mtp_off)
+                                                   const std::vector<std::string> & force_files, bool log_startup, bool force_mtp_off,
+                                                   size_t keep_per_session)
         : dir(dir), model_code("model-" + hash_sha256_hex(model_id.data(), model_id.size()).substr(0, 32)),
           compat(compat), quant(quant), config(config), config_dir(flat_config_name(quant, config_folder_name(config))), force_files(force_files),
-          limit_size(limit_size), has_mtmd(has_mtmd), force_read(force_read), force_mtp_off(force_mtp_off),
+          limit_size(limit_size), has_mtmd(has_mtmd), force_read(force_read), force_mtp_off(force_mtp_off), keep_per_session(keep_per_session),
           lock((this->dir / ".lock").string()) {
     GGML_UNUSED(per_model); // obsolete internal constructor argument
     server_cache_disk_lock guard(lock);
@@ -714,12 +716,16 @@ server_prompt_cache_disk_stats server_prompt_cache_disk::get_stats() const {
     return res;
 }
 
+bool server_prompt_cache_disk::is_anchor(const server_prompt_cache_disk_entry & entry) const {
+    return string_starts_with(entry.name, "system-") ||
+            is_cache_path(dir / (entry.name + ".anchor"), fs::file_type::regular) ||
+            is_cache_path(cache_entry_path(dir, entry).string() + ".anchor", fs::file_type::regular);
+}
+
 bool server_prompt_cache_disk::remove(entry_list::iterator it) {
     std::error_code ec;
     const auto path = cache_entry_path(dir, *it);
-    if (string_starts_with(it->name, "system-") ||
-            is_cache_path(dir / (it->name + ".anchor"), fs::file_type::regular) ||
-            is_cache_path(path.string() + ".anchor", fs::file_type::regular)) {
+    if (is_anchor(*it)) {
         return false;
     }
     fs::remove(path, ec);
@@ -739,7 +745,54 @@ void server_prompt_cache_disk::touch(entry_list::iterator it) {
     entries.splice(entries.end(), entries, it);
 }
 
-bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std::string * written_key) {
+static constexpr const char * session_field = " lcp_session=";
+
+// Called after refresh under the directory lock. Reads change mtime, so persist save order in the v2 trailer.
+server_prompt_cache_disk::retention_plan server_prompt_cache_disk::plan_retention(const std::string & session_key, bool system_anchor) {
+    retention_plan plan{config, system_anchor, 0, {}};
+    if (session_key.empty()) {
+        return plan;
+    }
+
+    const std::string tag = session_field + hash_sha256_hex(session_key.data(), session_key.size()) + ":";
+    uint64_t latest = 0;
+    std::vector<std::pair<uint64_t, entry_list::iterator>> history;
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if (it->model_code != model_code || it->config_dir != config_dir || it->foreign || it->incompatible) {
+            continue;
+        }
+        const auto pos = it->saved_config.rfind(tag);
+        if (pos == std::string::npos) {
+            continue;
+        }
+        const char * end = it->saved_config.data() + it->saved_config.size();
+        uint64_t seq = 0;
+        const auto parsed = std::from_chars(it->saved_config.data() + pos + tag.size(), end, seq);
+        if (parsed.ec != std::errc() || parsed.ptr != end || seq == 0 || seq == UINT64_MAX) {
+            continue;
+        }
+        latest = std::max(latest, seq);
+        if (is_anchor(*it)) {
+            // A later cold miss (e.g. after compaction) must not create another permanent root.
+            plan.system_anchor = false;
+        } else {
+            history.emplace_back(seq, it);
+        }
+    }
+    plan.saved_config += tag + std::to_string(latest + 1);
+    if (!keep_per_session || plan.system_anchor || history.size() < keep_per_session) {
+        return plan;
+    }
+
+    std::sort(history.begin(), history.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+    for (size_t i = 0; i <= history.size() - keep_per_session; ++i) {
+        plan.expired.push_back(history[i].second);
+        plan.reclaimable += history[i].second->size;
+    }
+    return plan;
+}
+
+bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std::string * written_key, const std::string & session_key) {
     if (written_key) {
         written_key->clear();
     }
@@ -753,8 +806,6 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
 
     server_cache_disk_header header;
     header.hash = tokens.get_hash(tokens.size());
-
-    const std::string name = (state.system_anchor ? "system-" : "") + make_name(compat, header.hash);
 
     std::vector<char> tokens_data;
     try {
@@ -772,19 +823,9 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
     header.size_tokens   = tokens_data.size();
     header.size_main     = state.data.main.size();
     header.size_drft     = state.data.drft.size();
-    header.size_config   = config.size();
 
     for (const auto & ckpt : state.prompt.checkpoints) {
         header.size_checkpoints += sizeof(server_cache_disk_checkpoint) + ckpt->data_tgt.size() + ckpt->data_dft.size() + ckpt->data_spec.size();
-    }
-
-    const size_t size_hashes = hashes.size() * sizeof(server_tokens::prefix_hash);
-    const size_t size_file   = sizeof(header) + size_hashes + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints + header.size_config;
-
-    if (limit_size > 0 && size_file > limit_size) {
-        SRV_WRN(" - prompt size %.3f MiB exceeds disk cache size limit %.3f MiB, skipping\n",
-                size_file / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
-        return false;
     }
 
     server_cache_disk_lock guard(lock);
@@ -804,8 +845,14 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
     // under the directory lock, including the source's partial final block.
     refresh();
 
+    const auto plan = plan_retention(session_key, state.system_anchor);
+    const std::string name = (plan.system_anchor ? "system-" : "") + make_name(compat, header.hash);
+    header.size_config = plan.saved_config.size();
+    const size_t size_hashes = hashes.size() * sizeof(server_tokens::prefix_hash);
+    const size_t size_file   = sizeof(header) + size_hashes + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints + header.size_config;
+
     const auto retire_source = [&](const std::string & new_key) {
-        if (state.disk_from.empty() || state.disk_from == new_key) {
+        if (!session_key.empty() || state.disk_from.empty() || state.disk_from == new_key) {
             return;
         }
 
@@ -819,8 +866,10 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
             return;
         }
 
-        if (string_starts_with(source->name, "system-") ||
-                is_cache_path(dir / (source->name + ".anchor"), fs::file_type::regular)) {
+        if (source->saved_config.find(session_field) != std::string::npos) {
+            return; // an unkeyed request cannot retire a named session's prefix
+        }
+        if (is_anchor(*source)) {
             SRV_INF("lcp_disk: retaining system anchor '%s' (%zu tokens)\n",
                     state.disk_from.c_str(), source->n_tokens);
             return;
@@ -845,7 +894,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
     };
 
     for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (it->model_code == model_code && it->config_dir == config_dir && (it->name == name || it->name == "system-" + name) && !it->incompatible) {
+        if (it->model_code == model_code && it->config_dir == config_dir && snapshot_id(it->name) == snapshot_id(name) && !it->incompatible) {
             SRV_TRC(" - prompt is already on disk, '%s'\n", name.c_str());
             touch(it);
             const std::string key = cache_entry_key(*it);
@@ -865,8 +914,8 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
         return false;
     }
 
-    // over the limit: keep the existing prefixes, skip the new save
-    if (limit_size > 0 && size() + size_file > limit_size) {
+    // Account only for this session's pending rotation. Never unlink before a successful publish.
+    if (limit_size > 0 && (size_file > limit_size || size() - plan.reclaimable > limit_size - size_file)) {
         SRV_WRN(" - prompt size %.3f MiB does not fit the disk cache limit %.3f MiB (used %.3f MiB), not saving - free space manually or raise LLAMA_ARG_CACHE_DISK_MAX_SIZE\n",
                 size_file / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0), size() / (1024.0 * 1024.0));
         return false;
@@ -899,12 +948,11 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
             write_bytes(out, ckpt->data_spec.data(), ckpt->data_spec.size());
         }
 
-        write_bytes(out, config.data(), config.size());
+        write_bytes(out, plan.saved_config.data(), plan.saved_config.size());
 
-        out.flush();
+        out.close();
         if (!out.good()) {
             SRV_ERR("failed to write '%s'\n", path_tmp.string().c_str());
-            out.close();
             fs::remove(path_tmp, ec);
             return false;
         }
@@ -925,12 +973,13 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
     entry.quant            = quant;
     entry.config_dir       = config_dir;
     entry.name             = name;
+    entry.indexed_path     = path.lexically_relative(dir).generic_string();
     entry.size             = size_file;
     entry.t_used           = fs::last_write_time(path, ec);
     entry.n_tokens         = tokens.size();
     entry.hash             = header.hash;
     entry.hashes           = hashes;
-    entry.saved_config     = config;
+    entry.saved_config     = plan.saved_config;
     entry.version          = header.version;
     entry.n_checkpoints    = header.n_checkpoints;
     entry.size_main        = header.size_main;
@@ -949,15 +998,21 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
         *written_key = cache_entry_key(entries.back());
     }
 
-    // Publish the new snapshot first; only then retire its fully covered source.
-    // Unrelated entries can be shared roots or independent session branches.
     retire_source(cache_entry_key(entries.back()));
+    for (auto it : plan.expired) {
+        const auto key = cache_entry_key(*it);
+        const auto bytes = it->size;
+        if (remove(it)) {
+            ++stats.n_evictions;
+            SRV_INF("lcp_disk: session window keep=%zu removed '%s' (%.1f MiB)\n", keep_per_session, key.c_str(), bytes / 1048576.0);
+        }
+    }
 
     SRV_INF("lcp_disk: saved %zu tokens, %.1f MiB in %.2f s (%.1f MiB/s), '%s' (main=%.1f MiB, drft=%.1f MiB, ckpts=%" PRIu64 "/%.1f MiB, cfg=%zu B)\n",
             tokens.size(), size_file / 1048576.0, (ggml_time_us() - t_start) / 1000000.0,
             size_file / 1048576.0 / ((ggml_time_us() - t_start) / 1000000.0), name.c_str(),
             header.size_main / 1048576.0, header.size_drft / 1048576.0, header.n_checkpoints,
-            header.size_checkpoints / 1048576.0, config.size());
+            header.size_checkpoints / 1048576.0, plan.saved_config.size());
 
     return true;
 }
@@ -1216,7 +1271,8 @@ bool server_prompt_cache_disk::has_exact(const server_tokens & tokens, std::stri
     }
     const std::string name = make_name(compat, tokens.get_hash(tokens.size()));
     for (const auto & entry : entries) {
-        if (entry.model_code == model_code && entry.config_dir == config_dir && !entry.incompatible && snapshot_id(entry.name) == name) {
+        if (entry.model_code == model_code && entry.config_dir == config_dir && !entry.incompatible && snapshot_id(entry.name) == name &&
+                is_cache_path(cache_entry_path(dir, entry), fs::file_type::regular)) {
             if (key) {
                 *key = cache_entry_key(entry);
             }

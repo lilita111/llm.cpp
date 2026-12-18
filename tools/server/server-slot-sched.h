@@ -92,7 +92,7 @@ struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
 
-    // non-empty when the state was restored from a disk entry: saving replaces that entry
+    // Last durable prefix. Unkeyed extensions can retire an unkeyed source.
     std::string disk_from;
 
     // human-readable config the state was saved with, empty for older files
@@ -174,7 +174,8 @@ struct server_prompt_cache_disk {
     // limit_size: in bytes, 0 = no limit
     server_prompt_cache_disk(const std::string & dir, const std::string & compat, const std::string & quant, size_t limit_size, bool has_mtmd,
                              const std::string & model_id, bool per_model, bool force_read, const std::string & config,
-                             const std::vector<std::string> & force_files = {}, bool log_startup = false, bool force_mtp_off = false);
+                             const std::vector<std::string> & force_files = {}, bool log_startup = false, bool force_mtp_off = false,
+                             size_t keep_per_session = 0);
 
     const std::string & get_model_code() const { return model_code; }
 
@@ -190,9 +191,9 @@ struct server_prompt_cache_disk {
 
     server_prompt_cache_disk_stats get_stats() const;
 
-    // keeps the saved prompts that are a prefix of this one, removes the oldest files if over the limit
+    // The request owns the new snapshot, even when it restored another session's prefix.
     // written_key (optional): key of the entry the state was written to, for lineage tracking
-    bool save(const server_prompt_cache_state & state, std::string * written_key = nullptr);
+    bool save(const server_prompt_cache_state & state, std::string * written_key = nullptr, const std::string & session_key = {});
 
     // loads the saved prompt that shares the longest prefix with the tokens
     // n_prefix_min: the saved prompt must share more tokens than this
@@ -221,6 +222,16 @@ struct server_prompt_cache_disk {
 
 private:
     using entry_list = std::list<server_prompt_cache_disk_entry>;
+
+    struct retention_plan {
+        std::string saved_config;
+        bool system_anchor;
+        size_t reclaimable = 0;
+        std::vector<entry_list::iterator> expired;
+    };
+
+    retention_plan plan_retention(const std::string & session_key, bool system_anchor);
+    bool is_anchor(const server_prompt_cache_disk_entry & entry) const;
 
     void lcp_index(const std::string & model_id) const;
 
@@ -257,6 +268,7 @@ private:
     bool has_mtmd;
     bool force_read;
     bool force_mtp_off = false;
+    size_t keep_per_session;
 
     // oldest first
     entry_list entries;

@@ -406,7 +406,7 @@ struct server_slot {
     }
 
     // Persist the evaluated prompt, never its generated continuation.
-    void persist_prompt(server_prompt_cache & cache, bool system_anchor = false) const {
+    void persist_prompt(server_prompt_cache & cache, const server_task & request, bool system_anchor = false) const {
         if (!cache.disk ||
                 prompt.tokens.size() < server_tokens::hash_block_size ||
                 prompt.lora_changed || !are_lora_equal(prompt.lora, cache.disk_lora)) {
@@ -443,10 +443,10 @@ struct server_slot {
             return;
         }
         std::string key;
-        if (cache.disk->save(state, &key)) {
+        if (cache.disk->save(state, &key, request.params.cache_session)) {
             disk_src = std::move(key);
             SLT_INF(*this, "saved %s prefix: %zu tokens, %zu checkpoints\n",
-                    system_anchor ? "cold system" : "prompt", prompt.tokens.size(), prompt.checkpoints.size());
+                    disk_src.find("/system-") != std::string::npos ? "cold system" : "prompt", prompt.tokens.size(), prompt.checkpoints.size());
         } else {
             SLT_WRN(*this, "%s", "prompt snapshot was not persisted\n");
         }
@@ -1251,7 +1251,7 @@ private:
             if (slot.state == SLOT_STATE_PROCESSING_PROMPT && slot.task &&
                     slot.task->type == SERVER_TASK_TYPE_COMPLETION && slot.task->params.cache_prompt &&
                     !slot.task->is_stateless() && slot.prompt.tokens.size() < (size_t) slot.task->n_tokens()) {
-                slot.persist_prompt(*prompt_cache);
+                slot.persist_prompt(*prompt_cache, *slot.task);
             }
         }
     }
@@ -1765,7 +1765,7 @@ private:
                         slot.task_prev && slot.task_prev->type == SERVER_TASK_TYPE_COMPLETION &&
                         slot.task_prev->params.cache_prompt && !slot.task_prev->is_stateless() &&
                         slot.prompt.tokens.size() < (size_t) slot.task_prev->n_tokens()) {
-                    slot.persist_prompt(*prompt_cache);
+                    slot.persist_prompt(*prompt_cache, *slot.task_prev);
                 }
             };
 
@@ -1894,7 +1894,7 @@ private:
                 prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
                         params_base.cache_disk_path, disk_compat, cache_quant, limit_size,
                         mctx != nullptr, model_name, false, params_base.cache_disk_force_read, disk_config,
-                        params_base.cache_force_load, !is_resume, params_base.force_mtp_off);
+                        params_base.cache_force_load, !is_resume, params_base.force_mtp_off, params_base.cache_disk_keep);
 
                 if (params_base.force_mtp_off && params_base.speculative.need_n_rs_seq() == 0) {
                     SRV_INF("%s", "MTP conversion enabled: rs_replay disk prefixes will be converted on load\n");
@@ -5247,7 +5247,7 @@ private:
                 if (prompt_cache && prompt_cache->disk &&
                         slot.task->type == SERVER_TASK_TYPE_COMPLETION && slot.task->params.cache_prompt &&
                         !slot.task->is_stateless()) {
-                    slot.persist_prompt(*prompt_cache, slot.stats.n_prompt_cached == 0);
+                    slot.persist_prompt(*prompt_cache, *slot.task, slot.stats.n_prompt_cached == 0);
                 }
 
                 if (slot.can_speculate()) {
@@ -5844,6 +5844,21 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.apply_chat_session(chat_session);
 
             task.id_slot = json_value(data, "id_slot", -1);
+            // A slot may serve unrelated conversations. Only prune for an explicit client identity.
+            if (params.save_prefixes) {
+                for (const char * field : {"session_id", "conversation_id"}) {
+                    task.params.cache_session = json_value(data, field, std::string());
+                    if (!task.params.cache_session.empty()) {
+                        break;
+                    }
+                }
+                if (task.params.cache_session.empty()) {
+                    task.params.cache_session = server_stream_conv_id_from_headers(req.headers);
+                }
+                if (task.params.cache_session.empty()) {
+                    task.params.cache_session = json_value(data, "prompt_cache_key", std::string());
+                }
+            }
             sse_ping_interval = task.params.sse_ping_interval;
 
             // OAI-compat

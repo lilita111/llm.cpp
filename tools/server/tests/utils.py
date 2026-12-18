@@ -143,6 +143,8 @@ class ServerProcess:
     sleep_idle_seconds: int | None = None
     cache_ram: int | None = None
     cache_disk: str | None = None
+    cache_disk_keep: int | None = None
+    dynamic_kv: bool = False
     save_partial_prefixes: bool = False
     force_read: bool = False
     force_mtp_off: bool = False
@@ -252,7 +254,7 @@ class ServerProcess:
             server_args.extend(["--ubatch-size", self.n_ubatch])
         if self.n_threads:
             server_args.extend(["--threads", self.n_threads])
-        if self.n_gpu_layer:
+        if self.n_gpu_layer is not None:
             server_args.extend(["--n-gpu-layers", self.n_gpu_layer])
         if self.server_continuous_batching:
             server_args.append("--cont-batching")
@@ -354,6 +356,10 @@ class ServerProcess:
             server_args.extend(["--cache-ram", self.cache_ram])
         if self.cache_disk is not None:
             server_args.extend(["--cache-disk", self.cache_disk])
+        if self.cache_disk_keep is not None:
+            server_args.extend(["--cache-disk-keep", self.cache_disk_keep])
+        if self.dynamic_kv:
+            server_args.append("--dynamic-kv")
         if self.save_partial_prefixes:
             env["LLAMA_ARG_SAVE_PARTIAL_PREFIXES"] = "1"
         if self.force_read:

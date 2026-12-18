@@ -1,83 +1,77 @@
-# LCP Disk Prefix Cache
+# LCP disk prefix cache
 
-Feature: save KV-cache prefix states to disk so identical prompt prefixes
-across server restarts (and RAM evictions) skip prefill.
+The server can reuse a prompt's longest common prefix across requests and restarts.
+Point it at an existing private directory and leave the RAM prompt cache enabled.
 
-Spec test suite: `tools/server/tests/unit/test_cache_disk.py` (this IS the
-acceptance spec).
+```sh
+llama-server -m model.gguf --cache-disk /path/to/cache --cache-disk-keep 4
+```
 
-## Flags (common/arg.cpp)
+## Retention
 
-| Flag | Env | Default | Purpose |
-|---|---|---|---|
-| `--dynamic-kv` | - | off | select FP16 rows on a live quantized sequence |
-| `--cache-disk PATH` | LLAMA_ARG_CACHE_DISK | - | cache dir (must exist) |
-| - | LLAMA_ARG_CACHE_DISK_MAX_SIZE | -1 | MiB cap, stop saving when full |
-| - | LLAMA_ARG_CACHE_DISK_PER_MODEL | off | restrict lookup to model-<hash32> folder |
-| - | LLAMA_ARG_SAVE_PARTIAL_PREFIXES | off | save prefix of prompts interrupted mid-prefill |
-| `-cram` / `--cache-ram N` | LLAMA_ARG_CACHE_RAM | 8192 | RAM cache MiB |
-| `--cache-idle-slots` / `--no-` | LLAMA_ARG_CACHE_IDLE_SLOTS | on | save idle slots on new task |
+Use a stable string unique to each chat. The server checks these fields in order
+and uses the first nonempty string.
 
-## Code map
+1. JSON `session_id`
+2. JSON `conversation_id`
+3. HTTP header `X-Conversation-Id`
+4. JSON `prompt_cache_key`
 
-- `tools/server/server-slot-sched.cpp`
-  - `server_prompt_cache_disk_compat()` (l.700): builds the 16-hex compat key:
-    LLAMA_STATE_SEQ_VERSION, hash_block_size (64), model file path+size+mtime,
-    mmproj, draft, LoRAs, control vectors, cache_type_k/v, swa_full,
-    all rope/yarn params, speculative config
-  - `refresh()` (l.291): scans dir; `model-<hash>` subfolders + legacy flat
-    root files (code=""); reads header only when
-    `(!per_model || code.empty() || code == model_code) && name starts with compat+"-"`;
-    entries that fail stay with n_tokens=0/hashes empty (listed but inert)
-  - `find()` (l.553): skips n_tokens==0 or >n_tokens_max; 25% content guard
-    (`n_prefix < 0.25 * stored`); returns longest match
-  - `load()` (l.581): refresh + find + read; logs `found better prompt on disk`
-  - `save()` (l.404): writes `dir/model-<hash>/<compat>-<hash>.cache` via tmp
-    file + rename under `.lock`; skips < 1 hash block; dedups by name
-  - `lcp_index()` (l.264): startup index listing (DEBUG verbosity)
-- `tools/server/server-context.cpp`
-  - `server_slot::prompt_save()` (l.355): snapshot KV seq into RAM cache
-  - `flush_prompt_cache()` (l.1172): on shutdown saves all idle slots then
-    flushes RAM cache to disk; with LLAMA_ARG_SAVE_PARTIAL_PREFIXES=1 also saves
-    mid-prefill slots (their prompt IS the processed prefix)
-  - `slot.callback_on_release` (l.1611): with the flag, a task released with
-    `prompt.tokens.size() < task_prev->n_tokens()` (interrupted prefill) is
-    saved; post-generation releases are skipped by the same check
-  - Save triggers: pre-launch, idle-slot on new task, RAM eviction
-    (pop_oldest -> disk), shutdown flush. With LLAMA_ARG_SAVE_PARTIAL_PREFIXES=1 also:
-    post_decode at DONE_PROMPT (prompt fully processed, before the first
-    generated token) and slot release after an interrupted prefill.
-    Nothing reaches disk mid-request while the state fits in the RAM cache;
-    RAM eviction and the shutdown flush move it to disk.
-- Restore log markers: `found better prompt on disk` (TRACE),
-  `__TEST_TAG_PROMPT_CACHE_DISK_LOAD__` (DEBUG), `selected disk prefix` (INFO)
-- Metrics: `llamacpp:prompt_cache_disk_{loads_total,load_bytes_total,saves_total,save_bytes_total,files,bytes}`
+Keep the same identity for message, tool and compaction requests. For example,
+a Responses client can send `"prompt_cache_key": "chat-42"` on every turn.
+Clients sharing a cache should use distinct IDs. These identifiers control
+retention and provide no access isolation. Compatible prefix lookup remains shared.
 
-## Lineage tracking (update in place)
+| Setting | Default | Effect |
+|---|---|---|
+| `--cache-disk PATH` or `LLAMA_ARG_CACHE_DISK` | Off | Enable disk snapshots in an existing directory. |
+| `--cache-disk-keep N` or `LLAMA_ARG_CACHE_DISK_KEEP` | 4 | Keep the newest N ordinary saves per session, model, configuration and compatibility key. Zero disables count pruning. |
+| `LLAMA_ARG_CACHE_DISK_MAX_SIZE` | -1 | Optional directory-wide limit in MiB after pending rotation. Skip a save that would exceed the limit. |
+| `LLAMA_ARG_SAVE_PARTIAL_PREFIXES` | Off | Include evaluated portions of interrupted prefills in the same window. |
 
-A generation that restores from a disk prefix replaces that entry on its next
-save (write new content under its proper hash name, remove the source file).
-A generation with no restore source saves a new file. Each save also removes
-block-aligned entries fully covered by the new state. Effect: ~one file per
-conversation lineage. Note: a divergent branch consumes its source file, and
-the 25% content guard still rejects loading a much larger state for a short
-request.
+A session's first cold-start snapshot has a protected `system-` filename.
+Later cold misses in that session use the ordinary window. With a limit of
+two, a cold start followed by two tool requests and a compacted prompt leaves
+the cold-start anchor, the second tool request and the compacted prompt.
+The limit counts files. Checkpoints inside a file use their own limit.
 
-## Stage banners
+A read or exact hit does not advance save order or transfer ownership.
+A lower limit takes effect on the next successful new save. The server
+stores a SHA-256 digest of the session string and a sequence number in
+the v2 configuration trailer. It never infers ownership from a slot,
+a shared system prompt or a file's modification time.
 
-With -v the server prints colored stage banners with per-stage timings:
-startup STAGE 1/9..9/9 (green: args, resolve, load, mmproj, probe, slots,
-prompt cache, init, listen) and MAIN LOOP phases (cyan: IDLE/PREFILL/
-GENERATION, printed only on change) plus yellow save events (PROMPT COMPLETE,
-PARTIAL PREFIX, RAM EVICTION), green CACHE RESTORED FROM DISK, red SHUTDOWN
-FLUSH. Hidden without -v.
+Old files without a session tag remain readable and stay outside the window.
+Requests without an identifier retain the prior behavior. A fully covered
+unkeyed source may be replaced by its unkeyed extension. Divergent branches
+remain on disk. Unkeyed requests cannot retire a tagged source.
 
-## Key invariants
+## Save and restore paths
 
-- Slot `prompt.tokens` grows progressively during prefill; at any release
-  point `prompt.tokens.size() == KV seq length == pos_next()`. A mid-prefill
-  slot's prompt is exactly the processed prefix - never save `task->tokens`
-  against partial KV.
-- Unprocessed prompt tail lives in `task->tokens`, not in `slot.prompt`.
-- New saves go to `model-<hash32>/`; legacy flat files predate that schema.
-- Compat mismatch is permanent: stale files are dead weight, delete them.
+- `tools/server/server-context.cpp` calls `persist_prompt()` once after an eligible
+  prompt finishes prefill, before the first generated token. This includes
+  ordinary completions and Dynamic KV. One user turn may include several
+  model requests. FP16 row selection and individual checkpoints do not
+  write additional prefix files. Generated continuations stay in RAM.
+- `tools/server/server-slot-sched.cpp` indexes compatible files recursively.
+  New files live under `model-<hash>/w<quant>__<config>/`. The optional
+  `system-` label precedes the compatibility key and prompt hash.
+- The writer refreshes the index under the directory lock and computes
+  which files will expire. It closes the temporary file and renames it
+  before removing any old snapshots. Allow free space for one more snapshot.
+  A failed write or rename leaves the existing window intact.
+- Restoring a recurrent model requires a usable rollback point. A long
+  token match can still require replay from an earlier checkpoint.
+- Snapshots contain the original prompt tokens. Keep the directory private.
+
+## Verification
+
+The `lcp_disk: saved` and `lcp_disk: session window` logs show writes and
+removals. With `--metrics`, compare `llamacpp:prompt_cache_disk_saves_total`
+and `llamacpp:prompt_cache_disk_evictions_total` with the current file count
+and bytes in `llamacpp:prompt_cache_disk_files` and `llamacpp:prompt_cache_disk_bytes`.
+The cumulative bytes written can exceed the space currently occupied.
+
+Run `test-server-component disk_session_window` for the disk policy and
+`tools/server/tests/unit/test_cache_disk.py -k session_window` under pytest
+for the ordinary and Dynamic KV request paths.

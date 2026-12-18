@@ -685,6 +685,7 @@ struct common_params {
     bool save_partial_prefixes = false; // save the processed prefix of prompts interrupted mid-prefill
     std::string cache_disk_path;             // directory of the disk prompt cache
     int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
+    int32_t cache_disk_keep = 4;                // recent snapshots per named session, 0 = unlimited
     bool cache_disk_force_read = false; // read prefixes saved under another compat key, drop the draft state if it does not apply
     bool force_mtp_off = false;         // allow loading rs_replay (MTP) prefixes into a non-MTP context
     std::vector<std::string> cache_force_load; // load these .cache files on demand, bypassing the index and the guards

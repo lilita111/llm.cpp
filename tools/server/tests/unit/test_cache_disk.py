@@ -105,6 +105,35 @@ def test_cache_disk_smaller_slot():
     assert timings["cache_n"] == len(PROMPT_A)
 
 
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_cache_disk_session_window(dynamic):
+    server.cache_disk_keep = 2
+    server.dynamic_kv = dynamic
+    if dynamic:
+        # Group the tiny model's 8-wide heads into 32-wide heads for block quantization.
+        server.override_kv = "llama.attention.head_count=int:2,llama.attention.head_count_kv=int:1,llama.rope.dimension_count=int:32"
+        server.n_gpu_layer = 0
+        server.ctk, server.ctv, server.fa = "q8_0", "q4_0", "on"
+    server.start()
+    for i, length in enumerate([200, 220, 240, 210, 230]):
+        # Include both extensions and a shorter, divergent prompt as after compaction.
+        prompt = PROMPT_A + [i + 1] * (length - len(PROMPT_A))
+        process_prompt(prompt, prompt_cache_key="session-a", n_predict=2)
+        assert get_metric("saves_total") == i + 1
+        assert len(cache_files()) == min(i + 1, 3)
+    assert cached_token_counts() == [200, 210, 230]
+    assert get_metric("evictions_total") == 2
+    process_prompt(PROMPT_A + [6] * 15, prompt_cache_key="session-b")
+    server.stop()
+    assert cached_token_counts() == [200, 210, 215, 230]
+
+    server.start()
+    timings = process_prompt(PROMPT_A + [5] * 30 + [9], prompt_cache_key="session-a")
+    assert timings["cache_n"] == 230
+    assert cached_token_counts() == [200, 215, 230, 231]
+    assert get_metric("evictions_total") == 1
+
+
 def test_cache_disk_restart():
     server.n_ctx = 1024
     suffix = [7, 8, 9] + PROMPT_B * 2
@@ -231,8 +260,9 @@ def test_cache_disk_shared_dir():
     timings = process_prompt(PROMPT_A)
     assert TAG_DISK_LOAD in read_log()
     assert timings["cache_n"] == len(PROMPT_A) - 1
-    # v2 layout: only the matching model/quant folder is indexed, the other model's files are out of scope
-    assert get_metric("files") == 1
+    # Storage gauges cover the shared directory, even though retention is scoped to the writer.
+    assert get_metric("files") == len(cache_files()) == 2
+    assert get_metric("bytes") == sum(os.path.getsize(path) for path in cache_files())
 
 
 def test_cache_disk_lora():

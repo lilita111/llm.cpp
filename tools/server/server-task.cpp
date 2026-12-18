@@ -1787,7 +1787,7 @@ std::string server_task_result_metrics::to_metrics() {
                 cache_disk->t_load / 1.e6
             }, {
                 "prompt_cache_disk_evictions_total",
-                "Disk prompt cache: Number of files removed to stay under the size limit",
+                "Disk prompt cache: Number of files removed by the session retention limit",
                 (double) cache_disk->n_evictions
             },
         }, true);

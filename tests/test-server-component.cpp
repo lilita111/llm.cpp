@@ -640,6 +640,94 @@ static void test_server_prompt_cache_disk(testing & t) {
     fs::remove_all(dir);
 }
 
+static void test_disk_session_window(testing & t) {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / ("test-disk-window-" + std::to_string(std::random_device{}()));
+    const std::string compat = "0123456789abcdef";
+    const std::string cfg = "arch=llama slots=1 n_ctx=8192 quant=Q4_0 cache_k=q8_0 cache_v=q4_0 rs_seq=0";
+    const std::string a = "private-session-a";
+    const std::string b = "private-session-b";
+    const auto open_disk = [&](const fs::path & path, size_t keep, size_t bytes = 0, const std::string & model = "m") {
+        return server_prompt_cache_disk(path.string(), compat, "Q4_0", bytes, false, model, false, false, cfg, {}, false, false, keep);
+    };
+
+    const auto dir = root / "sessions";
+    auto cold = make_cache_state(128, 227, 512);
+    cold.system_anchor = true;
+    auto first = make_cache_state(160, 259, 512);
+    auto second = make_cache_state(192, 291, 512);
+    auto compact = make_cache_state(140, 777, 512);
+    std::string anchor, oldest, recent, other, legacy, foreign;
+    {
+        auto disk = open_disk(dir, 2);
+        t.assert_true("cold root", disk.save(cold, &anchor, a));
+        t.assert_true("first turn", disk.save(first, &oldest, a));
+        second.disk_from = oldest;
+        t.assert_true("full extension", disk.save(second, &recent, a));
+        t.assert_true("keep both recent saves", fs::exists(dir / oldest));
+        auto shared = make_cache_state(193, 7, 512);
+        shared.disk_from = recent;
+        t.assert_true("other session uses the same prefix", disk.save(shared, &other, b));
+        shared.prompt.tokens.set_token(192, 8);
+        t.assert_true("unkeyed extension", disk.save(shared, &legacy));
+        t.assert_true("both extensions preserve owner", fs::exists(dir / recent));
+        t.assert_true("repeat exact prefix", disk.save(first, nullptr, a));
+        t.assert_equal("no duplicate save", uint64_t(5), disk.get_stats().n_saves);
+        for (const auto & entry : disk.get_entries()) {
+            t.assert_true("raw key absent from metadata", entry.saved_config.find(a) == std::string::npos);
+        }
+        auto peer = open_disk(dir, 1, 0, "other-model");
+        t.assert_true("other model saves independently", peer.save(first, &foreign, a));
+        // Reuse an older file last. Its modification time must not change the save order.
+        server_prompt_cache_state loaded;
+        t.assert_true("restore old turn", disk.load(first.prompt.tokens, 0, 8192, loaded));
+        fs::last_write_time(dir / oldest, fs::file_time_type::clock::now() + std::chrono::hours(1));
+    }
+    {
+        auto restarted = open_disk(dir, 2);
+        compact.disk_from = recent;
+        compact.system_anchor = true;
+        std::string latest;
+        t.assert_true("cold compaction", restarted.save(compact, &latest, a));
+        t.assert_true("no second permanent root", latest.find("/system-") == std::string::npos);
+        t.assert_true("oldest evicted across restart", !fs::exists(dir / oldest));
+        t.assert_equal("evictions", uint64_t(1), restarted.get_stats().n_evictions);
+        for (const auto & path : {anchor, recent, latest, other, legacy, foreign}) {
+            t.assert_true("protected or in window", fs::exists(dir / path));
+        }
+        auto peer = open_disk(dir, 1);
+        t.assert_true("shrink on next save", peer.save(make_cache_state(141, 8, 512), nullptr, a));
+        t.assert_equal("both excess files evicted", uint64_t(2), peer.get_stats().n_evictions);
+        t.assert_true("anchor stays", fs::exists(dir / anchor));
+        t.assert_true("peer eviction invalidates exact hit", !restarted.has_exact(second.prompt.tokens));
+        t.assert_true("no stale entries after refresh", restarted.save(make_cache_state(145, 9, 512), nullptr, b) &&
+                !restarted.has_exact(second.prompt.tokens) && !restarted.has_exact(compact.prompt.tokens));
+    }
+    {
+        auto capped = open_disk(root / "cap", 1, 2048);
+        std::string old;
+        t.assert_true("one file fits", capped.save(first, &old, a));
+        t.assert_true("cannot reclaim another session", !capped.save(second, nullptr, b));
+        t.assert_true("reject oversized replacement", !capped.save(make_cache_state(150, 30, 4096), nullptr, a));
+        const auto blocked = root / "cap" / (recent + ".tmp");
+        fs::create_directory(blocked);
+        t.assert_true("cannot publish over existing directory", !capped.save(second, nullptr, a));
+        fs::remove(blocked);
+        t.assert_true("failed saves preserve old file", fs::exists(root / "cap" / old));
+        t.assert_true("rotate at byte limit", capped.save(second, nullptr, a));
+        t.assert_true("old file removed", !fs::exists(root / "cap" / old));
+        t.assert_equal("only one file retained", size_t(1), capped.get_entries().size());
+    }
+    {
+        auto unlimited = open_disk(root / "unlimited", 0);
+        for (int i = 0; i < 6; ++i) {
+            t.assert_true("unlimited save", unlimited.save(make_cache_state(128, i, 64), nullptr, a));
+        }
+        t.assert_equal("zero disables rotation", size_t(6), unlimited.get_entries().size());
+    }
+    fs::remove_all(root);
+}
+
 static void test_server_tokens(testing & t) {
     t.test("basic",         test_server_tokens_basic);
     t.test("pos",           test_server_tokens_pos);
@@ -1868,6 +1956,7 @@ int main(int argc, char ** argv) {
     t.test("responses_time_limit",            test_responses_time_limit);
     t.test("prefix_hashes", test_server_tokens_prefix_hashes);
     t.test("server_prompt_cache_disk", test_server_prompt_cache_disk);
+    t.test("disk_session_window", test_disk_session_window);
 
     return t.summary();
 }

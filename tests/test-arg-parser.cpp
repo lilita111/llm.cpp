@@ -33,6 +33,12 @@ static void test(void) {
         assert(!parse({"server", "--dynamic-kv", "--swa-kv", "512"}, conflict_a));
         assert(!parse({"server", "--swa-kv", "512", "--dynamic-kv"}, conflict_b));
         assert(!parse({"server", "--swa-kv", "0"}, invalid));
+        common_params window, unlimited, negative, malformed;
+        assert(window.cache_disk_keep == 4);
+        assert(parse({"server", "--cache-disk-keep", "2"}, window) && window.cache_disk_keep == 2);
+        assert(parse({"server", "--cache-disk-keep", "0"}, unlimited) && unlimited.cache_disk_keep == 0);
+        assert(!parse({"server", "--cache-disk-keep", "-1"}, negative));
+        assert(!parse({"server", "--cache-disk-keep", "2x"}, malformed));
     }
 
     auto assert_output_limits = [](int32_t n_batch, int32_t n_parallel, int32_t n_draft,

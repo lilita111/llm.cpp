@@ -175,6 +175,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--precision-lprompt` | Keep latest user prompt and active tool/document results at FP16 (default: configured K/V types); quantized backing remains for the next turn. Requires either mixed-precision policy. |
 | `--swa-qkv N, --dynamic-qkv N` | Optional quantized attention window for either FP16 policy; 0 = full history (default). This does not evict storage. |
 | `--cache-disk PATH` | Save and reuse prefix snapshots in an existing directory with RAM caching enabled (env LLAMA_ARG_CACHE_DISK). |
+| `--cache-disk-keep N` | Keep the newest N ordinary snapshots per named session and writer configuration, plus the initial cold-start anchor (default 4, 0 disables rotation, env LLAMA_ARG_CACHE_DISK_KEEP). |
 | `-kvu, --kv-unified, -no-kvu, --no-kv-unified` | use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)<br/>(env: LLAMA_ARG_KV_UNIFIED) |
 | `--cache-idle-slots, --no-cache-idle-slots` | save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_IDLE_SLOTS) |
 | `--context-shift, --no-context-shift` | deprecated and ignored (context shifting is always disabled)<br/>(env: LLAMA_ARG_CONTEXT_SHIFT) |
@@ -364,15 +365,19 @@ This feature is experimental: its behavior, options and file format can change.
 Use an existing private directory and keep the RAM prompt cache enabled.
 
 ```sh
-llama-server -m model.gguf --cache-disk /path/to/cache
+llama-server -m model.gguf --cache-disk /path/to/cache --cache-disk-keep 4
 ```
 
-Add `--dynamic-kv` on a [compatible CPU configuration](../../docs/matched-turn-rows.md) to persist the shared sequence on release, including interrupted prefills. Disk snapshots contain quantized state, checkpoints and the exclusive FP16 system tier when enabled. The temporary historical FP16 archive belongs to the live sequence only. Other restored rows use the quantized base until recomputed.
+With or without `--dynamic-kv`, each eligible completion saves its evaluated prompt before generation. A tool result or compaction summary sent as a new request can therefore create a new file. An exact cache hit writes nothing. The historical FP16 archive in [Dynamic KV](../../docs/matched-turn-rows.md) stays in memory.
 
-- **Saving:** Ordinary disk mode writes on RAM eviction, sleep and shutdown. Set `LLAMA_ARG_SAVE_PARTIAL_PREFIXES=1` for additional prefill and release saves.
+Give each conversation a stable, unique string. The server uses the first nonempty value from `session_id`, `conversation_id`, the `X-Conversation-Id` header or `prompt_cache_key`. For example, send `"prompt_cache_key": "chat-42"` on each request in the same chat, including compactions. This key controls retention only. Prefix lookup stays shared.
+
+The server keeps the most recent saves for that session, model and configuration across restarts. It protects the initial cold-start snapshot separately. Reading an old file does not move it forward in the window. Reducing the limit takes effect on the next new save. Files without a session tag, including older builds' snapshots, are excluded from rotation. See [disk retention](../../docs/01-lcp-disk-prefix-cache.md) for details.
+
+- **Interrupted prompts:** Set `LLAMA_ARG_SAVE_PARTIAL_PREFIXES=1` to save an interrupted prefill under the same retention policy.
 - **Loading:** for each request, the saved prompt that shares the longest prefix with it is loaded, if it shares more than the slot and the RAM cache do. It does not need to be a full prefix: the state is cut where the prompts differ. Context checkpoints are saved too.
-- **Lookup scope:** by default the server searches all model folders and any older cache files at the root. Set `LLAMA_ARG_CACHE_DISK_PER_MODEL=1` to search only the active model's folder. The same state compatibility checks apply in either mode.
-- **Size:** a file is about as large as the same prompt in the RAM cache. Set `LLAMA_ARG_CACHE_DISK_MAX_SIZE=N` to stop new writes past N MiB. There is no limit by default.
+- **Lookup scope:** The server searches compatible snapshots across model folders and older layouts.
+- **Size:** Each file is roughly the size of the corresponding RAM prompt state. The optional `LLAMA_ARG_CACHE_DISK_MAX_SIZE=N` limits the whole directory to N MiB after rotation. Allow temporary space for one new file. The server publishes it before deleting expired files.
 - **Logging:** when a saved prefix is selected for reuse, the server logs its disk size. With `-v`, startup also reports allocated GiB and distinct saved prefixes per model and in total. The active model is labeled with its ID and code. Other models use their stored codes. Logical size is shown separately when it differs or filesystem allocation is unavailable.
 - **Compatibility:** a file is only used with the same model, mmproj, draft model, LoRA adapters, control vectors, KV cache types, `--swa-full` and RoPE/YaRN options. Other files are ignored, but they count in the size limit.
 - **Not saved:** prompts shorter than 64 tokens, prompts processed with a LoRA configuration other than the one given at startup, and prompts restored from a slot file.
@@ -1311,7 +1316,7 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 | `llamacpp:prompt_cache_disk_loads_total` | Counter | Number of prompts loaded from the disk prompt cache. |
 | `llamacpp:prompt_cache_disk_load_bytes_total` | Counter | Number of bytes read from the disk prompt cache. |
 | `llamacpp:prompt_cache_disk_load_seconds_total` | Counter | Time spent loading prompts from the disk prompt cache in seconds. |
-| `llamacpp:prompt_cache_disk_evictions_total` | Counter | Number of files removed from the disk prompt cache to stay under `LLAMA_ARG_CACHE_DISK_MAX_SIZE`. |
+| `llamacpp:prompt_cache_disk_evictions_total` | Counter | Number of files removed by per-session rotation. |
 | `llamacpp:prompt_cache_disk_files` | Gauge | Number of files in the disk prompt cache directory, the files of other models included. |
 | `llamacpp:prompt_cache_disk_bytes` | Gauge | Size of the disk prompt cache directory in bytes, the files of other models included. |
 | `llamacpp:spec_decode_num_accepted_tokens_per_pos_total` | Counter | Accepted tokens per draft position (labeled `position="N"`; absent when spec-decode is off or before the first completed speculative request). |
