@@ -637,6 +637,31 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("all lookups include legacy files", legacy_strict.load(tokens, 0, 100000, loaded));
     }
 
+    {
+        const auto root = dir / "named-prefix";
+        auto anchor = make_cache_state(n_tok, 1, 1000);
+        anchor.system_anchor = true;
+        server_prompt_cache_disk writer(root.string(), compat, quant, 0, false, "main", false, false, config);
+        std::string target;
+        t.assert_true("save named prefix", writer.save(anchor, &target));
+        const std::string key(64, 'a');
+        t.assert_true("store prefix reference", writer.save_reference(key, target));
+        t.assert_equal("read prefix reference", target, writer.read_reference(key));
+
+        server_prompt_cache_disk reader(root.string(), compat, quant, 0, false, "main", false, false, config);
+        server_prompt_cache_state restored;
+        std::string source;
+        t.assert_true("force load stored prefix reference", reader.load(tokens, 0, 100000, restored,
+                nullptr, &source, true, nullptr, 0, nullptr, nullptr, false, key));
+        t.assert_equal("prefix reference bypasses index lookup", "force:" + (root / target).string(), source);
+        t.assert_true("prefix reference payload intact", restored.data.main == anchor.data.main);
+
+        t.assert_true("invalid prefix key rejected", !writer.save_reference("../escape", target));
+        t.assert_true("prefix path escape rejected", !writer.save_reference(std::string(64, 'b'), "../outside.cache"));
+        fs::remove(root / target);
+        t.assert_true("stale prefix reference rejected", reader.read_reference(key).empty());
+    }
+
     fs::remove_all(dir);
 }
 

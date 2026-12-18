@@ -253,6 +253,33 @@ static std::string cache_entry_key(const server_prompt_cache_disk_entry & entry)
     return entry.rel_path();
 }
 
+static bool valid_prompt_reference_key(const std::string & key) {
+    if (key.size() != 64) {
+        return false;
+    }
+    for (const char c : key) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool prompt_reference_path(const fs::path & dir, const std::string & target, fs::path & result) {
+    const fs::path relative(target);
+    if (target.empty() || relative.is_absolute() || relative.extension() != ".cache") {
+        return false;
+    }
+    for (const auto & part : relative) {
+        if (part == ".." || part == ".") {
+            return false;
+        }
+    }
+    result = dir / relative;
+    std::error_code ec;
+    return fs::is_regular_file(fs::symlink_status(result, ec)) && !ec;
+}
+
 // version 1 layout, kept for reading files saved by older builds
 struct server_cache_disk_header_v1 {
     uint32_t magic   = 0x48434143; // "CACH"
@@ -723,6 +750,76 @@ void server_prompt_cache_disk::touch(entry_list::iterator it) {
     fs::last_write_time(cache_entry_path(dir, *it), it->t_used, ec);
 
     entries.splice(entries.end(), entries, it);
+}
+
+bool server_prompt_cache_disk::save_reference(const std::string & key, const std::string & target) {
+    fs::path target_path;
+    if (!valid_prompt_reference_key(key) || !prompt_reference_path(dir, target, target_path)) {
+        return false;
+    }
+    if (read_reference(key) == target) {
+        return true;
+    }
+    const fs::path ref_dir = dir / "qode-prefix-references";
+    const fs::path path = ref_dir / (key + ".json");
+    const fs::path path_tmp = ref_dir / (key + "." + random_string() + ".tmp");
+    std::error_code ec;
+    fs::create_directories(ref_dir, ec);
+    if (ec) {
+        return false;
+    }
+    fs::permissions(ref_dir, fs::perms::owner_all, fs::perm_options::replace, ec);
+    try {
+        {
+            std::ofstream out(path_tmp, std::ios::binary | std::ios::trunc);
+            out << json{{"version", 1}, {"target", target}}.dump_safe();
+            out.flush();
+            if (!out.good()) {
+                fs::remove(path_tmp, ec);
+                return false;
+            }
+        }
+        fs::rename(path_tmp, path, ec);
+        if (ec) {
+            fs::remove(path, ec);
+            ec.clear();
+            fs::rename(path_tmp, path, ec);
+        }
+        if (ec) {
+            fs::remove(path_tmp, ec);
+            return false;
+        }
+        fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace, ec);
+        SRV_INF("qode prompt prefix: stored reference %s -> %s\n", key.c_str(), target.c_str());
+        return true;
+    } catch (const std::exception &) {
+        fs::remove(path_tmp, ec);
+        return false;
+    }
+}
+
+std::string server_prompt_cache_disk::read_reference(const std::string & key) const {
+    if (!valid_prompt_reference_key(key)) {
+        return "";
+    }
+    const fs::path path = dir / "qode-prefix-references" / (key + ".json");
+    std::error_code ec;
+    if (!fs::is_regular_file(fs::symlink_status(path, ec)) || ec || fs::file_size(path, ec) > 4096 || ec) {
+        return "";
+    }
+    try {
+        std::ifstream in(path, std::ios::binary);
+        const std::string contents((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const auto data = json::parse(contents);
+        if (data.at("version") != 1) {
+            return "";
+        }
+        const auto target = data.at("target").get<std::string>();
+        fs::path target_path;
+        return prompt_reference_path(dir, target, target_path) ? target : "";
+    } catch (const std::exception &) {
+        return "";
+    }
 }
 
 bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std::string * written_key) {
@@ -1360,7 +1457,8 @@ bool server_prompt_cache_disk::read_da(entry_list::iterator it, llama_context * 
 bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state,
                                     std::string * size_on_disk, std::string * src_key, bool load_draft,
                                     llama_context * ctx_tgt, int32_t id_slot, llama_context * empty_slot,
-                                    const std::vector<std::string> * excluded, bool checkpoint_aware) {
+                                    const std::vector<std::string> * excluded, bool checkpoint_aware,
+                                    const std::string & prompt_key) {
     if (src_key) {
         src_key->clear();
     }
@@ -1370,8 +1468,17 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
         return false;
     }
 
+    std::vector<std::string> requested_files = force_files;
+    if (!prompt_key.empty()) {
+        const auto target = read_reference(prompt_key);
+        if (!target.empty()) {
+            SRV_INF("qode prompt prefix: force loading stored reference %s\n", prompt_key.c_str());
+            requested_files.insert(requested_files.begin(), (dir / target).string());
+        }
+    }
+
     // hard force load: read the named files directly, bypassing the index, the compat key and the guards
-    for (const auto & file : force_files) {
+    for (const auto & file : requested_files) {
         if (excluded && std::find(excluded->begin(), excluded->end(), "force:" + file) != excluded->end()) {
             continue;
         }
@@ -1971,7 +2078,7 @@ bool server_prompt_cache::has_better(const server_prompt & prompt, const server_
     return disk && are_lora_equal(lora_new, disk_lora) && disk->has_better(tokens_new, lcp);
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, bool force_read, bool * draft_dropped, std::string * src_key) {
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, bool force_read, bool * draft_dropped, std::string * src_key, const std::string & prompt_key) {
     GGML_UNUSED(force_read);
     if (draft_dropped) {
         *draft_dropped = false;
@@ -2003,7 +2110,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             if (!disk->load(tokens_new, lcp_best, n_ctx_slot, state, &disk_size, &key, ctx_dft != nullptr,
                     (dynamic_kv || checkpoint_aware) ? nullptr : ctx_tgt, id_slot,
                     prompt.tokens.empty() && !ctx_dft && it_found == states.end() ? ctx_tgt : nullptr,
-                    checkpoint_aware ? &excluded : nullptr, checkpoint_aware)) {
+                    checkpoint_aware ? &excluded : nullptr, checkpoint_aware, prompt_key)) {
                 break;
             }
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");

@@ -202,7 +202,11 @@ struct server_prompt_cache_disk {
     bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state,
               std::string * size_on_disk = nullptr, std::string * src_key = nullptr, bool load_draft = true,
               llama_context * ctx_tgt = nullptr, int32_t id_slot = 0, llama_context * empty_slot = nullptr,
-              const std::vector<std::string> * excluded = nullptr, bool checkpoint_aware = false);
+              const std::vector<std::string> * excluded = nullptr, bool checkpoint_aware = false,
+              const std::string & prompt_key = "");
+
+    bool save_reference(const std::string & key, const std::string & target);
+    std::string read_reference(const std::string & key) const;
 
     // all eligible entries sharing a prefix with tokens, longest match first
     std::vector<server_prompt_cache_disk_entry> find_candidates(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max) const;
@@ -312,7 +316,7 @@ struct server_prompt_cache {
     }
 
     // restore the best match into slot `id_slot`, skipping disk entries longer than `n_ctx_slot`
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, bool force_read = false, bool * draft_dropped = nullptr, std::string * src_key = nullptr);
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, bool force_read = false, bool * draft_dropped = nullptr, std::string * src_key = nullptr, const std::string & prompt_key = "");
 
     void update();
 
