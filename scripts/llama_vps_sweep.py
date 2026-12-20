@@ -109,7 +109,7 @@ class Config:
     repack:bool=True  # fixed on; disabling repack severely degraded generation in earlier tests
     poll:int=50; poll_batch:int=1; cpu_strict:int=0
     numa:str='default'; draft:int=0
-    lm:str='none'; lzm:str='off'; ctk:str='q8_0'; ctv:str='q4_0'; fa:str='on'; ctx:int=512000; cpu_strict_batch:int=0; cache_ram:int=512
+    lm:str='none'; lzm:str='off'; ctk:str='q8_0'; ctv:str='q4_0'; fa:str='on'; ctx:int=8192; cpu_strict_batch:int=0; cache_ram:int=512
     def args(self):
         return ['-lm',self.lm,'-lzm',self.lzm,'-ctk',self.ctk,'-ctv',self.ctv,'-fa',self.fa,'-c',str(self.ctx),'--cpu-strict-batch',str(self.cpu_strict_batch),'--cache-ram',str(self.cache_ram),'-t',str(self.t),'-tb',str(self.tb),'-b',str(self.b),'-ub',str(self.ub),
                 '--poll',str(self.poll),'--poll-batch',str(self.poll_batch),
@@ -345,20 +345,7 @@ def search(current, axes, measure, lookup, on_lock):
     Reuse identical measurements; never change a previously locked axis.
     """
     remaining=dict(axes)
-    # Context capacity must be selected and locked before other axes.
-    if 'ctx' in remaining:
-        make = remaining.pop('ctx')
-        candidates = sorted(set([current]+make(current)), key=lambda c:c.ctx)
-        for cfg in candidates:
-            measure(cfg,'probe-ctx')
-        valid = [c for c in candidates if lookup(c)['status']=='ok']
-        if not valid:
-            raise RuntimeError('No successful context configuration; see trial logs')
-        current = max(valid,key=lambda c:lookup(c)['objective'])
-        scores = [lookup(c)['objective'] for c in valid]
-        on_lock('ctx',current,max(scores),max(scores)-min(scores),len(remaining))
-    else:
-        measure(current,'baseline')
+    measure(current,'baseline')
     while remaining:
         choices=[]
         for name,make in remaining.items():
@@ -407,16 +394,18 @@ axis_count=len(axes)+int(a.test_mtp)
 locks=[]
 def on_lock(name,cfg,score,spread,remaining):
     record={'axis':name,'value':getattr(cfg,name),'objective':score,
-            'spread':spread,'remaining':remaining,'config':asdict(cfg)}
+            'spread':spread,'remaining':axis_count-len(locks)-1,'config':asdict(cfg)}
     locks.append(record)
     (root/'locks.json').write_text(json.dumps(locks,indent=2)+'\n')
     print(f'LOCK {len(locks)}/{axis_count}: {name}={record["value"]} '
-          f'-> {score:.3f} ({a.metric} objective); {remaining} axes left',flush=True)
+          f'-> {score:.3f} ({a.metric} objective); {record["remaining"]} axes left',flush=True)
 
 try:
+    ctx_axis=axes.pop('ctx')
     winner=search(Config(),axes,run,seen.__getitem__,on_lock)
     if a.test_mtp:
         winner=search(winner,{'draft':lambda c:[replace(c,draft=v) for v in [0,1,2,3,4,6,8]]},run,seen.__getitem__,on_lock)
+    winner=search(winner,{'ctx':ctx_axis},run,seen.__getitem__,on_lock)
 except RuntimeError as e:
     raise SystemExit(f'{e}. Results: {root}') from e
 # Retest only the fully locked configuration; an earlier candidate may
