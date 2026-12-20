@@ -56,7 +56,7 @@ for flag in ([] if a.cli else ['--cache-disk','--load-mode','--lazy-mode','--rep
     if flag not in help_text: P.error(f'{flag} not found in server --help; see {root}/help.txt')
 extra=[]  # --cache-disk enables persistence; do not pass legacy flags
 if a.api_key and '--api-key ' in help_text: extra+=['--api-key',a.api_key]
-fixed=(['-hf',a.model,'-ngl','0','-fit','off','--no-mmproj'] if a.cli else ['-hf',a.model,'--cache-disk','./prefixes','-np','1','-ngl','0','-fit','off','--no-mmproj',
+fixed=(['-hf',a.model,'-ngl','0','-fit','off','--no-mmproj'] if a.cli else ['-hf',a.model]+(['--cache-disk','./prefixes'] if a.prefix else [])+['-np','1','-ngl','0','-fit','off','--no-mmproj',
        '--no-ui','--cache-prompt','--metrics','--no-cont-batching','--timeout',str(a.request_timeout)]+extra)
 # Use all CPUs and scale the initial batch sizes to physical RAM, excluding swap.
 # 4 CPUs / 4 GiB => t=tb=4, b=512, ub=128, 
@@ -297,7 +297,7 @@ def session(cfg,folder,tag,requests):
             for label,p in requests:
                 if p is None:
                     p=calibrated_history(port)
-                metrics,raw=complete(port,p,cache=True,predict=None)
+                metrics,raw=complete(port,p,cache=a.prefix,predict=None)
                 results.append(metrics)
                 (folder/(label+'.json')).write_text(json.dumps(raw,indent=2))
         except Exception:
@@ -345,7 +345,7 @@ def run(cfg,stage,final=False):
                 shutil.copytree(source,cache,dirs_exist_ok=True)
             row['prefix_source']=str(source) if source else None
             row['prefix_candidates']=len(candidates)
-            row['prefix_invalid_count']=0
+            row['prefix_invalid_count']=sum(not (x.is_dir() and any(y.is_file() for y in x.rglob('*'))) for x in candidates)
             if a.metric=='gen':
                 if not source:
                     cold,initial_stats=session(cfg,folder,'generate-prefix',[('prefix-generation',p)])
@@ -382,7 +382,7 @@ def run(cfg,stage,final=False):
             row['prefix_source']=None
             row['prefix_candidates']=0
             row['prefix_invalid_count']=0
-        row['prefix_attempts']='[]'
+        row['prefix_attempts']=json.dumps([{'source':str(x),'valid':x.is_dir() and any(y.is_file() for y in x.rglob('*'))} for x in candidates]) if a.prefix else '[]'
         expected=1 if a.prefix and a.metric=='latency' else a.followups
         if len(rr)!=expected:
             raise RuntimeError(f'expected {expected} measurements, got {len(rr)}')
