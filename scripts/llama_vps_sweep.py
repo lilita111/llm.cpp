@@ -451,9 +451,10 @@ def run(cfg,stage,final=False):
                 raise RuntimeError('prefix restoration failed in a scored request')
             if not any(x.is_file() for x in cache.rglob('*')):
                 raise RuntimeError('server produced no disk prefix')
-            ref=references/f'{len(rows)+1:03d}'
-            shutil.copytree(cache,ref)
-            row['reference_created']=ref.name
+            if a.keep_prefixes:
+                ref=references/f'{len(rows)+1:03d}'
+                shutil.copytree(cache,ref)
+                row['reference_created']=ref.name
             row['prefix_status']='reused' if source else 'generated-and-restored'
             row['warmup']=json.dumps(cold[0])
             row['warmup_stats']=json.dumps(initial_stats)
@@ -487,8 +488,9 @@ def run(cfg,stage,final=False):
         raise
     except Exception as e: row['error']=str(e); print('  FAILED:',e,flush=True)
     finally:
-        # Retain all trial prefixes until the sweep has selected its winner.
-        # Cleanup happens only after winner artifacts have been written.
+        # Clean each trial immediately, including failures and Ctrl-C.
+        if not a.keep_prefixes:
+            shutil.rmtree(folder/'prefixes',ignore_errors=True)
         rows.append(row); save()
     if not final: seen[cfg]=row
     return row
@@ -632,26 +634,8 @@ if not a.cli:
     installer_path.chmod(0o755)
     print(f'Systemd installer: {installer_path}',flush=True)
 
-# Preserve the winning configuration's generated prefix for reuse in later
-# sweeps. Without --keep-prefixes, remove other trial prefixes and reference
-# copies only after a successful sweep; never delete on an interrupted sweep.
+# Prefix snapshots are deleted per trial unless --keep-prefixes is set.
 if a.prefix:
-    winning_trial=root/wr['trial']
-    winning_cache=winning_trial/'prefixes'
-    winning_reference=references/wr['reference_created'] if wr.get('reference_created') else None
-    if not a.keep_prefixes:
-        for trial in rows:
-            path=root/trial['trial']/'prefixes'
-            if path!=winning_cache:
-                shutil.rmtree(path,ignore_errors=True)
-        for path in references.iterdir():
-            if path!=winning_reference:
-                if path.is_dir(): shutil.rmtree(path,ignore_errors=True)
-                else: path.unlink()
-    print(f'Prefix retention: {"all" if a.keep_prefixes else "winner only"}; '
-          f'winner cache: {winning_cache}',flush=True)
-elif not a.keep_prefixes:
-    for trial in rows:
-        shutil.rmtree(root/trial['trial']/'prefixes',ignore_errors=True)
+    print(f'Prefix retention: {"all trial snapshots" if a.keep_prefixes else "none (cleaned after each trial)"}',flush=True)
 print('\nWINNER (greedy search; not an exhaustive global optimum):',flush=True)
 print(f'{wr["objective"]:.3f} ({a.metric} objective)\n{command}\nResults: {root}',flush=True)
