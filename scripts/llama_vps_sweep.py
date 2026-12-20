@@ -21,7 +21,7 @@ rank=P.add_mutually_exclusive_group()
 rank.add_argument('--gen-toks', dest='metric', action='store_const', const='gen')
 rank.add_argument('--end-to-end', dest='metric', action='store_const', const='latency')
 P.set_defaults(metric='gen')
-P.add_argument('--prefix', action='store_true', help='reuse reference disk prefixes across trials')
+P.add_argument('--prefix', action='store_true', help='one prefix-generation request followed by three verified cached measurements')
 P.add_argument('--keep-prefixes', action='store_true', help='retain each trial cache; can consume many GiB')
 P.add_argument('--long-prompt-file', type=pathlib.Path, help='optional longer history text for finalist trials')
 P.add_argument('--test-mtp', action='store_true', help='after locking other axes, test native MTP draft lengths if supported by the model')
@@ -329,46 +329,30 @@ def run(cfg,stage,final=False):
     row={'trial':folder.name,'stage':stage,**asdict(cfg),'status':'failed','score_s':None}
     print(f'[{folder.name}] {shlex.join(cfg.args())}',flush=True)
     try:
-        measurements=[(f'measure-{i+1}',p) for i in range(a.followups)]
         cache=folder/'prefixes'
-        refs=list(sorted(references.iterdir())) if a.prefix else []
-        attempts=[]
-        chosen=None
-        for i,ref in enumerate(refs):
-            shutil.rmtree(cache)
-            shutil.copytree(ref,cache)
-            try:
-                trial,stats=session(cfg,folder,f'probe-prefix-{i}',[(f'probe-{i}',p)])
-                reused=bool(trial[0]['cached_n'])
-                attempts.append({'reference':ref.name,'cached_n':trial[0]['cached_n'],'success':reused})
-                if reused:
-                    rr,mm=session(cfg,folder,f'reused-prefix-{i}',measurements)
-                    chosen=ref.name
-                    break
-            except SweepKilled:
-                raise
-            except Exception as e:
-                attempts.append({'reference':ref.name,'success':False,'error':str(e)})
-        row['prefix_attempts']=json.dumps(attempts)
-        if chosen is None:
-            shutil.rmtree(cache)
-            cache.mkdir()
-            rr,mm=session(cfg,folder,'initial',measurements)
-            row['prefix_status']='generated' if a.prefix else 'cold'
-            if a.prefix:
-                ref=references/f'{len(rows)+1:03d}'
-                if any(x.is_file() for x in cache.rglob('*')):
-                    shutil.copytree(cache,ref)
-                    row['reference_created']=ref.name
-                    # Score a fresh server restoring the newly generated prefix.
-                    rr,mm=session(cfg,folder,'new-reference',measurements)
-                    if not rr[0]['cached_n']:
-                        raise RuntimeError('new reference prefix did not restore')
-                else:
-                    raise RuntimeError('server produced no disk prefix')
+        if a.prefix:
+            # Four requests: one cold prefix generation, then three scored
+            # requests after a fresh server has restored the disk prefix.
+            if a.followups!=3:
+                raise RuntimeError('--prefix requires --followups 3')
+            cold,initial_stats=session(cfg,folder,'generate-prefix',[('prefix-generation',p)])
+            if not any(x.is_file() for x in cache.rglob('*')):
+                raise RuntimeError('server produced no disk prefix')
+            ref=references/f'{len(rows)+1:03d}'
+            shutil.copytree(cache,ref)
+            row['reference_created']=ref.name
+            row['prefix_status']='generated-and-restored'
+            rr,mm=session(cfg,folder,'restored-prefix',
+                          [(f'measure-{i+1}',p) for i in range(3)])
+            if any(not x['cached_n'] for x in rr):
+                raise RuntimeError('prefix restoration failed in a scored request')
+            row['warmup']=json.dumps(cold[0])
+            row['warmup_stats']=json.dumps(initial_stats)
         else:
-            row['prefix_status']='reused'
-            row['reference_used']=chosen
+            rr,mm=session(cfg,folder,'initial',
+                          [(f'measure-{i+1}',p) for i in range(a.followups)])
+            row['prefix_status']='disabled'
+        row['prefix_attempts']='[]'
         if len(rr)!=a.followups:
             raise RuntimeError(f'expected {a.followups} measurements, got {len(rr)}')
         row['measurements']=json.dumps(rr)
