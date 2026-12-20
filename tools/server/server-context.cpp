@@ -1814,9 +1814,13 @@ private:
             batch.init(ctx_tgt, std::max(n_batch, params_base.n_parallel), n_embd);
         }
 
+        if (params_base.cache_ram_explicit) {
+            SRV_WRN("%s", "--cache-ram is deprecated and its value is ignored; prompt-cache sizing is automatic\n");
+        }
+
         // decision requests rarely repeat a state, the prompt cache is opt-in for decision models
-        if (decision.type != COMMON_DECISION_TYPE_NONE && !params_base.cache_ram_explicit) {
-            SRV_INF("%s", "decision model: prompt cache disabled by default, use `--cache-ram N` to enable it\n");
+        if (decision.type != COMMON_DECISION_TYPE_NONE && !params_base.save_prefixes) {
+            SRV_INF("%s", "decision model: prompt cache disabled by default; use --cache-disk to enable persistence\n");
             params_base.cache_ram_mib    = 0;
             params_base.cache_idle_slots = false;
         }
@@ -1831,7 +1835,7 @@ private:
         if (params_base.cache_ram_mib != 0) {
             srv_stages().banner("32", "STAGE 7/9 : PROMPT CACHE (RAM + DISK)");
 
-            if (!params_base.cache_ram_explicit) {
+            {
                 const uint64_t avail = common_ram_available_bytes();
                 if (avail > 0) {
                     const int32_t phys_mib = (int32_t) std::max<uint64_t>(64, (avail / 4) / (1024ull*1024));
@@ -1848,7 +1852,7 @@ private:
             } else {
                 SRV_TRC("prompt cache is enabled, size limit: %d MiB\n", params_base.cache_ram_mib);
             }
-            SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
+            SRV_TRC("%s", "prompt cache is managed automatically\n");
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
             prompt_cache->dynamic_kv = params_base.dynamic_kv;
@@ -1901,7 +1905,7 @@ private:
                 }
             }
         } else {
-            SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
+            SRV_TRC("%s", "prompt cache is disabled by server configuration\n");
 
             if (cache_disk_enabled) {
                 SRV_WRN("%s", "--cache-disk needs the RAM prompt cache, it is ignored\n");
@@ -1957,7 +1961,7 @@ private:
 
         if (params_base.cache_idle_slots) {
             if (params_base.cache_ram_mib == 0) {
-                SRV_WRN("%s", "--cache-idle-slots requires --cache-ram, disabling\n");
+                SRV_WRN("%s", "--cache-idle-slots requires an enabled prompt cache, disabling\n");
                 params_base.cache_idle_slots = false;
             } else {
                 if (params_base.kv_unified) {
