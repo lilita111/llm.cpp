@@ -22,7 +22,7 @@ rank.add_argument('--gen-toks', dest='metric', action='store_const', const='gen'
 rank.add_argument('--end-to-end', dest='metric', action='store_const', const='latency')
 P.set_defaults(metric='gen')
 P.add_argument('--prefix', action='store_true', help='one prefix-generation request followed by three verified cached measurements')
-P.add_argument('--keep-prefixes', action='store_true', help='retain each trial cache; can consume many GiB')
+P.add_argument('--keep-prefixes', action='store_true', help='retain all trial and reference prefixes after the sweep (default: keep only winner)')
 P.add_argument('--long-prompt-file', type=pathlib.Path, help='optional longer history text for finalist trials')
 P.add_argument('--test-mtp', action='store_true', help='after locking other axes, test native MTP draft lengths if supported by the model')
 P.add_argument('--api-key', default=os.environ.get('SWEEP_API_KEY', ''), help='if local build requires auth')
@@ -372,7 +372,8 @@ def run(cfg,stage,final=False):
         raise
     except Exception as e: row['error']=str(e); print('  FAILED:',e,flush=True)
     finally:
-        if not a.keep_prefixes: shutil.rmtree(folder/'prefixes',ignore_errors=True)
+        # Retain all trial prefixes until the sweep has selected its winner.
+        # Cleanup happens only after winner artifacts have been written.
         rows.append(row); save()
     if not final: seen[cfg]=row
     return row
@@ -463,5 +464,26 @@ while i<len(args):
 command=(' '+chr(92)+'\n').join(groups)
 (root/'winner.txt').write_text(command+'\n')
 (root/'winner.json').write_text(json.dumps({'metric':a.metric,'winner':wr,'locks':locks,'validation':validation},indent=2)+'\n')
+# Preserve the winning configuration's generated prefix for reuse in later
+# sweeps. Without --keep-prefixes, remove other trial prefixes and reference
+# copies only after a successful sweep; never delete on an interrupted sweep.
+if a.prefix:
+    winning_trial=root/wr['trial']
+    winning_cache=winning_trial/'prefixes'
+    winning_reference=references/wr['reference_created'] if wr.get('reference_created') else None
+    if not a.keep_prefixes:
+        for trial in rows:
+            path=root/trial['trial']/'prefixes'
+            if path!=winning_cache:
+                shutil.rmtree(path,ignore_errors=True)
+        for path in references.iterdir():
+            if path!=winning_reference:
+                if path.is_dir(): shutil.rmtree(path,ignore_errors=True)
+                else: path.unlink()
+    print(f'Prefix retention: {"all" if a.keep_prefixes else "winner only"}; '
+          f'winner cache: {winning_cache}',flush=True)
+elif not a.keep_prefixes:
+    for trial in rows:
+        shutil.rmtree(root/trial['trial']/'prefixes',ignore_errors=True)
 print('\nWINNER (greedy search; not an exhaustive global optimum):',flush=True)
 print(f'{wr["objective"]:.3f} ({a.metric} objective)\n{command}\nResults: {root}',flush=True)
