@@ -17,7 +17,7 @@ P.add_argument('-n', '--followups', type=int, default=3, help='number of scored 
 P.add_argument('--startup-timeout', type=int, default=1800)
 P.add_argument('--request-timeout', type=int, default=10800)
 P.add_argument('--finalists', type=int, default=1, help='repeat locked winner N times with restart test; 0 disables')
-P.add_argument('--freeze', '--fix', action='append', default=[], metavar='PARAM,VALUE', help='fix a sweep parameter; repeat or quote a group, e.g. --freeze -b,1024 --fix "-lm dio -ub 256"')
+P.add_argument('--freeze', '--fix', action='append', default=[], metavar='PARAM,VALUE', help='freeze a sweep parameter or forward a fixed llama.cpp flag; repeat --fix=FLAG,VALUE or --fix=FLAG')
 rank=P.add_mutually_exclusive_group()
 rank.add_argument('--gen-toks', dest='metric', action='store_const', const='gen')
 rank.add_argument('--end-to-end', dest='metric', action='store_const', const='latency')
@@ -183,21 +183,45 @@ freeze_flags={
     '-dev':'dev','--device':'dev'
 }
 freeze_values={}
+passthrough=[]
 for spec in a.freeze:
     spec=spec.strip()
     if spec.startswith('(') and spec.endswith(')'):
         spec=spec[1:-1].strip()
-    parts=shlex.split(spec.replace(',', ' '))
-    if len(parts)==0 or len(parts)%2:
-        P.error(f'invalid --freeze {spec!r}; expected flag,value pairs')
-    for flag,value in zip(parts[::2],parts[1::2]):
+    # Split only the flag/value separator, preserving comma-separated values.
+    if ',' in spec and not any(ch.isspace() for ch in spec.split(',',1)[0]):
+        parts=list(spec.split(',',1))
+    else:
+        parts=shlex.split(spec)
+    if not parts:
+        P.error(f'invalid --freeze {spec!r}')
+    i=0
+    while i<len(parts):
+        flag=parts[i]
+        if not flag.startswith('-'):
+            P.error(f'expected llama.cpp flag, got {flag!r}')
         if flag not in freeze_flags:
-            P.error(f'unsupported frozen parameter {flag!r}; supported: {", ".join(sorted(freeze_flags))}')
+            # Unknown flags are forwarded unchanged; llama.cpp validates them.
+            # Use one --fix per unknown flag when its value starts with '-'.
+            if flag.split('=',1)[0] in ('--host','--port','--cache-disk','--api-key','-hf','--hf-repo','-m','--model'):
+                P.error(f'{flag} is managed by the benchmark')
+            passthrough.append(flag)
+            i+=1
+            if '=' not in flag and i<len(parts) and (not parts[i].startswith('-') or len(parts)==2):
+                passthrough.append(parts[i])
+                i+=1
+            continue
+        if i+1>=len(parts):
+            P.error(f'{flag} requires a frozen value')
+        value=parts[i+1]
+        i+=2
         field=freeze_flags[flag]
         old=freeze_values.get(field)
         if old is not None and old!=value:
             P.error(f'conflicting --freeze for {field}: {old!r} versus {value!r}')
         freeze_values[field]=value
+fixed+=passthrough
+print('Fixed llama.cpp passthrough flags:',shlex.join(passthrough) or 'none',flush=True)
 freeze_types={name:(str if name in ('lm','lzm','ctk','ctv','fa','numa','cpu_mask','dev') else int) for name in asdict(Config())}
 for field,value in list(freeze_values.items()):
     try:
@@ -218,7 +242,7 @@ expected_baseline=replace(Config(),**freeze_values)
 assert frozen_base==expected_baseline
 assert frozen_base.args()==Config(**{**asdict(Config()),**freeze_values}).args()
 print('Frozen parameters:',freeze_values if freeze_values else 'none',flush=True)
-print('Baseline tuning flags:',shlex.join(frozen_base.args()) or '(llama.cpp defaults)',flush=True)
+print('Baseline tuning flags:',shlex.join(passthrough+frozen_base.args()) or '(llama.cpp defaults)',flush=True)
 
 def throughput(cold,warm):
     n=cold['generated']; m=a.followups*warm['generated']
@@ -632,14 +656,8 @@ if '--api-key' in clean:
     i=clean.index('--api-key'); del clean[i:i+2]
 args=clean+winner.args()
 if a.cli: args+=['-p','<PROMPT>','-n',str(a.predict),'--ignore-eos']
-switches={'--no-host','-bs','--warmup','--no-warmup','--no-repack','--ignore-eos','--no-mmproj','--no-ui','--cache-prompt','--metrics','--no-cont-batching','--repack'}
-groups=[shlex.join(base)]
-i=0
-while i<len(args):
-    n=1 if args[i] in switches else 2
-    groups.append('  '+shlex.join(args[i:i+n]))
-    i+=n
-command=(' '+chr(92)+'\n').join(groups)
+# Shell-quote the complete argv without assuming flag arity.
+command=shlex.join(base+args)
 (root/'winner.txt').write_text(command+'\n')
 (root/'winner.json').write_text(json.dumps({'metric':a.metric,'winner':wr,'locks':locks,'validation':validation},indent=2)+'\n')
 # Generate an idempotent systemd installer using the measured winner.
