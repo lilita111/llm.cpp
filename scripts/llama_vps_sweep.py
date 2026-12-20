@@ -11,6 +11,7 @@ P.add_argument('--prompt-file', type=pathlib.Path, help='text to split into synt
 P.add_argument('--prompt-tokens', type=int, default=120, help='target formatted prompt tokens for short synthetic trials')
 P.add_argument('--records', type=int, help='override short token-targeted prompt with N synthetic historical records')
 P.add_argument('--predict', type=int, default=32)
+P.add_argument('--threads', type=int, default=None, help='fixed generation thread count (-t); defaults to available CPUs')
 P.add_argument('--followups', type=int, default=3, help='weight assigned to one measured follow-up')
 P.add_argument('--startup-timeout', type=int, default=1800)
 P.add_argument('--request-timeout', type=int, default=10800)
@@ -25,7 +26,7 @@ P.add_argument('--long-prompt-file', type=pathlib.Path, help='optional longer hi
 P.add_argument('--test-mtp', action='store_true', help='after locking other axes, test native MTP draft lengths if supported by the model')
 P.add_argument('--api-key', default=os.environ.get('SWEEP_API_KEY', ''), help='if local build requires auth')
 a=P.parse_args()
-if a.predict<0 or (a.predict==0 and a.metric!='latency') or min(a.prompt_tokens,a.startup_timeout,a.request_timeout)<1 or (a.records is not None and a.records<1) or min(a.followups,a.finalists)<0: P.error('invalid numeric arguments')
+if (a.threads is not None and a.threads<1) or a.predict<0 or (a.predict==0 and a.metric!='latency') or min(a.prompt_tokens,a.startup_timeout,a.request_timeout)<1 or (a.records is not None and a.records<1) or min(a.followups,a.finalists)<0: P.error('invalid numeric arguments')
 # One sweep per user on this host, even across different output directories.
 lock=open(f'/tmp/llama-vps-sweep-{os.getuid()}.lock','a')
 try:
@@ -59,6 +60,7 @@ fixed=['-hf',a.model,'--cache-disk','./prefixes','-np','1','-ngl','0','-fit','of
 # 4 CPUs / 4 GiB => t=tb=4, b=512, ub=128, 
 allowed=os.sched_getaffinity(0)
 cpus=len(allowed)
+threads=a.threads if a.threads is not None else cpus
 cpu_mask=format(sum(1 << cpu for cpu in allowed),'x')
 mem_kib=int(next(line.split()[1] for line in pathlib.Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemTotal:')))
 ram_gib=mem_kib/1048576
@@ -105,7 +107,7 @@ print(f'Target: {cpus} CPUs, {ram_gib:.2f} GiB RAM ({ram_gib/cpus:.2f} GiB/CPU),
 # Keep warmup policy identical; do not flush system page cache.
 @dataclass(frozen=True)
 class Config:
-    t:int=cpus; tb:int=cpus; b:int=default_b; ub:int=default_ub
+    t:int=threads; tb:int=cpus; b:int=default_b; ub:int=default_ub
     repack:bool=True  # fixed on; disabling repack severely degraded generation in earlier tests
     poll:int=50; poll_batch:int=1; cpu_strict:int=0
     numa:str='default'; draft:int=0
@@ -371,7 +373,6 @@ def search(current, axes, measure, lookup, on_lock):
 # A batch must be at least as large as its microbatch. Once an axis
 # is locked, later axes may only choose compatible values.
 axes={
-    't':lambda c:[replace(c,t=v) for v in sorted({max(1,cpus*i//6) for i in range(1,7)})],
     'tb':lambda c:[replace(c,tb=v) for v in sorted({max(1,cpus*i//6) for i in range(2,7)})],
     'lm':lambda c:[replace(c,lm=v) for v in ['none','mmap','dio'] if c.lzm=='off' or v=='mmap'],
     'lzm':lambda c:[replace(c,lzm=v) for v in (['off','auto','on'] if c.lm=='mmap' else ['off'])],
