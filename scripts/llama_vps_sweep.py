@@ -418,6 +418,47 @@ def compatibility_key(cfg):
     return (cfg.lm,cfg.lzm,cfg.fa,cfg.ctx,cfg.ctk,cfg.ctv,cfg.draft,cfg.repack,cfg.no_host,cfg.backend_sampling)
 def has_prefix(path):
     return path.is_dir() and any(p.is_file() for p in path.rglob('*'))
+def old_prefix(cfg):
+    # Legacy sweeps have no manifest: use their recorded config, model and
+    # prompt input. Never trust a directory just because it contains files.
+    for previous in sorted(root.parent.iterdir(),reverse=True):
+        if previous==root or not previous.is_dir(): continue
+        csv_path=previous/'results.csv'
+        if not csv_path.is_file(): continue
+        try:
+            with csv_path.open(newline='') as handle:
+                trials=list(csv.DictReader(handle))
+            for trial in reversed(trials):
+                name=trial.get('trial','')
+                if not name or '/' in name or name.startswith('.'): continue
+                prior=previous/name
+                command=next(iter(prior.glob('*.command')),None)
+                if command is None: continue
+                argv=shlex.split(command.read_text())
+                if '-hf' not in argv or argv[argv.index('-hf')+1]!=a.model: continue
+                if a.prompt_file or a.records is not None:
+                    prior_prompt=previous/'prompt.txt'
+                    if not prior_prompt.is_file() or prior_prompt.read_text()!=prompt: continue
+                else:
+                    count=previous/'prompt-token-count.txt'
+                    if not count.is_file() or int(count.read_text())!=a.prompt_tokens: continue
+                def old_value(field):
+                    value=trial.get(field,'')
+                    return None if value in ('','None') else value
+                if any(old_value(field)!=(None if value is None else str(value))
+                       for field,value in zip(
+                           ('lm','lzm','fa','ctx','ctk','ctv','draft','repack','no_host','backend_sampling'),
+                           compatibility_key(cfg))): continue
+                candidate=prior/'prefixes'
+                if has_prefix(candidate): return candidate
+        except (OSError,ValueError,IndexError,csv.Error):
+            continue
+    return None
+def copy_prefix(src,dst):
+    # Copy-on-write where supported; never hardlink mutable cache files.
+    subprocess.run(['cp','-a','--reflink=auto',str(src)+'/.',str(dst)],
+                   check=True)
+
 
 def save():
     fields=list(dict.fromkeys(k for row in rows for k in row))
@@ -441,12 +482,13 @@ def run(cfg,stage,final=False):
             # One prefix-generating request plus N scored cached requests,
             # irrespective of whether the metric is generation or end-to-end.
             global reuse_key
-            compatible=(reuse_key==compatibility_key(cfg) and has_prefix(reuse_dir))
-            row['prefix_source']=str(reuse_dir) if compatible else None
+            source=(reuse_dir if reuse_key==compatibility_key(cfg) and has_prefix(reuse_dir) else old_prefix(cfg))
+            compatible=source is not None
+            row['prefix_source']=str(source) if compatible else None
             row['prefix_candidates']=int(compatible)
             row['prefix_invalid_count']=0
             if compatible:
-                shutil.copytree(reuse_dir,cache,dirs_exist_ok=True)
+                copy_prefix(source,cache)
                 cold=[]; initial_stats={'reused_seed':True}
             else:
                 cold,initial_stats=session(cfg,folder,'generate-prefix',[('prefix-generation',p)])
@@ -471,7 +513,7 @@ def run(cfg,stage,final=False):
             row['prefix_status']='reused' if compatible else 'generated-and-restored'
             if not a.keep_prefixes:
                 shutil.rmtree(reuse_dir,ignore_errors=True)
-                shutil.copytree(cache,reuse_dir)
+                copy_prefix(cache,reuse_dir)
                 reuse_key=compatibility_key(cfg)
             row['warmup']=json.dumps(cold[0] if cold else None)
             row['warmup_stats']=json.dumps(initial_stats)
@@ -482,7 +524,7 @@ def run(cfg,stage,final=False):
             row['prefix_source']=None
             row['prefix_candidates']=0
             row['prefix_invalid_count']=0
-        row['prefix_attempts']=json.dumps([{'source':str(reuse_dir),'valid':compatible}] if a.prefix and row.get('prefix_candidates') else [])
+        row['prefix_attempts']=json.dumps([{'source':row['prefix_source'],'valid':compatible}] if a.prefix and row.get('prefix_candidates') else [])
         expected=a.followups
         if len(rr)!=expected:
             raise RuntimeError(f'expected {expected} measurements, got {len(rr)}')
