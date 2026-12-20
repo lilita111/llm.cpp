@@ -69,8 +69,9 @@ for flag in ([] if a.cli else ['--cache-disk','--load-mode','--lazy-mode','--rep
     if flag not in help_text: P.error(f'{flag} not found in server --help; see {root}/help.txt')
 extra=[]  # --cache-disk enables persistence; do not pass legacy flags
 if a.api_key and '--api-key ' in help_text: extra+=['--api-key',a.api_key]
-fixed=(['-hf',a.model,'-ngl','0','-fit','off','--no-mmproj'] if a.cli else ['-hf',a.model]+(['--cache-disk','./prefixes'] if a.prefix else [])+['-np','1','-ngl','0','-fit','off','--no-mmproj',
-       '--no-ui','--cache-prompt','--metrics','--no-cont-batching','--timeout',str(a.request_timeout)]+extra)
+# Only operational arguments are mandatory. Do not impose benchmark tuning defaults.
+fixed=(['-hf',a.model] if a.cli else ['-hf',a.model]+(['--cache-disk','./prefixes'] if a.prefix else [])+['--no-ui','--metrics','--timeout',str(a.request_timeout)]+extra)
+
 # Use all CPUs and scale the initial batch sizes to physical RAM, excluding swap.
 # 4 CPUs / 4 GiB => t=tb=4, b=512, ub=128, 
 allowed=os.sched_getaffinity(0)
@@ -122,18 +123,31 @@ print(f'Target: {cpus} CPUs, {ram_gib:.2f} GiB RAM ({ram_gib/cpus:.2f} GiB/CPU),
 # Keep warmup policy identical; do not flush system page cache.
 @dataclass(frozen=True)
 class Config:
-    t:int=threads; tb:int=threads; b:int=default_b; ub:int=default_ub
-    repack:bool=True  # fixed on; disabling repack severely degraded generation in earlier tests
-    poll:int=50; poll_batch:int=1; cpu_strict:int=0
-    numa:str='default'; draft:int=0
-    lm:str='none'; lzm:str='off'; ctk:str='q8_0'; ctv:str='q4_0'; fa:str='on'; ctx:int=8192; cpu_strict_batch:int=0
+    # None means omit the flag and let llama.cpp choose its own default.
+    t:int|None=a.threads; tb:int|None=None
+    b:int|None=None; ub:int|None=None
+    poll:int|None=None; poll_batch:int|None=None; cpu_strict:int|None=None
+    numa:str|None=None; draft:int|None=None
+    lm:str|None=None; lzm:str|None=None
+    ctk:str|None=None; ctv:str|None=None; fa:str|None=None
+    ctx:int|None=None; cpu_strict_batch:int|None=None
+
     def args(self):
-        return ['-lm',self.lm,'-lzm',self.lzm,'-ctk',self.ctk,'-ctv',self.ctv,'-fa',self.fa,'-c',str(self.ctx),'--cpu-strict-batch',str(self.cpu_strict_batch),'-t',str(self.t),'-tb',str(self.tb),'-b',str(self.b),'-ub',str(self.ub),
-                '--poll',str(self.poll),'--poll-batch',str(self.poll_batch),
-                '--cpu-mask',cpu_mask,'--cpu-strict',str(self.cpu_strict),
-                '--spec-type','draft-mtp' if self.draft else 'none']+(
-                ['--spec-draft-n-max',str(self.draft)] if self.draft else [])+(
-                ['--numa',self.numa] if self.numa!='default' else [])+['--repack']
+        result=[]
+        values=[('-lm',self.lm),('-lzm',self.lzm),('-ctk',self.ctk),
+                ('-ctv',self.ctv),('-fa',self.fa),('-c',self.ctx),
+                ('--cpu-strict-batch',self.cpu_strict_batch),
+                ('-t',self.t),('-tb',self.tb),('-b',self.b),('-ub',self.ub),
+                ('--poll',self.poll),('--poll-batch',self.poll_batch),
+                ('--cpu-strict',self.cpu_strict),('--numa',self.numa)]
+        for flag,value in values:
+            if value is not None:
+                result.extend([flag,str(value)])
+        if self.draft is not None:
+            result.extend(['--spec-type','draft-mtp' if self.draft else 'none'])
+            if self.draft:
+                result.extend(['--spec-draft-n-max',str(self.draft)])
+        return result
 
 # Parse frozen llama.cpp flags once, before constructing the search axes.
 # A comma form is safe for argparse: --freeze -b,1024.
@@ -165,21 +179,17 @@ for spec in a.freeze:
         if old is not None and old!=value:
             P.error(f'conflicting --freeze for {field}: {old!r} versus {value!r}')
         freeze_values[field]=value
-freeze_types={name:type(value) for name,value in asdict(Config()).items()}
+freeze_types={name:(str if name in ('lm','lzm','ctk','ctv','fa','numa') else int) for name in asdict(Config())}
 for field,value in list(freeze_values.items()):
     try:
         freeze_values[field]=freeze_types[field](value)
     except (TypeError,ValueError):
         P.error(f'invalid --freeze value for {field}: {value!r}')
-if 't' in freeze_values and 'tb' not in freeze_values:
-    freeze_values['tb']=freeze_values['t']
-if 'tb' in freeze_values and 't' not in freeze_values:
-    freeze_values['t']=freeze_values['tb']
 if 'b' in freeze_values and 'ub' in freeze_values and freeze_values['b']<freeze_values['ub']:
     P.error('frozen batch size must be >= frozen microbatch size')
 if any(isinstance(value,int) and value<0 for value in freeze_values.values()):
     P.error('frozen numeric values cannot be negative')
-if any(freeze_values.get(field,1)==0 for field in ('b','ub','ctx','t','tb')):
+if any(freeze_values.get(field) == 0 for field in ('b','ub','ctx','t','tb')):
     P.error('frozen batch, microbatch, context, and thread counts must be positive')
 frozen_base=replace(Config(),**freeze_values)
 print('Frozen parameters:',freeze_values if freeze_values else 'none',flush=True)
@@ -488,13 +498,13 @@ def search(current, axes, measure, lookup, on_lock):
 # A batch must be at least as large as its microbatch. Once an axis
 # is locked, later axes may only choose compatible values.
 axes={
-    'lm':lambda c:[replace(c,lm=v) for v in ['none','mmap','dio'] if c.lzm=='off' or v=='mmap'],
+    'lm':lambda c:[replace(c,lm=v) for v in ['none','mmap','dio'] if c.lzm in (None,'off') or v=='mmap'],
     'lzm':lambda c:[replace(c,lzm=v) for v in (['off','auto','on'] if c.lm=='mmap' else ['off'])],
     'fa':lambda c:[replace(c,fa=v) for v in ['on','off','auto'] if v!='off' or c.ctv=='f16'],
     'cpu_strict_batch':lambda c:[replace(c,cpu_strict_batch=v) for v in [0,1]],
     'ctx':lambda c:[replace(c,ctx=v) for v in [8192,32768,65536,131072,512000]],
-    'b':lambda c:[replace(c,b=b) for b in batch_values if b>=c.ub],
-    'ub':lambda c:[replace(c,ub=u) for u in ubatch_values if u<=c.b],
+    'b':lambda c:[replace(c,b=b) for b in batch_values if c.ub is None or b>=c.ub],
+    'ub':lambda c:[replace(c,ub=u) for u in ubatch_values if c.b is None or u<=c.b],
     'poll':lambda c:[replace(c,poll=v) for v in [0,25,50,100]],
     'poll_batch':lambda c:[replace(c,poll_batch=v) for v in [0,1]],
     'cpu_strict':lambda c:[replace(c,cpu_strict=v) for v in [0,1]],
