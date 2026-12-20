@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Greedy n-dimensional llama.cpp server benchmark; Linux, stdlib only."""
-import argparse, csv, fcntl, json, math, os, pathlib, shlex, shutil, signal, socket, subprocess, threading, time, urllib.request
+import argparse, csv, fcntl, json, math, os, pathlib, re, shlex, shutil, signal, socket, subprocess, threading, time, urllib.request
 from dataclasses import dataclass, asdict, replace
 
 P = argparse.ArgumentParser(description=__doc__)
-P.add_argument('--llama', default='./build/bin/llama-server', help='llama-server executable (or llama app)')
+P.add_argument('--llama', default=None, help='executable path')
+P.add_argument('--cli', action='store_true', help='use llama-cli and native timing, without HTTP')
 P.add_argument('--model', default='ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M', help='HF repo[:quant]; use same quant throughout')
 P.add_argument('--out', default='./sweep-results', help='directory on inference disk')
 P.add_argument('--prompt-file', type=pathlib.Path, help='text to split into synthetic historical chat turns')
@@ -26,6 +27,7 @@ P.add_argument('--long-prompt-file', type=pathlib.Path, help='optional longer hi
 P.add_argument('--test-mtp', action='store_true', help='after locking other axes, test native MTP draft lengths if supported by the model')
 P.add_argument('--api-key', default=os.environ.get('SWEEP_API_KEY', ''), help='if local build requires auth')
 a=P.parse_args()
+if a.cli and a.prefix: P.error('--cli cannot verify server disk-prefix reuse; omit --prefix or use server mode')
 if (a.threads is not None and a.threads<1) or a.predict<0 or (a.predict==0 and a.metric!='latency') or min(a.prompt_tokens,a.startup_timeout,a.request_timeout)<1 or (a.records is not None and a.records<1) or min(a.followups,a.finalists)<0: P.error('invalid numeric arguments')
 # One sweep per user on this host, even across different output directories.
 lock=open(f'/tmp/llama-vps-sweep-{os.getuid()}.lock','a')
@@ -37,9 +39,9 @@ except BlockingIOError:
 def stop(signum,frame):
     raise SystemExit(f'sweep interrupted by signal {signum}')
 signal.signal(signal.SIGTERM,stop)
-exe=pathlib.Path(a.llama).expanduser().resolve()
+exe=pathlib.Path(a.llama or ('./build-cli/bin/llama-cli' if a.cli else './build/bin/llama-server')).expanduser().resolve()
 if not exe.is_file() or not os.access(exe,os.X_OK): P.error(f'not executable: {exe}')
-base=[str(exe)] + ([] if exe.name.startswith('llama-server') else ['serve'])
+base=[str(exe)] + ([] if a.cli or exe.name.startswith('llama-server') else ['serve'])
 root=pathlib.Path(a.out).expanduser().resolve()/time.strftime('%Y%m%d-%H%M%S')
 root.mkdir(parents=True,exist_ok=False)
 references=root/'reference-prefixes'
@@ -47,15 +49,15 @@ if a.prefix: references.mkdir()
 help_run=subprocess.run(base+['--help'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=60)
 help_text=help_run.stdout
 (root/'help.txt').write_text(help_text)
-for flag in ['--cache-disk','--load-mode','--lazy-mode','--repack',
+for flag in ([] if a.cli else ['--cache-disk','--load-mode','--lazy-mode','--repack',
              '--poll','--poll-batch','--cpu-strict','--cpu-mask',
              '--no-ui','--spec-type',
-             '--cache-prompt','--metrics','--no-cont-batching','--timeout'] + (['--spec-draft-n-max'] if a.test_mtp else []):
+             '--cache-prompt','--metrics','--no-cont-batching','--timeout'] + (['--spec-draft-n-max'] if a.test_mtp else [])):
     if flag not in help_text: P.error(f'{flag} not found in server --help; see {root}/help.txt')
 extra=[]  # --cache-disk enables persistence; do not pass legacy flags
 if a.api_key and '--api-key ' in help_text: extra+=['--api-key',a.api_key]
-fixed=['-hf',a.model,'--cache-disk','./prefixes','-np','1','-ngl','0','-fit','off','--no-mmproj',
-       '--no-ui','--cache-prompt','--metrics','--no-cont-batching','--timeout',str(a.request_timeout)]+extra
+fixed=(['-hf',a.model,'-ngl','0','-fit','off','--no-mmproj'] if a.cli else ['-hf',a.model,'--cache-disk','./prefixes','-np','1','-ngl','0','-fit','off','--no-mmproj',
+       '--no-ui','--cache-prompt','--metrics','--no-cont-batching','--timeout',str(a.request_timeout)]+extra)
 # Use all CPUs and scale the initial batch sizes to physical RAM, excluding swap.
 # 4 CPUs / 4 GiB => t=tb=4, b=512, ub=128, 
 allowed=os.sched_getaffinity(0)
@@ -230,7 +232,43 @@ def complete(port,p,cache=True,predict=None):
     if r.get('truncated'): raise RuntimeError('prompt truncated')
     return {'wall_s':round(wall,3),'prompt_n':t.get('prompt_n'),'prompt_tps':t.get('prompt_per_second'),'gen_tps':t.get('predicted_per_second'),'generated':n,'cached_n':t.get('cache_n',r.get('tokens_cached'))},r
 
+def cli_session(cfg,folder,tag,requests):
+    label,p=requests[0]
+    if p is None:
+        p='A server reads model weights from storage. RAM is limited. '+('Cache locality matters. '*max(1,a.prompt_tokens//6))+' Explain the bottleneck.'
+    else:
+        p='\n'.join(m['role']+': '+m['content'] for m in p)
+    cmd=base+fixed+cfg.args()+['-p',p,'-n',str(a.predict),'--ignore-eos']
+    (folder/(tag+'.command')).write_text(shlex.join(cmd)+'\n')
+    start=time.monotonic()
+    with (folder/(tag+'.log')).open('w') as log:
+        proc=subprocess.Popen(cmd,cwd=folder,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+        try:
+            proc.wait(timeout=a.startup_timeout+a.request_timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid,signal.SIGKILL); proc.wait()
+            raise TimeoutError('CLI process exceeded startup + request timeout')
+    output=(folder/(tag+'.log')).read_text(errors='replace')
+    if proc.returncode:
+        raise RuntimeError(f'CLI exited {proc.returncode}; see {tag}.log')
+    def timing(kind):
+        pattern=r'(?:llama_perf_context_print|llama_print_timings):\\s*'+kind+r'\\s*=\\s*([\\d.]+)\\s*ms\\s*/\\s*(\\d+)\\s*tokens?\\s*\\(\\s*([\\d.]+)\\s*tokens? per second'
+        matches=re.findall(pattern,output)
+        if not matches:
+            raise RuntimeError(f'CLI {kind} timing missing; see {tag}.log')
+        ms,n,tps=matches[-1]
+        return float(ms)/1000,int(n),float(tps)
+    prompt_s,prompt_n,prompt_tps=timing('prompt eval time')
+    gen_s,n,gen_tps=timing('eval time')
+    if n!=a.predict:
+        raise RuntimeError(f'CLI generated {n} tokens, expected {a.predict}')
+    result={'wall_s':round(prompt_s+gen_s,3),'process_wall_s':round(time.monotonic()-start,3),
+            'prompt_n':prompt_n,'prompt_tps':prompt_tps,'gen_tps':gen_tps,'generated':n,'cached_n':0}
+    (folder/(label+'.json')).write_text(json.dumps(result,indent=2)+'\n')
+    return [result],{'startup_s':None,'process_wall_s':result['process_wall_s']}
+
 def session(cfg,folder,tag,requests):
+    if a.cli: return cli_session(cfg,folder,tag,requests)
     port=freeport(); cmd=base+fixed+cfg.args()+['--host','127.0.0.1','--port',str(port)]
     # Do not print secrets into benchmark artifacts.
     safe=cmd.copy()
@@ -421,7 +459,8 @@ clean=fixed.copy()
 if '--api-key' in clean:
     i=clean.index('--api-key'); del clean[i:i+2]
 args=clean+winner.args()
-switches={'--no-mmproj','--no-ui','--cache-prompt','--metrics','--no-cont-batching','--repack'}
+if a.cli: args+=['-p','<PROMPT>','-n',str(a.predict),'--ignore-eos']
+switches={'--ignore-eos','--no-mmproj','--no-ui','--cache-prompt','--metrics','--no-cont-batching','--repack'}
 groups=[shlex.join(base)]
 i=0
 while i<len(args):
