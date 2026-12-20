@@ -916,7 +916,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
 
     // Reject impossible saves before removing any existing snapshots.
     if (limit_size > 0 && size_file > limit_size) {
-        SRV_WRN("lcp_disk: snapshot exceeds cache limit, not saving\n");
+        SRV_WRN("%s", "lcp_disk: snapshot exceeds cache limit, not saving\n");
         return false;
     }
 
@@ -924,7 +924,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
     // Recheck actual available space after each unlink: open files may not free blocks.
     auto space = fs::space(model_dir, ec);
     if (ec || size_file > space.capacity) {
-        SRV_WRN("lcp_disk: cannot determine sufficient filesystem capacity\n");
+        SRV_WRN("%s", "lcp_disk: cannot determine sufficient filesystem capacity\n");
         return false;
     }
     std::vector<entry_list::iterator> victims;
@@ -940,7 +940,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
         }
     }
     if (limit_size > 0 && size() - reclaimable > limit_size - size_file) {
-        SRV_WRN("lcp_disk: protected snapshots prevent fitting cache limit\n");
+        SRV_WRN("%s", "lcp_disk: protected snapshots prevent fitting cache limit\n");
         return false;
     }
 
@@ -966,7 +966,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
         }
     }
     if ((limit_size > 0 && size() > limit_size - size_file) || space.available < size_file) {
-        SRV_WRN("lcp_disk: insufficient reclaimable storage, not saving\n");
+        SRV_WRN("%s", "lcp_disk: insufficient reclaimable storage, not saving\n");
         return false;
     }
 
