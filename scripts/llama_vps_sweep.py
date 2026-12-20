@@ -15,13 +15,17 @@ P.add_argument('--followups', type=int, default=3, help='weight assigned to one 
 P.add_argument('--startup-timeout', type=int, default=1800)
 P.add_argument('--request-timeout', type=int, default=10800)
 P.add_argument('--finalists', type=int, default=1, help='repeat locked winner N times with restart test; 0 disables')
-P.add_argument('--metric', choices=['gen','effective','prompt'], default='gen', help='maximise generated tokens/s (default), end-to-end output tokens/s, or cold prompt tokens/s; use prompt for zero output tokens')
+rank=P.add_mutually_exclusive_group()
+rank.add_argument('--gen-toks', dest='metric', action='store_const', const='gen')
+rank.add_argument('--end-to-end', dest='metric', action='store_const', const='latency')
+P.set_defaults(metric='gen')
+P.add_argument('--prefix', action='store_true', help='reuse reference disk prefixes across trials')
 P.add_argument('--keep-prefixes', action='store_true', help='retain each trial cache; can consume many GiB')
 P.add_argument('--long-prompt-file', type=pathlib.Path, help='optional longer history text for finalist trials')
 P.add_argument('--test-mtp', action='store_true', help='after locking other axes, test native MTP draft lengths if supported by the model')
 P.add_argument('--api-key', default=os.environ.get('SWEEP_API_KEY', ''), help='if local build requires auth')
 a=P.parse_args()
-if a.predict<0 or (a.predict==0 and a.metric!='prompt') or min(a.prompt_tokens,a.startup_timeout,a.request_timeout)<1 or (a.records is not None and a.records<1) or min(a.followups,a.finalists)<0: P.error('invalid numeric arguments')
+if a.predict<0 or (a.predict==0 and a.metric!='latency') or min(a.prompt_tokens,a.startup_timeout,a.request_timeout)<1 or (a.records is not None and a.records<1) or min(a.followups,a.finalists)<0: P.error('invalid numeric arguments')
 # One sweep per user on this host, even across different output directories.
 lock=open(f'/tmp/llama-vps-sweep-{os.getuid()}.lock','a')
 try:
@@ -37,6 +41,8 @@ if not exe.is_file() or not os.access(exe,os.X_OK): P.error(f'not executable: {e
 base=[str(exe)] + ([] if exe.name.startswith('llama-server') else ['serve'])
 root=pathlib.Path(a.out).expanduser().resolve()/time.strftime('%Y%m%d-%H%M%S')
 root.mkdir(parents=True,exist_ok=False)
+references=root/'reference-prefixes'
+if a.prefix: references.mkdir()
 help_run=subprocess.run(base+['--help'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=60)
 help_text=help_run.stdout
 (root/'help.txt').write_text(help_text)
@@ -244,9 +250,7 @@ def session(cfg,folder,tag,requests):
             for label,p in requests:
                 if p is None:
                     p=calibrated_history(port)
-                metrics,raw=complete(port,p,cache=True,predict=0 if label.endswith('_prefill') else None)
-                if label=='warm' and not (metrics['cached_n'] or 0):
-                    raise RuntimeError('cached trial did not report prefix reuse')
+                metrics,raw=complete(port,p,cache=True,predict=None)
                 results.append(metrics)
                 (folder/(label+'.json')).write_text(json.dumps(raw,indent=2))
         except Exception:
@@ -279,18 +283,53 @@ def run(cfg,stage,final=False):
     row={'trial':folder.name,'stage':stage,**asdict(cfg),'status':'failed','score_s':None}
     print(f'[{folder.name}] {shlex.join(cfg.args())}',flush=True)
     try:
-        rr,mm=session(cfg,folder,'initial',[('cold',p),('warm',p)])
-        for prefix,values in [('cold',rr[0]),('warm',rr[1]),('initial',mm)]: row.update({prefix+'_'+k:v for k,v in values.items()})
-        row['score_s']=round(rr[0]['wall_s']+a.followups*rr[1]['wall_s'],3)
-        row['objective_tps']=throughput(rr[0],rr[1])
-        row['mean_request_wall_s']=round((rr[0]['wall_s']+rr[1]['wall_s'])/2,3)
-        row['cache_latency_saved_s']=round(rr[0]['wall_s']-rr[1]['wall_s'],3)
-        if final:
-            files=[x for x in (folder/'prefixes').rglob('*') if x.is_file()]; row['prefix_files']=len(files); row['prefix_bytes']=sum(x.stat().st_size for x in files)
-            rr2,mm2=session(cfg,folder,'restart',[('restored',p)])
-            for prefix,values in [('restored',rr2[0]),('restart',mm2)]: row.update({prefix+'_'+k:v for k,v in values.items()})
-            row['final_score_s']=round(row['score_s']+rr2[0]['wall_s'],3)
-        row['status']='ok'; print(f'  objective={row["objective_tps"]:.3f} t/s; wall={row.get("final_score_s",row["score_s"])}s; cold={rr[0]["prompt_tps"]} t/s; gen={rr[0]["gen_tps"]} t/s; swap={mm["peak_swap_mib"]} MiB',flush=True)
+        cache=folder/'prefixes'
+        refs=list(sorted(references.iterdir())) if a.prefix else []
+        attempts=[]
+        chosen=None
+        for i,ref in enumerate(refs):
+            shutil.rmtree(cache)
+            shutil.copytree(ref,cache)
+            try:
+                trial,stats=session(cfg,folder,f'probe-prefix-{i}',[(f'probe-{i}',p)])
+                reused=bool(trial[0]['cached_n'])
+                attempts.append({'reference':ref.name,'cached_n':trial[0]['cached_n'],'success':reused})
+                if reused:
+                    rr,mm=trial,stats
+                    chosen=ref.name
+                    break
+            except SweepKilled:
+                raise
+            except Exception as e:
+                attempts.append({'reference':ref.name,'success':False,'error':str(e)})
+        row['prefix_attempts']=json.dumps(attempts)
+        if chosen is None:
+            shutil.rmtree(cache)
+            cache.mkdir()
+            rr,mm=session(cfg,folder,'initial',[('cold',p)])
+            row['prefix_status']='generated' if a.prefix else 'cold'
+            if a.prefix:
+                ref=references/f'{len(rows)+1:03d}'
+                if any(x.is_file() for x in cache.rglob('*')):
+                    shutil.copytree(cache,ref)
+                    row['reference_created']=ref.name
+                    # Score a fresh server restoring the newly generated prefix.
+                    rr,mm=session(cfg,folder,'new-reference',[('restored',p)])
+                    if not rr[0]['cached_n']:
+                        raise RuntimeError('new reference prefix did not restore')
+                else:
+                    raise RuntimeError('server produced no disk prefix')
+        else:
+            row['prefix_status']='reused'
+            row['reference_used']=chosen
+        for prefix,values in [('request',rr[0]),('initial',mm)]:
+            row.update({prefix+'_'+k:v for k,v in values.items()})
+        row['score_s']=rr[0]['wall_s']
+        row['objective_tps']=float(rr[0]['gen_tps']) if a.predict else None
+        row['objective']=(-row['score_s'] if a.metric=='latency' else row['objective_tps'])
+        if row['objective'] is None or not math.isfinite(row['objective']):
+            raise RuntimeError('invalid objective')
+        row['status']='ok'; print(f'  gen={row["objective_tps"]} t/s; wall={row["score_s"]}s; prefix={row["prefix_status"]}',flush=True)
     except SweepKilled as e:
         row['error']=str(e); print('  ABORT:',e,flush=True)
         raise
@@ -316,8 +355,8 @@ def search(current, axes, measure, lookup, on_lock):
             valid=[c for c in candidates if lookup(c)['status']=='ok']
             if not valid:
                 continue
-            win=max(valid,key=lambda c:lookup(c)['objective_tps'])
-            scores=[lookup(c)['objective_tps'] for c in valid]
+            win=max(valid,key=lambda c:lookup(c)['objective'])
+            scores=[lookup(c)['objective'] for c in valid]
             choices.append((name,win,max(scores),max(scores)-min(scores)))
         if not choices:
             raise RuntimeError('No successful configuration; see trial logs')
@@ -354,12 +393,12 @@ if nodes>1 and '--numa' in help_text:
 axis_count=len(axes)+int(a.test_mtp)
 locks=[]
 def on_lock(name,cfg,score,spread,remaining):
-    record={'axis':name,'value':getattr(cfg,name),'objective_tps':score,
-            'spread_tps':spread,'remaining':remaining,'config':asdict(cfg)}
+    record={'axis':name,'value':getattr(cfg,name),'objective':score,
+            'spread':spread,'remaining':remaining,'config':asdict(cfg)}
     locks.append(record)
     (root/'locks.json').write_text(json.dumps(locks,indent=2)+'\n')
     print(f'LOCK {len(locks)}/{axis_count}: {name}={record["value"]} '
-          f'-> {score:.3f} tokens/s ({a.metric}); {remaining} axes left',flush=True)
+          f'-> {score:.3f} ({a.metric} objective); {remaining} axes left',flush=True)
 
 try:
     winner=search(Config(),axes,run,seen.__getitem__,on_lock)
@@ -390,4 +429,4 @@ command=(' '+chr(92)+'\n').join(groups)
 (root/'winner.txt').write_text(command+'\n')
 (root/'winner.json').write_text(json.dumps({'metric':a.metric,'winner':wr,'locks':locks,'validation':validation},indent=2)+'\n')
 print('\nWINNER (greedy search; not an exhaustive global optimum):',flush=True)
-print(f'{wr["objective_tps"]:.3f} tokens/s ({a.metric})\n{command}\nResults: {root}',flush=True)
+print(f'{wr["objective"]:.3f} ({a.metric} objective)\n{command}\nResults: {root}',flush=True)
