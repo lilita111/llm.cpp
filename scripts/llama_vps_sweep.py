@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Greedy n-dimensional llama.cpp server benchmark; Linux, stdlib only."""
-import argparse, csv, fcntl, json, math, os, pathlib, re, shlex, shutil, signal, socket, subprocess, threading, time, urllib.request
+import argparse, csv, fcntl, json, math, os, pathlib, re, shlex, shutil, signal, socket, subprocess, sys, threading, time, urllib.request
 from dataclasses import dataclass, asdict, replace
 
 P = argparse.ArgumentParser(description=__doc__)
@@ -17,6 +17,7 @@ P.add_argument('-n', '--followups', type=int, default=3, help='number of scored 
 P.add_argument('--startup-timeout', type=int, default=1800)
 P.add_argument('--request-timeout', type=int, default=10800)
 P.add_argument('--finalists', type=int, default=1, help='repeat locked winner N times with restart test; 0 disables')
+P.add_argument('--freeze', '--fix', action='append', default=[], metavar='PARAM,VALUE', help='fix a sweep parameter; repeat or quote a group, e.g. --freeze -b,1024 --fix "-lm dio -ub 256"')
 rank=P.add_mutually_exclusive_group()
 rank.add_argument('--gen-toks', dest='metric', action='store_const', const='gen')
 rank.add_argument('--end-to-end', dest='metric', action='store_const', const='latency')
@@ -122,6 +123,55 @@ class Config:
                 ['--spec-draft-n-max',str(self.draft)] if self.draft else [])+(
                 ['--numa',self.numa] if self.numa!='default' else [])+['--repack']
 
+# Parse frozen llama.cpp flags once, before constructing the search axes.
+# A comma form is safe for argparse: --freeze -b,1024.
+# Quoted groups are also accepted: --freeze "(-b 1024 -lm dio)".
+freeze_flags={
+    '-lm':'lm','--load-mode':'lm','-lzm':'lzm','--lazy-mode':'lzm',
+    '-fa':'fa','--flash-attn':'fa','-c':'ctx','--ctx-size':'ctx',
+    '-b':'b','--batch-size':'b','-ub':'ub','--ubatch-size':'ub',
+    '--poll':'poll','--poll-batch':'poll_batch',
+    '--cpu-strict':'cpu_strict','--cpu-strict-batch':'cpu_strict_batch',
+    '--numa':'numa','--spec-draft-n-max':'draft',
+    '-ctk':'ctk','--cache-type-k':'ctk','-ctv':'ctv','--cache-type-v':'ctv',
+    '--cache-ram':'cache_ram','-t':'t','--threads':'t',
+    '-tb':'tb','--threads-batch':'tb'
+}
+freeze_values={}
+for spec in a.freeze:
+    spec=spec.strip()
+    if spec.startswith('(') and spec.endswith(')'):
+        spec=spec[1:-1].strip()
+    parts=shlex.split(spec.replace(',', ' '))
+    if len(parts)==0 or len(parts)%2:
+        P.error(f'invalid --freeze {spec!r}; expected flag,value pairs')
+    for flag,value in zip(parts[::2],parts[1::2]):
+        if flag not in freeze_flags:
+            P.error(f'unsupported frozen parameter {flag!r}; supported: {", ".join(sorted(freeze_flags))}')
+        field=freeze_flags[flag]
+        old=freeze_values.get(field)
+        if old is not None and old!=value:
+            P.error(f'conflicting --freeze for {field}: {old!r} versus {value!r}')
+        freeze_values[field]=value
+freeze_types={name:type(value) for name,value in asdict(Config()).items()}
+for field,value in list(freeze_values.items()):
+    try:
+        freeze_values[field]=freeze_types[field](value)
+    except (TypeError,ValueError):
+        P.error(f'invalid --freeze value for {field}: {value!r}')
+if 't' in freeze_values and 'tb' not in freeze_values:
+    freeze_values['tb']=freeze_values['t']
+if 'tb' in freeze_values and 't' not in freeze_values:
+    freeze_values['t']=freeze_values['tb']
+if 'b' in freeze_values and 'ub' in freeze_values and freeze_values['b']<freeze_values['ub']:
+    P.error('frozen batch size must be >= frozen microbatch size')
+if any(isinstance(value,int) and value<0 for value in freeze_values.values()):
+    P.error('frozen numeric values cannot be negative')
+if any(freeze_values.get(field,1)==0 for field in ('b','ub','ctx','t','tb')):
+    P.error('frozen batch, microbatch, context, and thread counts must be positive')
+frozen_base=replace(Config(),**freeze_values)
+print('Frozen parameters:',freeze_values if freeze_values else 'none',flush=True)
+
 def throughput(cold,warm):
     n=cold['generated']; m=a.followups*warm['generated']
     if a.metric=='effective':
@@ -141,7 +191,7 @@ prompt=a.prompt_file.read_text() if a.prompt_file else (make_prompt() if a.recor
 long_prompt=a.long_prompt_file.read_text() if a.long_prompt_file else prompt
 if prompt is not None: (root/'prompt.txt').write_text(prompt)
 if a.long_prompt_file: (root/'long-prompt.txt').write_text(long_prompt)
-(root/'hardware.json').write_text(json.dumps({'cpus':cpus,'ram_gib':ram_gib,'ram_per_cpu':ram_gib/cpus,'baseline':asdict(Config())},indent=2)+'\n')
+(root/'hardware.json').write_text(json.dumps({'cpus':cpus,'ram_gib':ram_gib,'ram_per_cpu':ram_gib/cpus,'baseline':asdict(Config()),'freeze_specs':a.freeze},indent=2)+'\n')
 for name,cmd in [('cpu',['lscpu']),('memory',['free','-h']),('mount',['findmnt','-T',str(root)]),('disks',['lsblk','-o','NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS']),('swap',['swapon','--show']),('version',[str(exe),'--version'])]:
     try: (root/(name+'.txt')).write_text(subprocess.run(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=30).stdout)
     except (OSError,subprocess.TimeoutExpired): pass
@@ -440,7 +490,9 @@ axes={
 if nodes>1 and '--numa' in help_text:
     axes['numa']=lambda c:[replace(c,numa=v) for v in ['default','distribute','isolate']]
 # Native MTP is a separate opt-in experiment after the main axes are locked.
-axis_count=len(axes)+int(a.test_mtp)
+for frozen_axis in freeze_values:
+    axes.pop(frozen_axis,None)
+axis_count=len(axes)+int(a.test_mtp and 'draft' not in freeze_values)
 locks=[]
 def on_lock(name,cfg,score,spread,remaining):
     record={'axis':name,'value':getattr(cfg,name),'objective':score,
@@ -451,11 +503,12 @@ def on_lock(name,cfg,score,spread,remaining):
           f'-> {score:.3f} ({a.metric} objective); {record["remaining"]} axes left',flush=True)
 
 try:
-    ctx_axis=axes.pop('ctx')
-    winner=search(Config(),axes,run,seen.__getitem__,on_lock)
-    if a.test_mtp:
+    ctx_axis=axes.pop('ctx',None)
+    winner=search(frozen_base,axes,run,seen.__getitem__,on_lock)
+    if a.test_mtp and 'draft' not in freeze_values:
         winner=search(winner,{'draft':lambda c:[replace(c,draft=v) for v in [0,1,2,3,4,6,8]]},run,seen.__getitem__,on_lock)
-    winner=search(winner,{'ctx':ctx_axis},run,seen.__getitem__,on_lock)
+    if ctx_axis is not None:
+        winner=search(winner,{'ctx':ctx_axis},run,seen.__getitem__,on_lock)
 except RuntimeError as e:
     raise SystemExit(f'{e}. Results: {root}') from e
 # Retest only the fully locked configuration; an earlier candidate may
