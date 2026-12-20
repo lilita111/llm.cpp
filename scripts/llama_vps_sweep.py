@@ -134,6 +134,7 @@ class Config:
     repack:int|None=None; cpu_mask:str|None=None
     prio:int|None=None; prio_batch:int|None=None
     warmup:int|None=None; no_host:int|None=None; backend_sampling:int|None=None
+    dev:str|None=None
 
     def args(self):
         result=[]
@@ -144,7 +145,7 @@ class Config:
                 ('--poll',self.poll),('--poll-batch',self.poll_batch),
                 ('--cpu-strict',self.cpu_strict),('--numa',self.numa),
                 ('--cpu-mask',self.cpu_mask),('--prio',self.prio),
-                ('--prio-batch',self.prio_batch)]
+                ('--prio-batch',self.prio_batch),('-dev',self.dev)]
         for flag,value in values:
             if value is not None:
                 result.extend([flag,str(value)])
@@ -178,7 +179,8 @@ freeze_flags={
     '--no-host':'no_host','-bs':'backend_sampling','--backend-sampling':'backend_sampling',
     '-ctk':'ctk','--cache-type-k':'ctk','-ctv':'ctv','--cache-type-v':'ctv',
     '-t':'t','--threads':'t',
-    '-tb':'tb','--threads-batch':'tb'
+    '-tb':'tb','--threads-batch':'tb',
+    '-dev':'dev','--device':'dev'
 }
 freeze_values={}
 for spec in a.freeze:
@@ -196,7 +198,7 @@ for spec in a.freeze:
         if old is not None and old!=value:
             P.error(f'conflicting --freeze for {field}: {old!r} versus {value!r}')
         freeze_values[field]=value
-freeze_types={name:(str if name in ('lm','lzm','ctk','ctv','fa','numa','cpu_mask') else int) for name in asdict(Config())}
+freeze_types={name:(str if name in ('lm','lzm','ctk','ctv','fa','numa','cpu_mask','dev') else int) for name in asdict(Config())}
 for field,value in list(freeze_values.items()):
     try:
         freeze_values[field]=freeze_types[field](value)
