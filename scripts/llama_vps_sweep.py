@@ -109,7 +109,7 @@ print(f'Target: {cpus} CPUs, {ram_gib:.2f} GiB RAM ({ram_gib/cpus:.2f} GiB/CPU),
 # Keep warmup policy identical; do not flush system page cache.
 @dataclass(frozen=True)
 class Config:
-    t:int=threads; tb:int=cpus; b:int=default_b; ub:int=default_ub
+    t:int=threads; tb:int=8; b:int=default_b; ub:int=default_ub
     repack:bool=True  # fixed on; disabling repack severely degraded generation in earlier tests
     poll:int=50; poll_batch:int=1; cpu_strict:int=0
     numa:str='default'; draft:int=0
@@ -411,14 +411,10 @@ def search(current, axes, measure, lookup, on_lock):
 # A batch must be at least as large as its microbatch. Once an axis
 # is locked, later axes may only choose compatible values.
 axes={
-    'tb':lambda c:[replace(c,tb=v) for v in sorted({max(1,cpus*i//6) for i in range(2,7)})],
     'lm':lambda c:[replace(c,lm=v) for v in ['none','mmap','dio'] if c.lzm=='off' or v=='mmap'],
     'lzm':lambda c:[replace(c,lzm=v) for v in (['off','auto','on'] if c.lm=='mmap' else ['off'])],
-    'ctk':lambda c:[replace(c,ctk=v) for v in ['f16','q8_0','q5_0','q4_0']],
-    'ctv':lambda c:[replace(c,ctv=v) for v in ['f16','q8_0','q5_0','q4_0'] if c.fa!='off' or v=='f16'],
     'fa':lambda c:[replace(c,fa=v) for v in ['on','off','auto'] if v!='off' or c.ctv=='f16'],
     'cpu_strict_batch':lambda c:[replace(c,cpu_strict_batch=v) for v in [0,1]],
-    'cache_ram':lambda c:[replace(c,cache_ram=v) for v in [0,256,512,1024,2048]],
     'ctx':lambda c:[replace(c,ctx=v) for v in [8192,32768,65536,131072,512000]],
     'b':lambda c:[replace(c,b=b) for b in batch_values if b>=c.ub],
     'ub':lambda c:[replace(c,ub=u) for u in ubatch_values if u<=c.b],
