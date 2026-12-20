@@ -565,25 +565,25 @@ if not a.cli:
     def systemd_arg(value):
         return json.dumps(str(value).replace('%','%%'))
     exec_line=' '.join(systemd_arg(x) for x in service_args)
-    unit=('[Unit]\\nDescription=llama.cpp benchmark-selected inference server\\n'
-          'After=network.target\\n\\n[Service]\\nType=simple\\n'
-          'User='+str(os.getuid())+'\\n'
-          'WorkingDirectory='+str(exe.parent)+'\\n'
-          'ExecStart='+exec_line+'\\n'
-          'Restart=on-failure\\nRestartSec=5\\n'
-          'TimeoutStopSec=45\\n'
-          '[Install]\\nWantedBy=multi-user.target\\n')
-    installer=('#!/usr/bin/env bash\\nset -euo pipefail\\n'
-               'if [[ $(id -u) -ne 0 ]]; then echo "Run with sudo: sudo bash $0" >&2; exit 1; fi\\n'
-               'unit=/etc/systemd/system/'+service_name+'\\n'
-               'install -d -m 0755 '+shlex.quote(str(service_dir))+'\\n'
-               + ('install -d -m 0755 '+shlex.quote(str(service_dir/'prefixes'))+'\\n' if a.prefix else '')
-               +'cat > "$unit" <<\\'LLAMA_SYSTEMD_UNIT\\'\\n'
-               +unit+'LLAMA_SYSTEMD_UNIT\\n'
-               'systemctl daemon-reload\\n'
-               'systemctl enable '+service_name+'\\n'
-               'systemctl restart '+service_name+'\\n'
-               'systemctl --no-pager status '+service_name+' || true\\n')
+    unit=('[Unit]\nDescription=llama.cpp benchmark-selected inference server\n'
+          'After=network.target\n\n[Service]\nType=simple\n'
+          'User='+str(os.getuid())+'\n'
+          'WorkingDirectory='+str(exe.parent)+'\n'
+          'ExecStart='+exec_line+'\n'
+          'Restart=on-failure\nRestartSec=5\n'
+          'TimeoutStopSec=45\n'
+          '[Install]\nWantedBy=multi-user.target\n')
+    installer=('#!/usr/bin/env bash\nset -euo pipefail\n'
+               'if [[ $(id -u) -ne 0 ]]; then echo "Run with sudo: sudo bash $0" >&2; exit 1; fi\n'
+               'unit=/etc/systemd/system/'+service_name+'\n'
+               'install -d -m 0755 '+shlex.quote(str(service_dir))+'\n'
+               + ('install -d -m 0755 '+shlex.quote(str(service_dir/'prefixes'))+'\n' if a.prefix else '')
+               +'cat > "$unit" <<'+"'LLAMA_SYSTEMD_UNIT'"+'\n'
+               +unit+'LLAMA_SYSTEMD_UNIT\n'
+               'systemctl daemon-reload\n'
+               'systemctl enable '+service_name+'\n'
+               'systemctl restart '+service_name+'\n'
+               'systemctl --no-pager status '+service_name+' || true\n')
     installer_path=root/'init_systemd.sh'
     installer_path.write_text(installer)
     installer_path.chmod(0o755)
