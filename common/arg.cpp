@@ -1784,11 +1784,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_DYNCAP").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
-        string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
-            "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),
+        "DEPRECATED: accepted for compatibility but its value is ignored; prompt-cache sizing is automatic",
         [](common_params & params, int value) {
-            params.cache_ram_mib = value;
-            params.cache_ram_explicit = true;
+            (void) value;
+            params.cache_ram_explicit = true; // deprecated flag was supplied; warn during server initialization
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
