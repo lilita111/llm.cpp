@@ -27,7 +27,19 @@ P.add_argument('--keep-prefixes', action='store_true', help='retain all trial an
 P.add_argument('--long-prompt-file', type=pathlib.Path, help='optional longer history text for finalist trials')
 P.add_argument('--test-mtp', action='store_true', help='after locking other axes, test native MTP draft lengths if supported by the model')
 P.add_argument('--api-key', default=os.environ.get('SWEEP_API_KEY', ''), help='if local build requires auth')
-a=P.parse_args()
+# argparse treats negative-looking values as options. Normalize freeze values
+# to --freeze=VALUE so -b,1024 and quoted "-b 1024" both work.
+argv=sys.argv[1:]
+normalized=[]
+i=0
+while i<len(argv):
+    if argv[i] in ('--freeze','--fix') and i+1<len(argv):
+        normalized.append(argv[i]+'='+argv[i+1])
+        i+=2
+    else:
+        normalized.append(argv[i])
+        i+=1
+a=P.parse_args(normalized)
 if a.cli and a.prefix: P.error('--cli cannot verify server disk-prefix reuse; omit --prefix or use server mode')
 if (a.threads is not None and a.threads<1) or a.predict<0 or (a.predict==0 and a.metric!='latency') or min(a.prompt_tokens,a.startup_timeout,a.request_timeout)<1 or (a.records is not None and a.records<1) or a.followups<1 or a.finalists<0: P.error('invalid numeric arguments')
 # One sweep per user on this host, even across different output directories.
