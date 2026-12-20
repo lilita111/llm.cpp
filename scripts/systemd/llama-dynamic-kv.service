@@ -1,0 +1,21 @@
+[Unit]
+Description=llama.cpp Dynamic KV inference server
+After=network.target
+RequiresMountsFor=/srv/models
+
+[Service]
+Type=simple
+Environment=LLAMA_CACHE=/srv/models
+Environment=LLAMA_ARG_CACHE_DISK_MAX_SIZE=20480
+EnvironmentFile=/etc/llama-dynamic-kv.env
+CacheDirectory=llama-dynamic-kv
+ExecStart=/usr/local/bin/llama-server -m ${MODEL_PATH} --dynamic-kv --cache-type-k q8_0 --cache-type-v q4_0 --flash-attn on --save-prefixes --cache-disk /var/cache/llama-dynamic-kv --cache-disk-keep 4 --host 127.0.0.1 --port 9931
+DynamicUser=yes
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=120
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
