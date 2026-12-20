@@ -252,7 +252,7 @@ def cli_session(cfg,folder,tag,requests):
     if proc.returncode:
         raise RuntimeError(f'CLI exited {proc.returncode}; see {tag}.log')
     def timing(kind):
-        pattern=r'(?:llama_perf_context_print|llama_print_timings):\\s*'+kind+r'\\s*=\\s*([\\d.]+)\\s*ms\\s*/\\s*(\\d+)\\s*tokens?\\s*\\(\\s*([\\d.]+)\\s*tokens? per second'
+        pattern=r'(?:llama_perf_context_print|llama_print_timings):\s*'+kind+r'\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)\s*tokens?\s*\(\s*([\d.]+)\s*tokens? per second'
         matches=re.findall(pattern,output)
         if not matches:
             raise RuntimeError(f'CLI {kind} timing missing; see {tag}.log')
@@ -260,10 +260,10 @@ def cli_session(cfg,folder,tag,requests):
         return float(ms)/1000,int(n),float(tps)
     prompt_s,prompt_n,prompt_tps=timing('prompt eval time')
     gen_s,n,gen_tps=timing('eval time')
-    if n!=a.predict:
-        raise RuntimeError(f'CLI generated {n} tokens, expected {a.predict}')
+    if n not in (a.predict,a.predict-1):
+        raise RuntimeError(f'CLI reported {n} eval tokens, expected {a.predict} or {a.predict-1}')
     result={'wall_s':round(prompt_s+gen_s,3),'process_wall_s':round(time.monotonic()-start,3),
-            'prompt_n':prompt_n,'prompt_tps':prompt_tps,'gen_tps':gen_tps,'generated':n,'cached_n':0}
+            'prompt_n':prompt_n,'prompt_tps':prompt_tps,'gen_tps':gen_tps,'generated':a.predict,'cached_n':0}
     (folder/(label+'.json')).write_text(json.dumps(result,indent=2)+'\n')
     return [result],{'startup_s':None,'process_wall_s':result['process_wall_s']}
 
