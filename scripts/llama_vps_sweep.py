@@ -132,6 +132,8 @@ class Config:
     ctk:str|None=None; ctv:str|None=None; fa:str|None=None
     ctx:int|None=None; cpu_strict_batch:int|None=None
     repack:int|None=None; cpu_mask:str|None=None
+    prio:int|None=None; prio_batch:int|None=None
+    warmup:int|None=None; no_host:int|None=None; backend_sampling:int|None=None
 
     def args(self):
         result=[]
@@ -141,10 +143,17 @@ class Config:
                 ('-t',self.t),('-tb',self.tb),('-b',self.b),('-ub',self.ub),
                 ('--poll',self.poll),('--poll-batch',self.poll_batch),
                 ('--cpu-strict',self.cpu_strict),('--numa',self.numa),
-                ('--cpu-mask',self.cpu_mask)]
+                ('--cpu-mask',self.cpu_mask),('--prio',self.prio),
+                ('--prio-batch',self.prio_batch)]
         for flag,value in values:
             if value is not None:
                 result.extend([flag,str(value)])
+        if self.warmup is not None:
+            result.append('--warmup' if self.warmup else '--no-warmup')
+        if self.no_host:
+            result.append('--no-host')
+        if self.backend_sampling:
+            result.append('-bs')
         if self.repack is not None:
             result.append('--repack' if self.repack else '--no-repack')
         if self.draft is not None:
@@ -164,6 +173,9 @@ freeze_flags={
     '--cpu-strict':'cpu_strict','--cpu-strict-batch':'cpu_strict_batch',
     '--numa':'numa','--spec-draft-n-max':'draft',
     '--repack':'repack','--cpu-mask':'cpu_mask',
+    '--prio':'prio','--prio-batch':'prio_batch',
+    '--warmup':'warmup','--no-warmup':'warmup',
+    '--no-host':'no_host','-bs':'backend_sampling','--backend-sampling':'backend_sampling',
     '-ctk':'ctk','--cache-type-k':'ctk','-ctv':'ctv','--cache-type-v':'ctv',
     '-t':'t','--threads':'t',
     '-tb':'tb','--threads-batch':'tb'
@@ -513,10 +525,13 @@ axes={
     'poll':lambda c:[replace(c,poll=v) for v in [0,25,50,100]],
     'poll_batch':lambda c:[replace(c,poll_batch=v) for v in [0,1]],
     'cpu_strict':lambda c:[replace(c,cpu_strict=v) for v in [0,1]],
-    'ctk':lambda c:[replace(c,ctk=v) for v in ['f16','q8_0','q4_0']],
-    'ctv':lambda c:[replace(c,ctv=v) for v in ['f16','q8_0','q4_0']],
     'repack':lambda c:[replace(c,repack=v) for v in [0,1]],
     'cpu_mask':lambda c:[replace(c,cpu_mask=v) for v in [cpu_mask]],
+    'prio':lambda c:[replace(c,prio=v) for v in [0,1,2]],
+    'prio_batch':lambda c:[replace(c,prio_batch=v) for v in [0,1,2]],
+    'warmup':lambda c:[replace(c,warmup=v) for v in [0,1]],
+    'no_host':lambda c:[replace(c,no_host=v) for v in [0,1]],
+    'backend_sampling':lambda c:[replace(c,backend_sampling=v) for v in [0,1]],
 }
 if nodes>1 and '--numa' in help_text:
     axes['numa']=lambda c:[replace(c,numa=v) for v in ['default','distribute','isolate']]
@@ -555,7 +570,7 @@ if '--api-key' in clean:
     i=clean.index('--api-key'); del clean[i:i+2]
 args=clean+winner.args()
 if a.cli: args+=['-p','<PROMPT>','-n',str(a.predict),'--ignore-eos']
-switches={'--no-repack','--ignore-eos','--no-mmproj','--no-ui','--cache-prompt','--metrics','--no-cont-batching','--repack'}
+switches={'--no-host','-bs','--warmup','--no-warmup','--no-repack','--ignore-eos','--no-mmproj','--no-ui','--cache-prompt','--metrics','--no-cont-batching','--repack'}
 groups=[shlex.join(base)]
 i=0
 while i<len(args):
