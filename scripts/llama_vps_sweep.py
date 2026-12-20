@@ -345,7 +345,20 @@ def search(current, axes, measure, lookup, on_lock):
     Reuse identical measurements; never change a previously locked axis.
     """
     remaining=dict(axes)
-    measure(current,'baseline')
+    # Context capacity must be selected and locked before other axes.
+    if 'ctx' in remaining:
+        make = remaining.pop('ctx')
+        candidates = sorted(set([current]+make(current)), key=lambda c:c.ctx)
+        for cfg in candidates:
+            measure(cfg,'probe-ctx')
+        valid = [c for c in candidates if lookup(c)['status']=='ok']
+        if not valid:
+            raise RuntimeError('No successful context configuration; see trial logs')
+        current = max(valid,key=lambda c:lookup(c)['objective'])
+        scores = [lookup(c)['objective'] for c in valid]
+        on_lock('ctx',current,max(scores),max(scores)-min(scores),len(remaining))
+    else:
+        measure(current,'baseline')
     while remaining:
         choices=[]
         for name,make in remaining.items():
