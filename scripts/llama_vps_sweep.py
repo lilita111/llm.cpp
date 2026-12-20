@@ -64,7 +64,7 @@ help_text=help_run.stdout
 (root/'help.txt').write_text(help_text)
 for flag in ([] if a.cli else ['--cache-disk','--load-mode','--lazy-mode','--repack',
              '--poll','--poll-batch','--cpu-strict','--cpu-mask',
-             '--no-ui','--spec-type',
+             '--no-ui','--spec-type','--no-repack',
              '--cache-prompt','--metrics','--no-cont-batching','--timeout'] + (['--spec-draft-n-max'] if a.test_mtp else [])):
     if flag not in help_text: P.error(f'{flag} not found in server --help; see {root}/help.txt')
 extra=[]  # --cache-disk enables persistence; do not pass legacy flags
@@ -131,6 +131,7 @@ class Config:
     lm:str|None=None; lzm:str|None=None
     ctk:str|None=None; ctv:str|None=None; fa:str|None=None
     ctx:int|None=None; cpu_strict_batch:int|None=None
+    repack:int|None=None; cpu_mask:str|None=None
 
     def args(self):
         result=[]
@@ -139,10 +140,13 @@ class Config:
                 ('--cpu-strict-batch',self.cpu_strict_batch),
                 ('-t',self.t),('-tb',self.tb),('-b',self.b),('-ub',self.ub),
                 ('--poll',self.poll),('--poll-batch',self.poll_batch),
-                ('--cpu-strict',self.cpu_strict),('--numa',self.numa)]
+                ('--cpu-strict',self.cpu_strict),('--numa',self.numa),
+                ('--cpu-mask',self.cpu_mask)]
         for flag,value in values:
             if value is not None:
                 result.extend([flag,str(value)])
+        if self.repack is not None:
+            result.append('--repack' if self.repack else '--no-repack')
         if self.draft is not None:
             result.extend(['--spec-type','draft-mtp' if self.draft else 'none'])
             if self.draft:
@@ -159,6 +163,7 @@ freeze_flags={
     '--poll':'poll','--poll-batch':'poll_batch',
     '--cpu-strict':'cpu_strict','--cpu-strict-batch':'cpu_strict_batch',
     '--numa':'numa','--spec-draft-n-max':'draft',
+    '--repack':'repack','--cpu-mask':'cpu_mask',
     '-ctk':'ctk','--cache-type-k':'ctk','-ctv':'ctv','--cache-type-v':'ctv',
     '-t':'t','--threads':'t',
     '-tb':'tb','--threads-batch':'tb'
@@ -179,7 +184,7 @@ for spec in a.freeze:
         if old is not None and old!=value:
             P.error(f'conflicting --freeze for {field}: {old!r} versus {value!r}')
         freeze_values[field]=value
-freeze_types={name:(str if name in ('lm','lzm','ctk','ctv','fa','numa') else int) for name in asdict(Config())}
+freeze_types={name:(str if name in ('lm','lzm','ctk','ctv','fa','numa','cpu_mask') else int) for name in asdict(Config())}
 for field,value in list(freeze_values.items()):
     try:
         freeze_values[field]=freeze_types[field](value)
@@ -508,6 +513,10 @@ axes={
     'poll':lambda c:[replace(c,poll=v) for v in [0,25,50,100]],
     'poll_batch':lambda c:[replace(c,poll_batch=v) for v in [0,1]],
     'cpu_strict':lambda c:[replace(c,cpu_strict=v) for v in [0,1]],
+    'ctk':lambda c:[replace(c,ctk=v) for v in ['f16','q8_0','q4_0']],
+    'ctv':lambda c:[replace(c,ctv=v) for v in ['f16','q8_0','q4_0']],
+    'repack':lambda c:[replace(c,repack=v) for v in [0,1]],
+    'cpu_mask':lambda c:[replace(c,cpu_mask=v) for v in [cpu_mask]],
 }
 if nodes>1 and '--numa' in help_text:
     axes['numa']=lambda c:[replace(c,numa=v) for v in ['default','distribute','isolate']]
@@ -546,7 +555,7 @@ if '--api-key' in clean:
     i=clean.index('--api-key'); del clean[i:i+2]
 args=clean+winner.args()
 if a.cli: args+=['-p','<PROMPT>','-n',str(a.predict),'--ignore-eos']
-switches={'--ignore-eos','--no-mmproj','--no-ui','--cache-prompt','--metrics','--no-cont-batching','--repack'}
+switches={'--no-repack','--ignore-eos','--no-mmproj','--no-ui','--cache-prompt','--metrics','--no-cont-batching','--repack'}
 groups=[shlex.join(base)]
 i=0
 while i<len(args):
