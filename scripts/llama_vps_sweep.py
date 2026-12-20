@@ -111,7 +111,7 @@ print(f'Target: {cpus} CPUs, {ram_gib:.2f} GiB RAM ({ram_gib/cpus:.2f} GiB/CPU),
 class Config:
     t:int=threads; tb:int=8; b:int=default_b; ub:int=default_ub
     repack:bool=True  # fixed on; disabling repack severely degraded generation in earlier tests
-    poll:int=100; poll_batch:int=1; cpu_strict:int=0
+    poll:int=50; poll_batch:int=1; cpu_strict:int=0
     numa:str='default'; draft:int=0
     lm:str='none'; lzm:str='off'; ctk:str='q8_0'; ctv:str='q4_0'; fa:str='on'; ctx:int=8192; cpu_strict_batch:int=0; cache_ram:int=512
     def args(self):
@@ -418,6 +418,7 @@ axes={
     'ctx':lambda c:[replace(c,ctx=v) for v in [8192,32768,65536,131072,512000]],
     'b':lambda c:[replace(c,b=b) for b in batch_values if b>=c.ub],
     'ub':lambda c:[replace(c,ub=u) for u in ubatch_values if u<=c.b],
+    'poll':lambda c:[replace(c,poll=v) for v in [0,25,50,100]],
     'poll_batch':lambda c:[replace(c,poll_batch=v) for v in [0,1]],
     'cpu_strict':lambda c:[replace(c,cpu_strict=v) for v in [0,1]],
 }
