@@ -40,17 +40,17 @@ root.mkdir(parents=True,exist_ok=False)
 help_run=subprocess.run(base+['--help'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=60)
 help_text=help_run.stdout
 (root/'help.txt').write_text(help_text)
-for flag in ['--dynamic-kv','--dyncap','--cache-disk','--load-mode','--lazy-mode','--repack',
-             '--poll','--poll-batch','--cpu-strict','--cpu-mask','--ctx-checkpoints',
-             '--checkpoint-min-step','--threads-http','--no-ui','--spec-type',
+for flag in ['--cache-disk','--load-mode','--lazy-mode','--repack',
+             '--poll','--poll-batch','--cpu-strict','--cpu-mask',
+             '--no-ui','--spec-type',
              '--cache-prompt','--metrics','--no-cont-batching','--timeout'] + (['--spec-draft-n-max'] if a.test_mtp else []):
     if flag not in help_text: P.error(f'{flag} not found in server --help; see {root}/help.txt')
 extra=[]  # --cache-disk enables persistence; do not pass legacy flags
 if a.api_key and '--api-key ' in help_text: extra+=['--api-key',a.api_key]
-fixed=['-c','512000','-hf',a.model,'--dynamic-kv','--cache-disk','./prefixes','-ctk','q8_0','-ctv','q4_0','-np','1','-ngl','0','-fit','off','-fa','on','--no-mmproj','-lm','none','-lzm','off',
+fixed=['-hf',a.model,'--cache-disk','./prefixes','-np','1','-ngl','0','-fit','off','--no-mmproj',
        '--no-ui','--cache-prompt','--metrics','--no-cont-batching','--timeout',str(a.request_timeout)]+extra
 # Use all CPUs and scale the initial batch sizes to physical RAM, excluding swap.
-# 4 CPUs / 4 GiB => t=tb=4, b=512, ub=128, dyncap=2048.
+# 4 CPUs / 4 GiB => t=tb=4, b=512, ub=128, 
 allowed=os.sched_getaffinity(0)
 cpus=len(allowed)
 cpu_mask=format(sum(1 << cpu for cpu in allowed),'x')
@@ -75,11 +75,10 @@ def power2(value,low,high):
     return max(low,min(high,2**round(math.log2(max(1,value)))))
 
 ram_per_cpu=ram_gib/cpus
-# Per CPU, at 1 GiB/CPU: 128 batch, 32 microbatch, 512 FP16 rows.
+# Per CPU, at 1 GiB/CPU: 128 batch, 32 microbatch.
 # Scale linearly by RAM/CPU and the number of available CPUs; round and cap.
 default_b=power2(128*ram_per_cpu*cpus,16,2048)
 default_ub=power2(32*ram_per_cpu*cpus,8,512)
-default_cap=power2(512*ram_per_cpu*cpus,256,8192)
 batch_values=sorted({max(16,min(2048,default_b*2**i)) for i in [0,1,2]} | {max(16,default_b//2),max(16,default_b//4)})
 ubatch_values=sorted({max(8,min(1024,default_ub*2**i)) for i in [0,1,2]} | {max(8,default_ub//2),max(8,default_ub//4)})
 
@@ -102,16 +101,13 @@ print(f'Target: {cpus} CPUs, {ram_gib:.2f} GiB RAM ({ram_gib/cpus:.2f} GiB/CPU),
 class Config:
     t:int=cpus; tb:int=cpus; b:int=default_b; ub:int=default_ub
     repack:bool=True  # fixed on; disabling repack severely degraded generation in earlier tests
-    dyncap:int=default_cap
     poll:int=50; poll_batch:int=1; cpu_strict:int=0
-    checkpoints:int=4; checkpoint_step:int=8192; http_threads:int=1
     numa:str='default'; draft:int=0
+    lm:str='none'; lzm:str='off'; ctk:str='q8_0'; ctv:str='q4_0'; fa:str='on'; ctx:int=512000; cpu_strict_batch:int=0; cache_ram:int=512
     def args(self):
-        return ['-t',str(self.t),'-tb',str(self.tb),'-b',str(self.b),'-ub',str(self.ub),
-                '--dyncap',str(self.dyncap),'--poll',str(self.poll),'--poll-batch',str(self.poll_batch),
+        return ['-lm',self.lm,'-lzm',self.lzm,'-ctk',self.ctk,'-ctv',self.ctv,'-fa',self.fa,'-c',str(self.ctx),'--cpu-strict-batch',str(self.cpu_strict_batch),'--cache-ram',str(self.cache_ram),'-t',str(self.t),'-tb',str(self.tb),'-b',str(self.b),'-ub',str(self.ub),
+                '--poll',str(self.poll),'--poll-batch',str(self.poll_batch),
                 '--cpu-mask',cpu_mask,'--cpu-strict',str(self.cpu_strict),
-                '-ctxcp',str(self.checkpoints),'-cms',str(self.checkpoint_step),
-                '--threads-http',str(self.http_threads),
                 '--spec-type','draft-mtp' if self.draft else 'none']+(
                 ['--spec-draft-n-max',str(self.draft)] if self.draft else [])+(
                 ['--numa',self.numa] if self.numa!='default' else [])+['--repack']
@@ -168,7 +164,7 @@ def request(port,path,data=None,timeout=5):
     with urllib.request.urlopen(r,timeout=timeout) as resp: return json.load(resp)
 
 def history(text):
-    # Real chat messages are required to exercise dynamic FP16 row selection.
+    # Use real chat messages to exercise prefix reuse.
     # Use identical historical content and fixed replies for every trial.
     messages=[{'role':'system','content':'You are a technical assistant. Preserve relevant engineering details.'}]
     for i in range(0,len(text),1000):
@@ -331,22 +327,22 @@ def search(current, axes, measure, lookup, on_lock):
 # A batch must be at least as large as its microbatch. Once an axis
 # is locked, later axes may only choose compatible values.
 axes={
+    't':lambda c:[replace(c,t=v) for v in sorted({max(1,cpus*i//6) for i in range(1,7)})],
+    'tb':lambda c:[replace(c,tb=v) for v in sorted({max(1,cpus*i//6) for i in range(2,7)})],
+    'lm':lambda c:[replace(c,lm=v) for v in ['none','mmap','dio'] if c.lzm=='off' or v=='mmap'],
+    'lzm':lambda c:[replace(c,lzm=v) for v in (['off','auto','on'] if c.lm=='mmap' else ['off'])],
+    'ctk':lambda c:[replace(c,ctk=v) for v in ['f16','q8_0','q5_0','q4_0']],
+    'ctv':lambda c:[replace(c,ctv=v) for v in ['f16','q8_0','q5_0','q4_0'] if c.fa!='off' or v=='f16'],
+    'fa':lambda c:[replace(c,fa=v) for v in ['on','off','auto'] if v!='off' or c.ctv=='f16'],
+    'cpu_strict_batch':lambda c:[replace(c,cpu_strict_batch=v) for v in [0,1]],
+    'cache_ram':lambda c:[replace(c,cache_ram=v) for v in [0,256,512,1024,2048]],
+    'ctx':lambda c:[replace(c,ctx=v) for v in [8192,32768,65536,131072,512000]],
     'b':lambda c:[replace(c,b=b) for b in batch_values if b>=c.ub],
     'ub':lambda c:[replace(c,ub=u) for u in ubatch_values if u<=c.b],
-    'dyncap':lambda c:[replace(c,dyncap=v) for v in sorted({0,256,512,1024,2048,4096,default_cap})],
     'poll':lambda c:[replace(c,poll=v) for v in [0,25,50,100]],
     'poll_batch':lambda c:[replace(c,poll_batch=v) for v in [0,1]],
     'cpu_strict':lambda c:[replace(c,cpu_strict=v) for v in [0,1]],
-    'checkpoints':lambda c:[replace(c,checkpoints=v) for v in [1,2,4]],
-    'checkpoint_step':lambda c:[replace(c,checkpoint_step=v) for v in [2048,4096,8192,16384]],
-    'http_threads':lambda c:[replace(c,http_threads=v) for v in [1,2,4] if v<=max(1,cpus)],
 }
-if short_mode and a.prompt_tokens<=256:
-    # A short history cannot meaningfully distinguish larger FP16 budgets
-    # or multi-thousand-token checkpoint spacing. Keep hardware defaults.
-    for name in ['dyncap','checkpoints','checkpoint_step']:
-        axes.pop(name)
-    print('Short prompt: keeping dyncap and checkpoint defaults; use --records or --prompt-file for long-context tuning.',flush=True)
 if nodes>1 and '--numa' in help_text:
     axes['numa']=lambda c:[replace(c,numa=v) for v in ['default','distribute','isolate']]
 # Native MTP is a separate opt-in experiment after the main axes are locked.
@@ -378,7 +374,7 @@ clean=fixed.copy()
 if '--api-key' in clean:
     i=clean.index('--api-key'); del clean[i:i+2]
 args=clean+winner.args()
-switches={'--dynamic-kv','--no-mmproj','--no-ui','--cache-prompt','--metrics','--no-cont-batching','--repack'}
+switches={'--no-mmproj','--no-ui','--cache-prompt','--metrics','--no-cont-batching','--repack'}
 groups=[shlex.join(base)]
 i=0
 while i<len(args):
