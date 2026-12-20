@@ -437,7 +437,10 @@ def session(cfg,folder,tag,requests):
 
 class SweepKilled(RuntimeError): pass
 
-rows=[]; seen={}
+rows=[]; seen={}; seen_argv={}
+
+def effective_key(cfg):
+    return tuple(fixed+cfg.args())
 reuse_dir=root/'reusable-prefix'
 reuse_key=None
 def compatibility_key(cfg):
@@ -482,7 +485,12 @@ def save():
         writer=csv.DictWriter(f,fieldnames=fields); writer.writeheader(); writer.writerows(rows)
 
 def run(cfg,stage,final=False):
-    if not final and cfg in seen: return seen[cfg]
+    key=effective_key(cfg)
+    if not final and key in seen_argv:
+        row=seen_argv[key]
+        seen[cfg]=row
+        print(f'  REUSE {stage}: {row["trial"]} ({row["status"]}) | {shlex.join(cfg.args()) or "defaults"}',flush=True)
+        return row
     folder=root/f'{len(rows)+1:03d}-{stage}'; folder.mkdir(); (folder/'prefixes').mkdir()
     p=long_prompt if final else prompt
     p=history(p) if p is not None else None
@@ -567,7 +575,9 @@ def run(cfg,stage,final=False):
         if not a.keep_prefixes:
             shutil.rmtree(folder/'prefixes',ignore_errors=True)
         rows.append(row); save()
-    if not final: seen[cfg]=row
+    if not final:
+        seen[cfg]=row
+        seen_argv[key]=row
     return row
 
 def search(current, axes, measure, lookup, on_lock):
@@ -576,18 +586,28 @@ def search(current, axes, measure, lookup, on_lock):
     """
     remaining=dict(axes)
     measure(current,'baseline')
+    round_no=0
     while remaining:
+        round_no+=1
+        started=time.monotonic()
+        fresh=reused=failed=0
+        print(f'ROUND {round_no}: {len(remaining)} axes; incumbent={shlex.join(current.args()) or "defaults"}',flush=True)
         choices=[]
         for name,make in remaining.items():
             candidates=list(dict.fromkeys([current]+make(current)))
             for cfg in candidates:
-                measure(cfg,'probe-'+name)
+                cached=effective_key(cfg) in seen_argv
+                row=measure(cfg,'probe-'+name)
+                reused+=int(cached)
+                fresh+=int(not cached)
+                failed+=int(row['status']!='ok')
             valid=[c for c in candidates if lookup(c)['status']=='ok']
             if not valid:
                 continue
             win=max(valid,key=lambda c:lookup(c)['objective'])
             scores=[lookup(c)['objective'] for c in valid]
             choices.append((name,win,max(scores),max(scores)-min(scores)))
+        print(f'ROUND {round_no} SUMMARY: RUN={fresh} REUSE={reused} FAILED={failed} (including reused failures); elapsed={time.monotonic()-started:.3f}s',flush=True)
         if not choices:
             raise RuntimeError('No successful configuration; see trial logs')
         # All axes have the same incumbent. Highest throughput wins;
