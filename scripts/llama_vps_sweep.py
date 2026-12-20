@@ -422,6 +422,12 @@ def session(cfg,folder,tag,requests):
                 metrics,raw=complete(port,p,cache=a.prefix,predict=None)
                 results.append(metrics)
                 (folder/(label+'.json')).write_text(json.dumps(raw,indent=2))
+                if label.startswith('measure-'):
+                    index=int(label.rsplit('-',1)[1])
+                    hit=('prefix hit' if metrics['prefix_used'] else 'prefix miss') if a.prefix else 'prefix disabled'
+                    print(f'  RUN {index}/{a.followups}: {metrics["gen_tps"]:.2f} tok/s | {metrics["wall_s"]:.3f}s | {hit}',flush=True)
+                else:
+                    print(f'  PREFIX: {label} | {metrics["wall_s"]:.3f}s',flush=True)
         except Exception:
             if proc.poll()==-signal.SIGKILL:
                 raise SweepKilled('server received SIGKILL; check kernel OOM log') from None
@@ -513,6 +519,7 @@ def run(cfg,stage,final=False):
             row['prefix_invalid_count']=0
             if compatible:
                 copy_prefix(source,cache)
+                print(f'  PREFIX: restored candidate {source}',flush=True)
                 cold=[]; initial_stats={'reused_seed':True}
             else:
                 cold,initial_stats=session(cfg,folder,'generate-prefix',[('prefix-generation',p)])
@@ -565,7 +572,7 @@ def run(cfg,stage,final=False):
         row['objective']=(-row['score_s'] if a.metric=='latency' else row['objective_tps'])
         if row['objective'] is None or not math.isfinite(row['objective']):
             raise RuntimeError('invalid objective')
-        row['status']='ok'; print(f'  gen={row["objective_tps"]} t/s; wall={row["score_s"]}s; prefix={row["prefix_status"]}',flush=True)
+        row['status']='ok'; print(f'  MEAN: {row["objective_tps"]} tok/s | {row["score_s"]:.3f}s | prefix={row["prefix_status"]}',flush=True)
     except SweepKilled as e:
         row['error']=str(e); print('  ABORT:',e,flush=True)
         raise
