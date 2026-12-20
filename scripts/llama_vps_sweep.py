@@ -13,7 +13,7 @@ P.add_argument('--prompt-tokens', type=int, default=120, help='target formatted 
 P.add_argument('--records', type=int, help='override short token-targeted prompt with N synthetic historical records')
 P.add_argument('--predict', type=int, default=32)
 P.add_argument('--threads', type=int, default=None, help='fixed generation thread count (-t); defaults to available CPUs')
-P.add_argument('--followups', type=int, default=3, help='weight assigned to one measured follow-up')
+P.add_argument('--followups', type=int, default=3, help='number of independent inference measurements per configuration; minimum 3')
 P.add_argument('--startup-timeout', type=int, default=1800)
 P.add_argument('--request-timeout', type=int, default=10800)
 P.add_argument('--finalists', type=int, default=1, help='repeat locked winner N times with restart test; 0 disables')
@@ -28,7 +28,7 @@ P.add_argument('--test-mtp', action='store_true', help='after locking other axes
 P.add_argument('--api-key', default=os.environ.get('SWEEP_API_KEY', ''), help='if local build requires auth')
 a=P.parse_args()
 if a.cli and a.prefix: P.error('--cli cannot verify server disk-prefix reuse; omit --prefix or use server mode')
-if (a.threads is not None and a.threads<1) or a.predict<0 or (a.predict==0 and a.metric!='latency') or min(a.prompt_tokens,a.startup_timeout,a.request_timeout)<1 or (a.records is not None and a.records<1) or min(a.followups,a.finalists)<0: P.error('invalid numeric arguments')
+if (a.threads is not None and a.threads<1) or a.predict<0 or (a.predict==0 and a.metric!='latency') or min(a.prompt_tokens,a.startup_timeout,a.request_timeout)<1 or (a.records is not None and a.records<1) or a.followups<3 or a.finalists<0: P.error('invalid numeric arguments')
 # One sweep per user on this host, even across different output directories.
 lock=open(f'/tmp/llama-vps-sweep-{os.getuid()}.lock','a')
 try:
@@ -233,6 +233,12 @@ def complete(port,p,cache=True,predict=None):
     return {'wall_s':round(wall,3),'prompt_n':t.get('prompt_n'),'prompt_tps':t.get('prompt_per_second'),'gen_tps':t.get('predicted_per_second'),'generated':n,'cached_n':t.get('cache_n',r.get('tokens_cached'))},r
 
 def cli_session(cfg,folder,tag,requests):
+    if len(requests)>1:
+        all_results=[]; all_stats=[]
+        for index,item in enumerate(requests):
+            result,stats=cli_session(cfg,folder,f'{tag}-{index}',[item])
+            all_results.extend(result); all_stats.append(stats)
+        return all_results,{'startup_s':None,'process_wall_s':sum(x['process_wall_s'] for x in all_stats)}
     label,p=requests[0]
     if p is None:
         p='A server reads model weights from storage. RAM is limited. '+('Cache locality matters. '*max(1,a.prompt_tokens//6))+' Explain the bottleneck.'
@@ -323,6 +329,7 @@ def run(cfg,stage,final=False):
     row={'trial':folder.name,'stage':stage,**asdict(cfg),'status':'failed','score_s':None}
     print(f'[{folder.name}] {shlex.join(cfg.args())}',flush=True)
     try:
+        measurements=[(f'measure-{i+1}',p) for i in range(a.followups)]
         cache=folder/'prefixes'
         refs=list(sorted(references.iterdir())) if a.prefix else []
         attempts=[]
@@ -335,7 +342,7 @@ def run(cfg,stage,final=False):
                 reused=bool(trial[0]['cached_n'])
                 attempts.append({'reference':ref.name,'cached_n':trial[0]['cached_n'],'success':reused})
                 if reused:
-                    rr,mm=trial,stats
+                    rr,mm=session(cfg,folder,f'reused-prefix-{i}',measurements)
                     chosen=ref.name
                     break
             except SweepKilled:
@@ -346,7 +353,7 @@ def run(cfg,stage,final=False):
         if chosen is None:
             shutil.rmtree(cache)
             cache.mkdir()
-            rr,mm=session(cfg,folder,'initial',[('cold',p)])
+            rr,mm=session(cfg,folder,'initial',measurements)
             row['prefix_status']='generated' if a.prefix else 'cold'
             if a.prefix:
                 ref=references/f'{len(rows)+1:03d}'
@@ -354,7 +361,7 @@ def run(cfg,stage,final=False):
                     shutil.copytree(cache,ref)
                     row['reference_created']=ref.name
                     # Score a fresh server restoring the newly generated prefix.
-                    rr,mm=session(cfg,folder,'new-reference',[('restored',p)])
+                    rr,mm=session(cfg,folder,'new-reference',measurements)
                     if not rr[0]['cached_n']:
                         raise RuntimeError('new reference prefix did not restore')
                 else:
@@ -362,10 +369,16 @@ def run(cfg,stage,final=False):
         else:
             row['prefix_status']='reused'
             row['reference_used']=chosen
+        if len(rr)!=a.followups:
+            raise RuntimeError(f'expected {a.followups} measurements, got {len(rr)}')
+        row['measurements']=json.dumps(rr)
+        row['measurement_count']=len(rr)
+        row['wall_s_samples']=json.dumps([x['wall_s'] for x in rr])
+        row['gen_tps_samples']=json.dumps([x['gen_tps'] for x in rr])
         for prefix,values in [('request',rr[0]),('initial',mm)]:
             row.update({prefix+'_'+k:v for k,v in values.items()})
-        row['score_s']=rr[0]['wall_s']
-        row['objective_tps']=float(rr[0]['gen_tps']) if a.predict else None
+        row['score_s']=sum(x['wall_s'] for x in rr)/len(rr)
+        row['objective_tps']=(sum(float(x['gen_tps']) for x in rr)/len(rr)) if a.predict else None
         row['objective']=(-row['score_s'] if a.metric=='latency' else row['objective_tps'])
         if row['objective'] is None or not math.isfinite(row['objective']):
             raise RuntimeError('invalid objective')
