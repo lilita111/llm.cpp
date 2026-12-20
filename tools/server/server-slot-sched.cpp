@@ -914,13 +914,61 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
         return false;
     }
 
-    // Account only for this session's pending rotation. Never unlink before a successful publish.
-    if (limit_size > 0 && (size_file > limit_size || size() - plan.reclaimable > limit_size - size_file)) {
-        SRV_WRN(" - prompt size %.3f MiB does not fit the disk cache limit %.3f MiB (used %.3f MiB), not saving - free space manually or raise LLAMA_ARG_CACHE_DISK_MAX_SIZE\n",
-                size_file / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0), size() / (1024.0 * 1024.0));
+    // Reject impossible saves before removing any existing snapshots.
+    if (limit_size > 0 && size_file > limit_size) {
+        SRV_WRN("lcp_disk: snapshot exceeds cache limit, not saving\n");
         return false;
     }
 
+    // The index is ordered by last use. Preserve anchors and other configurations.
+    // Recheck actual available space after each unlink: open files may not free blocks.
+    auto space = fs::space(model_dir, ec);
+    if (ec || size_file > space.capacity) {
+        SRV_WRN("lcp_disk: cannot determine sufficient filesystem capacity\n");
+        return false;
+    }
+    std::vector<entry_list::iterator> victims;
+    size_t reclaimable = plan.reclaimable;
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if (it->model_code != model_code || it->config_dir != config_dir ||
+                it->foreign || it->incompatible || is_anchor(*it)) {
+            continue;
+        }
+        victims.push_back(it);
+        if (std::find(plan.expired.begin(), plan.expired.end(), it) == plan.expired.end()) {
+            reclaimable += it->size;
+        }
+    }
+    if (limit_size > 0 && size() - reclaimable > limit_size - size_file) {
+        SRV_WRN("lcp_disk: protected snapshots prevent fitting cache limit\n");
+        return false;
+    }
+
+    auto expired = plan.expired;
+    for (auto it : victims) {
+        const bool over_limit = limit_size > 0 && size() > limit_size - size_file;
+        if (!over_limit && space.available >= size_file) {
+            break;
+        }
+        const auto key = cache_entry_key(*it);
+        const auto bytes = it->size;
+        const auto pending = std::find(expired.begin(), expired.end(), it);
+        if (remove(it)) {
+            if (pending != expired.end()) {
+                expired.erase(pending);
+            }
+            ++stats.n_evictions;
+            SRV_INF("lcp_disk: storage pressure removed '%s' (%.1f MiB)\n", key.c_str(), bytes / 1048576.0);
+        }
+        space = fs::space(model_dir, ec);
+        if (ec) {
+            return false;
+        }
+    }
+    if ((limit_size > 0 && size() > limit_size - size_file) || space.available < size_file) {
+        SRV_WRN("lcp_disk: insufficient reclaimable storage, not saving\n");
+        return false;
+    }
 
     const int64_t t_start = ggml_time_us();
 
@@ -999,7 +1047,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
     }
 
     retire_source(cache_entry_key(entries.back()));
-    for (auto it : plan.expired) {
+    for (auto it : expired) {
         const auto key = cache_entry_key(*it);
         const auto bytes = it->size;
         if (remove(it)) {
