@@ -126,9 +126,9 @@ class Config:
     repack:bool=True  # fixed on; disabling repack severely degraded generation in earlier tests
     poll:int=50; poll_batch:int=1; cpu_strict:int=0
     numa:str='default'; draft:int=0
-    lm:str='none'; lzm:str='off'; ctk:str='q8_0'; ctv:str='q4_0'; fa:str='on'; ctx:int=8192; cpu_strict_batch:int=0; cache_ram:int=512
+    lm:str='none'; lzm:str='off'; ctk:str='q8_0'; ctv:str='q4_0'; fa:str='on'; ctx:int=8192; cpu_strict_batch:int=0
     def args(self):
-        return ['-lm',self.lm,'-lzm',self.lzm,'-ctk',self.ctk,'-ctv',self.ctv,'-fa',self.fa,'-c',str(self.ctx),'--cpu-strict-batch',str(self.cpu_strict_batch),'--cache-ram',str(self.cache_ram),'-t',str(self.t),'-tb',str(self.tb),'-b',str(self.b),'-ub',str(self.ub),
+        return ['-lm',self.lm,'-lzm',self.lzm,'-ctk',self.ctk,'-ctv',self.ctv,'-fa',self.fa,'-c',str(self.ctx),'--cpu-strict-batch',str(self.cpu_strict_batch),'-t',str(self.t),'-tb',str(self.tb),'-b',str(self.b),'-ub',str(self.ub),
                 '--poll',str(self.poll),'--poll-batch',str(self.poll_batch),
                 '--cpu-mask',cpu_mask,'--cpu-strict',str(self.cpu_strict),
                 '--spec-type','draft-mtp' if self.draft else 'none']+(
@@ -146,7 +146,7 @@ freeze_flags={
     '--cpu-strict':'cpu_strict','--cpu-strict-batch':'cpu_strict_batch',
     '--numa':'numa','--spec-draft-n-max':'draft',
     '-ctk':'ctk','--cache-type-k':'ctk','-ctv':'ctv','--cache-type-v':'ctv',
-    '--cache-ram':'cache_ram','-t':'t','--threads':'t',
+    '-t':'t','--threads':'t',
     '-tb':'tb','--threads-batch':'tb'
 }
 freeze_values={}
