@@ -707,7 +707,9 @@ static void test_disk_session_window(testing & t) {
         auto capped = open_disk(root / "cap", 1, 2048);
         std::string old;
         t.assert_true("one file fits", capped.save(first, &old, a));
-        t.assert_true("cannot reclaim another session", !capped.save(second, nullptr, b));
+        t.assert_true("reclaim another session under pressure", capped.save(second, nullptr, b));
+        t.assert_true("old session snapshot evicted", !fs::exists(root / "cap" / old));
+        t.assert_true("restore first snapshot under pressure", capped.save(first, &old, a));
         t.assert_true("reject oversized replacement", !capped.save(make_cache_state(150, 30, 4096), nullptr, a));
         const auto blocked = root / "cap" / (recent + ".tmp");
         fs::create_directory(blocked);
