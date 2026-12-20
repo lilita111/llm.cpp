@@ -412,6 +412,13 @@ def session(cfg,folder,tag,requests):
 class SweepKilled(RuntimeError): pass
 
 rows=[]; seen={}
+reuse_dir=root/'reusable-prefix'
+reuse_key=None
+def compatibility_key(cfg):
+    return (cfg.lm,cfg.lzm,cfg.fa,cfg.ctx,cfg.ctk,cfg.ctv,cfg.draft,cfg.repack,cfg.no_host,cfg.backend_sampling)
+def has_prefix(path):
+    return path.is_dir() and any(p.is_file() for p in path.rglob('*'))
+
 def save():
     fields=list(dict.fromkeys(k for row in rows for k in row))
     with (root/'results.csv').open('w') as f:
@@ -433,19 +440,25 @@ def run(cfg,stage,final=False):
         if a.prefix:
             # One prefix-generating request plus N scored cached requests,
             # irrespective of whether the metric is generation or end-to-end.
-            candidates=[root/old['trial']/'prefixes' for old in rows
-                        if old.get('status')=='ok'
-                        and all(old.get(k)==v for k,v in asdict(cfg).items())]
-            source=next((x for x in reversed(candidates)
-                         if x.is_dir() and any(y.is_file() for y in x.rglob('*'))),None)
-            if source:
-                shutil.copytree(source,cache,dirs_exist_ok=True)
-            row['prefix_source']=str(source) if source else None
-            row['prefix_candidates']=len(candidates)
-            row['prefix_invalid_count']=sum(not (x.is_dir() and any(y.is_file() for y in x.rglob('*'))) for x in candidates)
-            cold,initial_stats=session(cfg,folder,'generate-prefix',[('prefix-generation',p)])
+            global reuse_key
+            compatible=(reuse_key==compatibility_key(cfg) and has_prefix(reuse_dir))
+            row['prefix_source']=str(reuse_dir) if compatible else None
+            row['prefix_candidates']=int(compatible)
+            row['prefix_invalid_count']=0
+            if compatible:
+                shutil.copytree(reuse_dir,cache,dirs_exist_ok=True)
+                cold=[]; initial_stats={'reused_seed':True}
+            else:
+                cold,initial_stats=session(cfg,folder,'generate-prefix',[('prefix-generation',p)])
             rr,mm=session(cfg,folder,'restored-prefix',
                           [(f'measure-{i+1}',p) for i in range(a.followups)])
+            if any(not x['prefix_used'] for x in rr) and compatible:
+                row['prefix_invalid_count']+=1
+                shutil.rmtree(cache,ignore_errors=True)
+                cache.mkdir()
+                cold,initial_stats=session(cfg,folder,'regenerate-prefix',[('prefix-generation',p)])
+                rr,mm=session(cfg,folder,'retry-restored-prefix',[(f'measure-{i+1}',p) for i in range(a.followups)])
+                compatible=False
             if any(not x['prefix_used'] for x in rr):
                 row['prefix_invalid_count']+=1
                 raise RuntimeError('prefix restoration failed in a scored request')
@@ -455,8 +468,12 @@ def run(cfg,stage,final=False):
                 ref=references/f'{len(rows)+1:03d}'
                 shutil.copytree(cache,ref)
                 row['reference_created']=ref.name
-            row['prefix_status']='reused' if source else 'generated-and-restored'
-            row['warmup']=json.dumps(cold[0])
+            row['prefix_status']='reused' if compatible else 'generated-and-restored'
+            if not a.keep_prefixes:
+                shutil.rmtree(reuse_dir,ignore_errors=True)
+                shutil.copytree(cache,reuse_dir)
+                reuse_key=compatibility_key(cfg)
+            row['warmup']=json.dumps(cold[0] if cold else None)
             row['warmup_stats']=json.dumps(initial_stats)
         else:
             rr,mm=session(cfg,folder,'initial',
@@ -465,7 +482,7 @@ def run(cfg,stage,final=False):
             row['prefix_source']=None
             row['prefix_candidates']=0
             row['prefix_invalid_count']=0
-        row['prefix_attempts']=json.dumps([{'source':str(x),'valid':x.is_dir() and any(y.is_file() for y in x.rglob('*'))} for x in candidates]) if a.prefix else '[]'
+        row['prefix_attempts']=json.dumps([{'source':str(reuse_dir),'valid':compatible}] if a.prefix and row.get('prefix_candidates') else [])
         expected=a.followups
         if len(rr)!=expected:
             raise RuntimeError(f'expected {expected} measurements, got {len(rr)}')
@@ -636,6 +653,8 @@ if not a.cli:
 
 # Prefix snapshots are deleted per trial unless --keep-prefixes is set.
 if a.prefix:
+    if not a.keep_prefixes:
+        shutil.rmtree(reuse_dir,ignore_errors=True)
     print(f'Prefix retention: {"all trial snapshots" if a.keep_prefixes else "none (cleaned after each trial)"}',flush=True)
 print('\nWINNER (greedy search; not an exhaustive global optimum):',flush=True)
 print(f'{wr["objective"]:.3f} ({a.metric} objective)\n{command}\nResults: {root}',flush=True)
