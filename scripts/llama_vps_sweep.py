@@ -109,7 +109,7 @@ print(f'Target: {cpus} CPUs, {ram_gib:.2f} GiB RAM ({ram_gib/cpus:.2f} GiB/CPU),
 # Keep warmup policy identical; do not flush system page cache.
 @dataclass(frozen=True)
 class Config:
-    t:int=threads; tb:int=8; b:int=default_b; ub:int=default_ub
+    t:int=threads; tb:int=threads; b:int=default_b; ub:int=default_ub
     repack:bool=True  # fixed on; disabling repack severely degraded generation in earlier tests
     poll:int=50; poll_batch:int=1; cpu_strict:int=0
     numa:str='default'; draft:int=0
