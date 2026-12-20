@@ -546,6 +546,49 @@ while i<len(args):
 command=(' '+chr(92)+'\n').join(groups)
 (root/'winner.txt').write_text(command+'\n')
 (root/'winner.json').write_text(json.dumps({'metric':a.metric,'winner':wr,'locks':locks,'validation':validation},indent=2)+'\n')
+# Generate an idempotent systemd installer using the measured winner.
+# Never install automatically: the user must explicitly execute this script.
+if not a.cli:
+    service_name='llama-benchmark.service'
+    service_args=base+clean+winner.args()
+    # Use an absolute persistent prefix path, never the benchmark's relative
+    # ./prefixes directory (which is relative to the service working directory).
+    service_dir=pathlib.Path(a.out).expanduser().resolve()/'systemd'
+    service_dir.mkdir(parents=True,exist_ok=True)
+    if a.prefix:
+        for idx in range(len(service_args)-1):
+            if service_args[idx]=='--cache-disk':
+                service_args[idx+1]=str(service_dir/'prefixes')
+                break
+    service_args+=['--host','127.0.0.1','--port','8080']
+    # systemd's ExecStart has its own quoting rules; escape percent expansion.
+    def systemd_arg(value):
+        return json.dumps(str(value).replace('%','%%'))
+    exec_line=' '.join(systemd_arg(x) for x in service_args)
+    unit=('[Unit]\\nDescription=llama.cpp benchmark-selected inference server\\n'
+          'After=network.target\\n\\n[Service]\\nType=simple\\n'
+          'User='+str(os.getuid())+'\\n'
+          'WorkingDirectory='+str(exe.parent)+'\\n'
+          'ExecStart='+exec_line+'\\n'
+          'Restart=on-failure\\nRestartSec=5\\n'
+          'TimeoutStopSec=45\\n'
+          '[Install]\\nWantedBy=multi-user.target\\n')
+    installer=('#!/usr/bin/env bash\\nset -euo pipefail\\n'
+               'if [[ $(id -u) -ne 0 ]]; then echo "Run with sudo: sudo bash $0" >&2; exit 1; fi\\n'
+               'unit=/etc/systemd/system/'+service_name+'\\n'
+               'install -d -m 0755 '+shlex.quote(str(service_dir))+'\\n'
+               + ('install -d -m 0755 '+shlex.quote(str(service_dir/'prefixes'))+'\\n' if a.prefix else '')
+               +'cat > "$unit" <<\\'LLAMA_SYSTEMD_UNIT\\'\\n'
+               +unit+'LLAMA_SYSTEMD_UNIT\\n'
+               'systemctl daemon-reload\\n'
+               'systemctl enable '+service_name+'\\n'
+               'systemctl restart '+service_name+'\\n'
+               'systemctl --no-pager status '+service_name+' || true\\n')
+    installer_path=root/'init_systemd.sh'
+    installer_path.write_text(installer)
+    installer_path.chmod(0o755)
+    print(f'Systemd installer: {installer_path}',flush=True)
+
 # Preserve the winning configuration's generated prefix for reuse in later
 # sweeps. Without --keep-prefixes, remove other trial prefixes and reference
 # copies only after a successful sweep; never delete on an interrupted sweep.
