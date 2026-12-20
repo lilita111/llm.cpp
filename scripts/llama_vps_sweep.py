@@ -70,7 +70,7 @@ for flag in ([] if a.cli else ['--cache-disk','--load-mode','--lazy-mode','--rep
 extra=[]  # --cache-disk enables persistence; do not pass legacy flags
 if a.api_key and '--api-key ' in help_text: extra+=['--api-key',a.api_key]
 # Only operational arguments are mandatory. Do not impose benchmark tuning defaults.
-fixed=(['-hf',a.model] if a.cli else ['-hf',a.model]+(['--cache-disk','./prefixes'] if a.prefix else [])+['--no-ui','--metrics','--timeout',str(a.request_timeout)]+extra)
+fixed=(['-hf',a.model] if a.cli else ['-hf',a.model]+(['--cache-disk','./prefixes'] if a.prefix else [])+extra)
 
 # Use all CPUs and scale the initial batch sizes to physical RAM, excluding swap.
 # 4 CPUs / 4 GiB => t=tb=4, b=512, ub=128, 
@@ -209,7 +209,14 @@ if any(isinstance(value,int) and value<0 for value in freeze_values.values()):
 if any(freeze_values.get(field) == 0 for field in ('b','ub','ctx','t','tb')):
     P.error('frozen batch, microbatch, context, and thread counts must be positive')
 frozen_base=replace(Config(),**freeze_values)
+# The first measured trial MUST be native defaults plus --threads and --fix only.
+# Infrastructure arguments (-hf, server host/port and optional prefix storage)
+# are kept separate from llama.cpp tuning flags.
+expected_baseline=replace(Config(),**freeze_values)
+assert frozen_base==expected_baseline
+assert frozen_base.args()==Config(**{**asdict(Config()),**freeze_values}).args()
 print('Frozen parameters:',freeze_values if freeze_values else 'none',flush=True)
+print('Baseline tuning flags:',shlex.join(frozen_base.args()) or '(llama.cpp defaults)',flush=True)
 
 def throughput(cold,warm):
     n=cold['generated']; m=a.followups*warm['generated']
@@ -417,7 +424,9 @@ def run(cfg,stage,final=False):
     p=history(p) if p is not None else None
     q=followup(p) if p is not None else None
     row={'trial':folder.name,'stage':stage,**asdict(cfg),'status':'failed','score_s':None}
-    print(f'[{folder.name}] {shlex.join(cfg.args())}',flush=True)
+    print(f'[{folder.name}] {shlex.join(cfg.args()) or "(llama.cpp defaults)"}',flush=True)
+    if stage=='baseline' and cfg!=frozen_base:
+        raise RuntimeError('baseline unexpectedly contains sweep tuning flags')
     try:
         cache=folder/'prefixes'
         cold=[]
