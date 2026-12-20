@@ -15,13 +15,13 @@ P.add_argument('--followups', type=int, default=3, help='weight assigned to one 
 P.add_argument('--startup-timeout', type=int, default=1800)
 P.add_argument('--request-timeout', type=int, default=10800)
 P.add_argument('--finalists', type=int, default=1, help='repeat locked winner N times with restart test; 0 disables')
-P.add_argument('--metric', choices=['gen','effective','prompt'], default='gen', help='maximise generated tokens/s, end-to-end output tokens/s, or cold prompt tokens/s')
+P.add_argument('--metric', choices=['gen','effective','prompt'], default='gen', help='maximise generated tokens/s (default), end-to-end output tokens/s, or cold prompt tokens/s; use prompt for zero output tokens')
 P.add_argument('--keep-prefixes', action='store_true', help='retain each trial cache; can consume many GiB')
 P.add_argument('--long-prompt-file', type=pathlib.Path, help='optional longer history text for finalist trials')
 P.add_argument('--test-mtp', action='store_true', help='after locking other axes, test native MTP draft lengths if supported by the model')
 P.add_argument('--api-key', default=os.environ.get('SWEEP_API_KEY', ''), help='if local build requires auth')
 a=P.parse_args()
-if min(a.prompt_tokens,a.predict,a.startup_timeout,a.request_timeout)<1 or (a.records is not None and a.records<1) or min(a.followups,a.finalists)<0: P.error('invalid numeric arguments')
+if a.predict<0 or (a.predict==0 and a.metric!='prompt') or min(a.prompt_tokens,a.startup_timeout,a.request_timeout)<1 or (a.records is not None and a.records<1) or min(a.followups,a.finalists)<0: P.error('invalid numeric arguments')
 # One sweep per user on this host, even across different output directories.
 lock=open(f'/tmp/llama-vps-sweep-{os.getuid()}.lock','a')
 try:
@@ -214,10 +214,11 @@ def followup(p):
     return p+[{'role':'assistant','content':'The bottleneck is storage latency and memory pressure.'},
               {'role':'user','content':'Give a practical recommendation.'}]
 
-def complete(port,p):
-    start=time.monotonic(); r=request(port,'/v1/chat/completions',{'messages':p,'max_tokens':a.predict,'temperature':0,'seed':42,'cache_prompt':True,'ignore_eos':True,'stream':False},a.request_timeout); wall=time.monotonic()-start
+def complete(port,p,cache=True,predict=None):
+    predict=a.predict if predict is None else predict
+    start=time.monotonic(); r=request(port,'/v1/chat/completions',{'messages':p,'max_tokens':predict,'temperature':0,'seed':42,'cache_prompt':cache,'ignore_eos':True,'stream':False},a.request_timeout); wall=time.monotonic()-start
     t=r.get('timings') or {}; n=t.get('predicted_n',(r.get('usage') or {}).get('completion_tokens'))
-    if 'error' in r or not isinstance(n,int) or n!=a.predict: raise RuntimeError(f'incomplete generation: predicted={n}, expected={a.predict}, error={r.get("error")}, truncated={r.get("truncated")}')
+    if 'error' in r or not isinstance(n,int) or n!=predict: raise RuntimeError(f'incomplete generation: predicted={n}, expected={predict}, error={r.get("error")}, truncated={r.get("truncated")}')
     if r.get('truncated'): raise RuntimeError('prompt truncated')
     return {'wall_s':round(wall,3),'prompt_n':t.get('prompt_n'),'prompt_tps':t.get('prompt_per_second'),'gen_tps':t.get('predicted_per_second'),'generated':n,'cached_n':t.get('cache_n',r.get('tokens_cached'))},r
 
@@ -243,8 +244,10 @@ def session(cfg,folder,tag,requests):
             for label,p in requests:
                 if p is None:
                     p=calibrated_history(port)
-                    if label!='cold': p=followup(p)
-                metrics,raw=complete(port,p); results.append(metrics)
+                metrics,raw=complete(port,p,cache=True,predict=0 if label.endswith('_prefill') else None)
+                if label=='warm' and not (metrics['cached_n'] or 0):
+                    raise RuntimeError('cached trial did not report prefix reuse')
+                results.append(metrics)
                 (folder/(label+'.json')).write_text(json.dumps(raw,indent=2))
         except Exception:
             if proc.poll()==-signal.SIGKILL:
@@ -276,13 +279,15 @@ def run(cfg,stage,final=False):
     row={'trial':folder.name,'stage':stage,**asdict(cfg),'status':'failed','score_s':None}
     print(f'[{folder.name}] {shlex.join(cfg.args())}',flush=True)
     try:
-        rr,mm=session(cfg,folder,'initial',[('cold',p),('warm',q)])
+        rr,mm=session(cfg,folder,'initial',[('cold',p),('warm',p)])
         for prefix,values in [('cold',rr[0]),('warm',rr[1]),('initial',mm)]: row.update({prefix+'_'+k:v for k,v in values.items()})
         row['score_s']=round(rr[0]['wall_s']+a.followups*rr[1]['wall_s'],3)
         row['objective_tps']=throughput(rr[0],rr[1])
+        row['mean_request_wall_s']=round((rr[0]['wall_s']+rr[1]['wall_s'])/2,3)
+        row['cache_latency_saved_s']=round(rr[0]['wall_s']-rr[1]['wall_s'],3)
         if final:
             files=[x for x in (folder/'prefixes').rglob('*') if x.is_file()]; row['prefix_files']=len(files); row['prefix_bytes']=sum(x.stat().st_size for x in files)
-            rr2,mm2=session(cfg,folder,'restart',[('restored',q)])
+            rr2,mm2=session(cfg,folder,'restart',[('restored',p)])
             for prefix,values in [('restored',rr2[0]),('restart',mm2)]: row.update({prefix+'_'+k:v for k,v in values.items()})
             row['final_score_s']=round(row['score_s']+rr2[0]['wall_s'],3)
         row['status']='ok'; print(f'  objective={row["objective_tps"]:.3f} t/s; wall={row.get("final_score_s",row["score_s"])}s; cold={rr[0]["prompt_tps"]} t/s; gen={rr[0]["gen_tps"]} t/s; swap={mm["peak_swap_mib"]} MiB',flush=True)
