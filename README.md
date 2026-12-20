@@ -1,5 +1,29 @@
 # llama.cpp
 
+## Install the benchmark-selected llama.cpp systemd service
+
+Run the CPU benchmark with `scripts/llama_vps_sweep.py` in server mode (omit `--cli`). After the sweep completes, its timestamped output directory contains `winner.txt`, `winner.json`, and an executable `init_systemd.sh`. The installer captures the winning model and server parameters.
+
+```bash
+python3 scripts/llama_vps_sweep.py --end-to-end --threads 8 -n 3
+# Substitute the actual timestamped directory printed by the benchmark:
+sudo bash sweep-results/YYYYMMDD-HHMMSS/init_systemd.sh
+```
+
+The installer writes or **replaces** `/etc/systemd/system/llama-benchmark.service`, reloads systemd, enables the service at boot, and restarts it with the new configuration. Re-running an installer updates the same unit. It listens on **127.0.0.1:8080** by default; adjust the generated installer before running it if you need another binding. The service runs as the user ID that executed the benchmark, not as root. The installer itself requires sudo.
+
+```bash
+sudo systemctl status llama-benchmark.service
+sudo systemctl start llama-benchmark.service
+sudo systemctl stop llama-benchmark.service
+sudo systemctl restart llama-benchmark.service
+sudo journalctl -u llama-benchmark.service -f
+sudo systemctl disable --now llama-benchmark.service
+```
+
+For `--prefix` benchmarks, the installed service uses a persistent `systemd/prefixes` directory beneath `--out` rather than the sweep's temporary trial directory. Existing winning trial prefixes are **not automatically migrated** into that directory. The model cache and executable paths must remain available to the service user. API keys are deliberately not written into the generated service; configure secrets separately if required.
+
+
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
 <div align="center">
