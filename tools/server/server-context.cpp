@@ -1819,7 +1819,7 @@ private:
         }
 
         // decision requests rarely repeat a state, the prompt cache is opt-in for decision models
-        if (decision.type != COMMON_DECISION_TYPE_NONE && !params_base.save_prefixes) {
+        if (decision.type != COMMON_DECISION_TYPE_NONE && !(params_base.save_prefixes && !params_base.cache_disk_path.empty())) {
             SRV_INF("%s", "decision model: prompt cache disabled by default; use --cache-disk to enable persistence\n");
             params_base.cache_ram_mib    = 0;
             params_base.cache_idle_slots = false;
