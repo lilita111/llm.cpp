@@ -21,14 +21,13 @@ rank=P.add_mutually_exclusive_group()
 rank.add_argument('--gen-toks', dest='metric', action='store_const', const='gen')
 rank.add_argument('--end-to-end', dest='metric', action='store_const', const='latency')
 P.set_defaults(metric='gen')
-P.add_argument('--prefix', action='store_true', help='one prefix-generation request followed by three verified cached measurements')
+P.add_argument('--prefix', action='store_true', help='gen-toks: one generation + three cached requests; end-to-end: reuse prefix, or generate and retry')
 P.add_argument('--keep-prefixes', action='store_true', help='retain all trial and reference prefixes after the sweep (default: keep only winner)')
 P.add_argument('--long-prompt-file', type=pathlib.Path, help='optional longer history text for finalist trials')
 P.add_argument('--test-mtp', action='store_true', help='after locking other axes, test native MTP draft lengths if supported by the model')
 P.add_argument('--api-key', default=os.environ.get('SWEEP_API_KEY', ''), help='if local build requires auth')
 a=P.parse_args()
 if a.cli and a.prefix: P.error('--cli cannot verify server disk-prefix reuse; omit --prefix or use server mode')
-if a.prefix and a.metric=='latency': P.error('--end-to-end cannot be combined with --prefix; use --gen-toks (default)')
 if (a.threads is not None and a.threads<1) or a.predict<0 or (a.predict==0 and a.metric!='latency') or min(a.prompt_tokens,a.startup_timeout,a.request_timeout)<1 or (a.records is not None and a.records<1) or a.followups<3 or a.finalists<0: P.error('invalid numeric arguments')
 # One sweep per user on this host, even across different output directories.
 lock=open(f'/tmp/llama-vps-sweep-{os.getuid()}.lock','a')
@@ -231,7 +230,8 @@ def complete(port,p,cache=True,predict=None):
     t=r.get('timings') or {}; n=t.get('predicted_n',(r.get('usage') or {}).get('completion_tokens'))
     if 'error' in r or not isinstance(n,int) or n!=predict: raise RuntimeError(f'incomplete generation: predicted={n}, expected={predict}, error={r.get("error")}, truncated={r.get("truncated")}')
     if r.get('truncated'): raise RuntimeError('prompt truncated')
-    return {'wall_s':round(wall,3),'prompt_n':t.get('prompt_n'),'prompt_tps':t.get('prompt_per_second'),'gen_tps':t.get('predicted_per_second'),'generated':n,'cached_n':t.get('cache_n',r.get('tokens_cached'))},r
+    cached=t.get('cache_n',r.get('tokens_cached')) or 0
+    return {'wall_s':round(wall,3),'prompt_n':t.get('prompt_n'),'prompt_tps':t.get('prompt_per_second'),'gen_tps':t.get('predicted_per_second'),'generated':n,'cached_n':cached,'prefix_used':bool(cached)},r
 
 def cli_session(cfg,folder,tag,requests):
     if len(requests)>1:
@@ -270,7 +270,7 @@ def cli_session(cfg,folder,tag,requests):
     if n not in (a.predict,a.predict-1):
         raise RuntimeError(f'CLI reported {n} eval tokens, expected {a.predict} or {a.predict-1}')
     result={'wall_s':round(prompt_s+gen_s,3),'process_wall_s':round(time.monotonic()-start,3),
-            'prompt_n':prompt_n,'prompt_tps':prompt_tps,'gen_tps':gen_tps,'generated':a.predict,'cached_n':0}
+            'prompt_n':prompt_n,'prompt_tps':prompt_tps,'gen_tps':gen_tps,'generated':a.predict,'cached_n':0,'prefix_used':False}
     (folder/(label+'.json')).write_text(json.dumps(result,indent=2)+'\n')
     return [result],{'startup_s':None,'process_wall_s':result['process_wall_s']}
 
@@ -331,32 +331,64 @@ def run(cfg,stage,final=False):
     print(f'[{folder.name}] {shlex.join(cfg.args())}',flush=True)
     try:
         cache=folder/'prefixes'
+        cold=[]
         if a.prefix:
-            # Four requests: one cold prefix generation, then three scored
-            # requests after a fresh server has restored the disk prefix.
-            if a.followups!=3:
-                raise RuntimeError('--prefix requires --followups 3')
-            cold,initial_stats=session(cfg,folder,'generate-prefix',[('prefix-generation',p)])
+            if a.metric=='gen' and a.followups!=3:
+                raise RuntimeError('--prefix --gen-toks requires --followups 3')
+            # Reuse only same-configuration caches from this sweep.
+            candidates=[root/old['trial']/'prefixes' for old in rows
+                        if old.get('status')=='ok'
+                        and all(old.get(k)==v for k,v in asdict(cfg).items())]
+            source=next((x for x in reversed(candidates)
+                         if x.is_dir() and any(y.is_file() for y in x.rglob('*'))),None)
+            if source:
+                shutil.copytree(source,cache,dirs_exist_ok=True)
+            row['prefix_source']=str(source) if source else None
+            row['prefix_candidates']=len(candidates)
+            row['prefix_invalid_count']=0
+            if a.metric=='gen':
+                if not source:
+                    cold,initial_stats=session(cfg,folder,'generate-prefix',[('prefix-generation',p)])
+                else:
+                    initial_stats={}
+                rr,mm=session(cfg,folder,'restored-prefix',
+                              [(f'measure-{i+1}',p) for i in range(3)])
+                if any(not x['prefix_used'] for x in rr):
+                    row['prefix_invalid_count']=1 if source else 0
+                    raise RuntimeError('prefix restoration failed in a scored request')
+            else:
+                first,mm=session(cfg,folder,'prefix-attempt',[('measure-1',p)])
+                if first[0]['prefix_used']:
+                    rr=first
+                else:
+                    cold=first
+                    rr,mm=session(cfg,folder,'prefix-retry',[('measure-2',p)])
+                    if not rr[0]['prefix_used']:
+                        row['prefix_invalid_count']=1 if source else 0
+                        raise RuntimeError('prefix unavailable after generation and retry')
             if not any(x.is_file() for x in cache.rglob('*')):
                 raise RuntimeError('server produced no disk prefix')
             ref=references/f'{len(rows)+1:03d}'
             shutil.copytree(cache,ref)
             row['reference_created']=ref.name
-            row['prefix_status']='generated-and-restored'
-            rr,mm=session(cfg,folder,'restored-prefix',
-                          [(f'measure-{i+1}',p) for i in range(3)])
-            if any(not x['cached_n'] for x in rr):
-                raise RuntimeError('prefix restoration failed in a scored request')
-            row['warmup']=json.dumps(cold[0])
-            row['warmup_stats']=json.dumps(initial_stats)
+            row['prefix_status']='reused' if source else 'generated-and-restored'
+            if cold:
+                row['warmup']=json.dumps(cold[0])
+                row['warmup_stats']=json.dumps(initial_stats) if a.metric=='gen' else '{}'
         else:
             rr,mm=session(cfg,folder,'initial',
                           [(f'measure-{i+1}',p) for i in range(a.followups)])
             row['prefix_status']='disabled'
+            row['prefix_source']=None
+            row['prefix_candidates']=0
+            row['prefix_invalid_count']=0
         row['prefix_attempts']='[]'
-        if len(rr)!=a.followups:
-            raise RuntimeError(f'expected {a.followups} measurements, got {len(rr)}')
+        expected=1 if a.prefix and a.metric=='latency' else a.followups
+        if len(rr)!=expected:
+            raise RuntimeError(f'expected {expected} measurements, got {len(rr)}')
         row['measurements']=json.dumps(rr)
+        row['all_runs']=json.dumps(cold+rr)
+        row['prefix_used_count']=sum(bool(x['prefix_used']) for x in rr)
         row['measurement_count']=len(rr)
         row['wall_s_samples']=json.dumps([x['wall_s'] for x in rr])
         row['gen_tps_samples']=json.dumps([x['gen_tps'] for x in rr])
