@@ -1802,6 +1802,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_DISK").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--delete-older-prefixes"},
+        "allow eviction of older compatible disk prefixes when filesystem space is insufficient",
+        [](common_params & params) { params.delete_older_prefixes = true; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-disk-keep"}, "N",
         string_format("keep the newest N disk prefixes per named session, plus its cold-start anchor (default: %d, 0 = unlimited)", params.cache_disk_keep),
         [](common_params & params, const std::string & value) {

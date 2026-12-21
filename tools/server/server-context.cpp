@@ -1898,7 +1898,7 @@ private:
                 prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
                         params_base.cache_disk_path, disk_compat, cache_quant, limit_size,
                         mctx != nullptr, model_name, false, params_base.cache_disk_force_read, disk_config,
-                        params_base.cache_force_load, !is_resume, params_base.force_mtp_off, params_base.cache_disk_keep);
+                        params_base.cache_force_load, !is_resume, params_base.force_mtp_off, params_base.cache_disk_keep, params_base.delete_older_prefixes);
 
                 if (params_base.force_mtp_off && params_base.speculative.need_n_rs_seq() == 0) {
                     SRV_INF("%s", "MTP conversion enabled: rs_replay disk prefixes will be converted on load\n");

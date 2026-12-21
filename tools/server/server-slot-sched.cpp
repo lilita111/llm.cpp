@@ -441,10 +441,10 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
 server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, const std::string & compat, const std::string & quant, size_t limit_size, bool has_mtmd,
                                                    const std::string & model_id, bool per_model, bool force_read, const std::string & config,
                                                    const std::vector<std::string> & force_files, bool log_startup, bool force_mtp_off,
-                                                   size_t keep_per_session)
+                                                   size_t keep_per_session, bool delete_older_prefixes)
         : dir(dir), model_code("model-" + hash_sha256_hex(model_id.data(), model_id.size()).substr(0, 32)),
           compat(compat), quant(quant), config(config), config_dir(flat_config_name(quant, config_folder_name(config))), force_files(force_files),
-          limit_size(limit_size), has_mtmd(has_mtmd), force_read(force_read), force_mtp_off(force_mtp_off), keep_per_session(keep_per_session),
+          limit_size(limit_size), has_mtmd(has_mtmd), force_read(force_read), force_mtp_off(force_mtp_off), keep_per_session(keep_per_session), delete_older_prefixes(delete_older_prefixes),
           lock((this->dir / ".lock").string()) {
     GGML_UNUSED(per_model); // obsolete internal constructor argument
     server_cache_disk_lock guard(lock);
@@ -927,6 +927,10 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
         SRV_WRN("%s", "lcp_disk: cannot determine sufficient filesystem capacity\n");
         return false;
     }
+    if (space.available < size_file && !delete_older_prefixes) {
+        SRV_WRN("%s", "lcp_disk: insufficient disk space; enable --delete-older-prefixes to reclaim compatible prefixes\n");
+        return false;
+    }
     std::vector<entry_list::iterator> victims;
     size_t reclaimable = plan.reclaimable;
     for (auto it = entries.begin(); it != entries.end(); ++it) {
@@ -947,7 +951,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, std
     auto expired = plan.expired;
     for (auto it : victims) {
         const bool over_limit = limit_size > 0 && size() > limit_size - size_file;
-        if (!over_limit && space.available >= size_file) {
+        if (!over_limit && (!delete_older_prefixes || space.available >= size_file)) {
             break;
         }
         const auto key = cache_entry_key(*it);
