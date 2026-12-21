@@ -13,7 +13,8 @@ P.add_argument('--prompt-tokens', type=int, default=120, help='target formatted 
 P.add_argument('--records', type=int, help='override short token-targeted prompt with N synthetic historical records')
 P.add_argument('--predict', type=int, default=32)
 P.add_argument('--threads', type=int, default=None, help='fixed generation thread count (-t); defaults to available CPUs')
-P.add_argument('-n', '--followups', type=int, default=3, help='number of scored inference runs per configuration (default: 3); with --prefix, 1 generation + N cached')
+P.add_argument('-n', '--followups', type=int, default=3, help='number of scored inference runs per configuration (default: 3); with --prefix, prefix preparation is separate from offset and scored requests')
+P.add_argument('--run-offset', type=int, default=0, help='execute N unscored requests before the -n scored requests (default: 0)')
 P.add_argument('--startup-timeout', type=int, default=1800)
 P.add_argument('--request-timeout', type=int, default=10800)
 P.add_argument('--finalists', type=int, default=1, help='repeat locked winner N times with restart test; 0 disables')
@@ -22,7 +23,7 @@ rank=P.add_mutually_exclusive_group()
 rank.add_argument('--gen-toks', dest='metric', action='store_const', const='gen')
 rank.add_argument('--end-to-end', dest='metric', action='store_const', const='latency')
 P.set_defaults(metric='gen')
-P.add_argument('--prefix', action='store_true', help='gen-toks: one generation + three cached requests; end-to-end: reuse prefix, or generate and retry')
+P.add_argument('--prefix', action='store_true', help='gen-toks: one generation + offset and scored cached requests; end-to-end: reuse prefix, or generate and retry')
 P.add_argument('--keep-prefixes', action='store_true', help='retain all trial and reference prefixes after the sweep (default: keep only winner)')
 P.add_argument('--long-prompt-file', type=pathlib.Path, help='optional longer history text for finalist trials')
 P.add_argument('--test-mtp', action='store_true', help='after locking other axes, test native MTP draft lengths if supported by the model')
@@ -41,7 +42,7 @@ while i<len(argv):
         i+=1
 a=P.parse_args(normalized)
 if a.cli and a.prefix: P.error('--cli cannot verify server disk-prefix reuse; omit --prefix or use server mode')
-if (a.threads is not None and a.threads<1) or a.predict<0 or (a.predict==0 and a.metric!='latency') or min(a.prompt_tokens,a.startup_timeout,a.request_timeout)<1 or (a.records is not None and a.records<1) or a.followups<1 or a.finalists<0: P.error('invalid numeric arguments')
+if (a.threads is not None and a.threads<1) or a.predict<0 or (a.predict==0 and a.metric!='latency') or min(a.prompt_tokens,a.startup_timeout,a.request_timeout)<1 or (a.records is not None and a.records<1) or a.followups<1 or a.run_offset<0 or a.finalists<0: P.error('invalid numeric arguments')
 # One sweep per user on this host, even across different output directories.
 lock=open(f'/tmp/llama-vps-sweep-{os.getuid()}.lock','a')
 try:
@@ -425,7 +426,8 @@ def session(cfg,folder,tag,requests):
                 if label.startswith('measure-'):
                     index=int(label.rsplit('-',1)[1])
                     hit=('prefix hit' if metrics['prefix_used'] else 'prefix miss') if a.prefix else 'prefix disabled'
-                    print(f'  RUN {index}/{a.followups}: {metrics["gen_tps"]:.2f} tok/s | {metrics["wall_s"]:.3f}s | {hit}',flush=True)
+                    excluded=' | excluded' if index<=a.run_offset else ''
+                    print(f'  RUN {index}/{a.run_offset+a.followups}: {metrics["gen_tps"]:.2f} tok/s | {metrics["wall_s"]:.3f}s | {hit}{excluded}',flush=True)
                 else:
                     print(f'  PREFIX: {label} | {metrics["wall_s"]:.3f}s',flush=True)
         except Exception:
@@ -509,7 +511,7 @@ def run(cfg,stage,final=False):
         cache=folder/'prefixes'
         cold=[]
         if a.prefix:
-            # One prefix-generating request plus N scored cached requests,
+            # Prefix preparation plus offset and scored cached requests,
             # irrespective of whether the metric is generation or end-to-end.
             global reuse_key
             source=(reuse_dir if reuse_key==compatibility_key(cfg) and has_prefix(reuse_dir) else next(old_prefixes(cfg),None))
@@ -524,13 +526,13 @@ def run(cfg,stage,final=False):
             else:
                 cold,initial_stats=session(cfg,folder,'generate-prefix',[('prefix-generation',p)])
             rr,mm=session(cfg,folder,'restored-prefix',
-                          [(f'measure-{i+1}',p) for i in range(a.followups)])
+                          [(f'measure-{i+1}',p) for i in range(a.run_offset+a.followups)])
             if any(not x['prefix_used'] for x in rr) and compatible:
                 row['prefix_invalid_count']+=1
                 shutil.rmtree(cache,ignore_errors=True)
                 cache.mkdir()
                 cold,initial_stats=session(cfg,folder,'regenerate-prefix',[('prefix-generation',p)])
-                rr,mm=session(cfg,folder,'retry-restored-prefix',[(f'measure-{i+1}',p) for i in range(a.followups)])
+                rr,mm=session(cfg,folder,'retry-restored-prefix',[(f'measure-{i+1}',p) for i in range(a.run_offset+a.followups)])
                 compatible=False
             if any(not x['prefix_used'] for x in rr):
                 row['prefix_invalid_count']+=1
@@ -550,17 +552,20 @@ def run(cfg,stage,final=False):
             row['warmup_stats']=json.dumps(initial_stats)
         else:
             rr,mm=session(cfg,folder,'initial',
-                          [(f'measure-{i+1}',p) for i in range(a.followups)])
+                          [(f'measure-{i+1}',p) for i in range(a.run_offset+a.followups)])
             row['prefix_status']='disabled'
             row['prefix_source']=None
             row['prefix_candidates']=0
             row['prefix_invalid_count']=0
         row['prefix_attempts']=json.dumps([{'source':row['prefix_source'],'valid':compatible}] if a.prefix and row.get('prefix_candidates') else [])
-        expected=a.followups
+        expected=a.run_offset+a.followups
         if len(rr)!=expected:
             raise RuntimeError(f'expected {expected} measurements, got {len(rr)}')
-        row['measurements']=json.dumps(rr)
         row['all_runs']=json.dumps(cold+rr)
+        row['run_offset']=a.run_offset
+        row['excluded_runs']=json.dumps(rr[:a.run_offset])
+        rr=rr[a.run_offset:]
+        row['measurements']=json.dumps(rr)
         row['prefix_used_count']=sum(bool(x['prefix_used']) for x in rr)
         row['measurement_count']=len(rr)
         row['wall_s_samples']=json.dumps([x['wall_s'] for x in rr])
@@ -572,7 +577,7 @@ def run(cfg,stage,final=False):
         row['objective']=(-row['score_s'] if a.metric=='latency' else row['objective_tps'])
         if row['objective'] is None or not math.isfinite(row['objective']):
             raise RuntimeError('invalid objective')
-        row['status']='ok'; print(f'  MEAN: {row["objective_tps"]} tok/s | {row["score_s"]:.3f}s | prefix={row["prefix_status"]}',flush=True)
+        row['status']='ok'; print(f'  MEAN: {row["objective_tps"] if row["objective_tps"] is None else format(row["objective_tps"], ".2f")} tok/s | {row["score_s"]:.3f}s | prefix={row["prefix_status"]}',flush=True)
     except SweepKilled as e:
         row['error']=str(e); print('  ABORT:',e,flush=True)
         raise
